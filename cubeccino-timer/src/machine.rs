@@ -5,6 +5,7 @@
 
 //! The timer state machine: how presses, releases and cancels become solves.
 
+use conv2::ValueInto;
 use cubeccino_core::{Penalty, RawTime};
 
 use crate::{
@@ -77,10 +78,9 @@ enum State {
 /// inspection, timed from the release. The hold, ready and release sequence
 /// then happens during inspection, and the inspection penalty is decided at
 /// the release that starts the solve (WCA Regulations, version April 1, 2026,
-/// article A3 and Regulation A4d). Inspection never ends by
-/// itself: past the DNF point the timer keeps inspecting with a DNF pending,
-/// and the user starts the solve, which is then recorded as a DNF with its
-/// raw time, or cancels.
+/// article A3 and Regulation A4d). Inspection never ends by itself: past the
+/// DNF point the timer keeps inspecting with a DNF pending, and the user starts
+/// the solve, which is then recorded as a DNF with its raw time, or cancels.
 ///
 /// A solve longer than [`RawTime::MAX`] (about 24 hours) cannot be recorded.
 /// Stopping it produces [`TimerEvent::Discarded`] and a stopped view with no
@@ -106,6 +106,10 @@ impl Timer {
     ///
     /// An input that means nothing in the current state is ignored: the state
     /// is unchanged and no event is returned.
+    ///
+    /// The event is how the app learns that inspection or a solve started,
+    /// finished or was discarded, so dropping it loses a solve.
+    #[must_use = "the event reports a started, finished or discarded solve"]
     pub fn handle(&mut self, input: TimerInput, at: MonotonicMillis) -> Option<TimerEvent> {
         match (self.state, input) {
             (State::Idle, TimerInput::Press) => {
@@ -200,9 +204,15 @@ impl Timer {
                 self.state = State::Idle;
                 None
             }
-            // A duplicate press while holding must not restart the hold, and
-            // the remaining combinations have no meaning.
-            _ => None,
+            // Inputs that mean nothing in their state, listed explicitly so a
+            // new state or input must be considered here. A duplicate press
+            // while holding in particular must not restart the hold.
+            (State::Idle, TimerInput::Release | TimerInput::Cancel)
+            | (
+                State::IdlePressed | State::Holding { .. } | State::Stopped { .. },
+                TimerInput::Press,
+            )
+            | (State::Inspecting { .. } | State::Running { .. }, TimerInput::Release) => None,
         }
     }
 
@@ -261,7 +271,7 @@ impl Timer {
 /// The time from `from` to `to` as a [`RawTime`], or `None` if it is longer
 /// than [`RawTime::MAX`].
 fn measure(from: MonotonicMillis, to: MonotonicMillis) -> Option<RawTime> {
-    let millis = u32::try_from(to.saturating_since(from)).ok()?;
+    let millis: u32 = to.saturating_since(from).value_into().ok()?;
     RawTime::from_millis(millis).ok()
 }
 
@@ -294,7 +304,7 @@ mod tests {
     /// A timer that is running, started by a release at `start`.
     fn running_since(start: u64) -> Timer {
         let mut timer = timer();
-        timer.handle(TimerInput::Press, at(start - THRESHOLD));
+        let _ = timer.handle(TimerInput::Press, at(start - THRESHOLD));
         assert_eq!(
             timer.handle(TimerInput::Release, at(start)),
             Some(TimerEvent::SolveStarted)
@@ -343,7 +353,7 @@ mod tests {
     #[test]
     fn release_one_millisecond_before_the_threshold_returns_to_idle_without_an_event() {
         let mut timer = timer();
-        timer.handle(TimerInput::Press, at(1_000));
+        let _ = timer.handle(TimerInput::Press, at(1_000));
         assert_eq!(
             timer.handle(TimerInput::Release, at(1_000 + THRESHOLD - 1)),
             None
@@ -354,7 +364,7 @@ mod tests {
     #[test]
     fn release_at_exactly_the_threshold_starts_the_solve() {
         let mut timer = timer();
-        timer.handle(TimerInput::Press, at(1_000));
+        let _ = timer.handle(TimerInput::Press, at(1_000));
         assert_eq!(
             timer.handle(TimerInput::Release, at(1_000 + THRESHOLD)),
             Some(TimerEvent::SolveStarted)
@@ -365,7 +375,7 @@ mod tests {
     #[test]
     fn release_well_past_the_threshold_starts_the_solve() {
         let mut timer = timer();
-        timer.handle(TimerInput::Press, at(1_000));
+        let _ = timer.handle(TimerInput::Press, at(1_000));
         assert_eq!(
             timer.handle(TimerInput::Release, at(5_000)),
             Some(TimerEvent::SolveStarted)
@@ -375,7 +385,7 @@ mod tests {
     #[test]
     fn view_reports_holding_one_millisecond_before_the_threshold() {
         let mut timer = timer();
-        timer.handle(TimerInput::Press, at(1_000));
+        let _ = timer.handle(TimerInput::Press, at(1_000));
         assert_eq!(phase(&timer, 1_000), TimerPhase::Holding);
         assert_eq!(phase(&timer, 1_000 + THRESHOLD - 1), TimerPhase::Holding);
     }
@@ -383,7 +393,7 @@ mod tests {
     #[test]
     fn view_reports_ready_at_exactly_the_threshold_and_after() {
         let mut timer = timer();
-        timer.handle(TimerInput::Press, at(1_000));
+        let _ = timer.handle(TimerInput::Press, at(1_000));
         assert_eq!(phase(&timer, 1_000 + THRESHOLD), TimerPhase::Ready);
         assert_eq!(phase(&timer, 9_000), TimerPhase::Ready);
     }
@@ -391,7 +401,7 @@ mod tests {
     #[test]
     fn holding_and_ready_views_show_no_time() {
         let mut timer = timer();
-        timer.handle(TimerInput::Press, at(1_000));
+        let _ = timer.handle(TimerInput::Press, at(1_000));
         assert_eq!(timer.view(at(1_100)).elapsed, None);
         assert_eq!(timer.view(at(2_000)).elapsed, None);
         assert_eq!(timer.view(at(2_000)).inspection, None);
@@ -400,7 +410,7 @@ mod tests {
     #[test]
     fn press_while_holding_does_not_restart_the_hold() {
         let mut timer = timer();
-        timer.handle(TimerInput::Press, at(1_000));
+        let _ = timer.handle(TimerInput::Press, at(1_000));
         assert_eq!(timer.handle(TimerInput::Press, at(1_200)), None);
         // Measured from the first press: ready at 1_300, not 1_500.
         assert_eq!(phase(&timer, 1_300), TimerPhase::Ready);
@@ -413,7 +423,7 @@ mod tests {
     #[test]
     fn cancel_while_holding_returns_to_idle_without_an_event() {
         let mut timer = timer();
-        timer.handle(TimerInput::Press, at(1_000));
+        let _ = timer.handle(TimerInput::Press, at(1_000));
         assert_eq!(timer.handle(TimerInput::Cancel, at(1_100)), None);
         assert_eq!(phase(&timer, 1_100), TimerPhase::Idle);
     }
@@ -421,7 +431,7 @@ mod tests {
     #[test]
     fn cancel_while_ready_returns_to_idle_without_an_event() {
         let mut timer = timer();
-        timer.handle(TimerInput::Press, at(1_000));
+        let _ = timer.handle(TimerInput::Press, at(1_000));
         assert_eq!(timer.handle(TimerInput::Cancel, at(2_000)), None);
         assert_eq!(phase(&timer, 2_000), TimerPhase::Idle);
     }
@@ -469,7 +479,7 @@ mod tests {
     #[test]
     fn stopped_view_keeps_the_time_until_the_release_no_matter_when_it_is_read() {
         let mut timer = running_since(10_000);
-        timer.handle(TimerInput::Press, at(19_870));
+        let _ = timer.handle(TimerInput::Press, at(19_870));
         let view = timer.view(at(60_000));
         assert_eq!(view.phase, TimerPhase::Stopped);
         assert_eq!(view.elapsed, Some(raw(9_870).as_solve_time()));
@@ -479,8 +489,8 @@ mod tests {
     fn solve_is_timed_from_the_start_release_not_the_start_press() {
         // Pressed at 1_000, released at 2_000, stopped at 3_500: 1_500 ms.
         let mut timer = timer();
-        timer.handle(TimerInput::Press, at(1_000));
-        timer.handle(TimerInput::Release, at(2_000));
+        let _ = timer.handle(TimerInput::Press, at(1_000));
+        let _ = timer.handle(TimerInput::Release, at(2_000));
         assert_eq!(
             timer.handle(TimerInput::Press, at(3_500)),
             Some(TimerEvent::SolveFinished {
@@ -493,7 +503,7 @@ mod tests {
     #[test]
     fn press_while_stopped_is_ignored() {
         let mut timer = running_since(10_000);
-        timer.handle(TimerInput::Press, at(19_870));
+        let _ = timer.handle(TimerInput::Press, at(19_870));
         assert_eq!(timer.handle(TimerInput::Press, at(19_900)), None);
         assert_eq!(phase(&timer, 19_900), TimerPhase::Stopped);
         assert_eq!(
@@ -505,7 +515,7 @@ mod tests {
     #[test]
     fn release_while_stopped_returns_to_idle_without_an_event() {
         let mut timer = running_since(10_000);
-        timer.handle(TimerInput::Press, at(19_870));
+        let _ = timer.handle(TimerInput::Press, at(19_870));
         assert_eq!(timer.handle(TimerInput::Release, at(19_950)), None);
         assert_eq!(phase(&timer, 19_950), TimerPhase::Idle);
     }
@@ -513,7 +523,7 @@ mod tests {
     #[test]
     fn cancel_while_stopped_returns_to_idle_without_an_event() {
         let mut timer = running_since(10_000);
-        timer.handle(TimerInput::Press, at(19_870));
+        let _ = timer.handle(TimerInput::Press, at(19_870));
         assert_eq!(timer.handle(TimerInput::Cancel, at(19_900)), None);
         assert_eq!(phase(&timer, 19_900), TimerPhase::Idle);
     }
@@ -533,8 +543,8 @@ mod tests {
     #[test]
     fn a_new_solve_can_start_after_a_finished_one() {
         let mut timer = running_since(10_000);
-        timer.handle(TimerInput::Press, at(12_000));
-        timer.handle(TimerInput::Release, at(12_100));
+        let _ = timer.handle(TimerInput::Press, at(12_000));
+        let _ = timer.handle(TimerInput::Release, at(12_100));
         assert_eq!(timer.handle(TimerInput::Press, at(20_000)), None);
         assert_eq!(
             timer.handle(TimerInput::Release, at(20_300)),
@@ -552,7 +562,7 @@ mod tests {
     #[test]
     fn zero_threshold_starts_a_solve_on_a_release_at_the_same_instant() {
         let mut timer = timer_with_threshold(0);
-        timer.handle(TimerInput::Press, at(1_000));
+        let _ = timer.handle(TimerInput::Press, at(1_000));
         assert_eq!(phase(&timer, 1_000), TimerPhase::Ready);
         assert_eq!(
             timer.handle(TimerInput::Release, at(1_000)),
@@ -563,11 +573,11 @@ mod tests {
     #[test]
     fn a_custom_threshold_is_respected_at_its_boundary() {
         let mut early = timer_with_threshold(500);
-        early.handle(TimerInput::Press, at(1_000));
+        let _ = early.handle(TimerInput::Press, at(1_000));
         assert_eq!(early.handle(TimerInput::Release, at(1_499)), None);
 
         let mut exact = timer_with_threshold(500);
-        exact.handle(TimerInput::Press, at(1_000));
+        let _ = exact.handle(TimerInput::Press, at(1_000));
         assert_eq!(
             exact.handle(TimerInput::Release, at(1_500)),
             Some(TimerEvent::SolveStarted)
@@ -662,7 +672,7 @@ mod tests {
     #[test]
     fn a_discarded_over_long_solve_returns_to_idle_on_release() {
         let mut timer = running_since(10_000);
-        timer.handle(TimerInput::Press, at(10_000 + 90_000_000));
+        let _ = timer.handle(TimerInput::Press, at(10_000 + 90_000_000));
         assert_eq!(
             timer.handle(TimerInput::Release, at(10_000 + 90_000_100)),
             None
@@ -685,7 +695,7 @@ mod tests {
     #[test]
     fn a_release_timestamp_before_the_press_returns_to_idle_without_panicking() {
         let mut timer = timer();
-        timer.handle(TimerInput::Press, at(1_000));
+        let _ = timer.handle(TimerInput::Press, at(1_000));
         assert_eq!(timer.handle(TimerInput::Release, at(500)), None);
         assert_eq!(phase(&timer, 500), TimerPhase::Idle);
     }
@@ -693,7 +703,7 @@ mod tests {
     #[test]
     fn a_view_timestamp_before_the_press_or_start_does_not_panic() {
         let mut timer = timer();
-        timer.handle(TimerInput::Press, at(1_000));
+        let _ = timer.handle(TimerInput::Press, at(1_000));
         assert_eq!(phase(&timer, 500), TimerPhase::Holding);
 
         let running = running_since(10_000);
@@ -717,7 +727,7 @@ mod tests {
     /// `START`.
     fn inspecting() -> Timer {
         let mut timer = wca_timer();
-        timer.handle(TimerInput::Press, at(START - 50));
+        let _ = timer.handle(TimerInput::Press, at(START - 50));
         assert_eq!(
             timer.handle(TimerInput::Release, at(START)),
             Some(TimerEvent::InspectionStarted)
@@ -728,7 +738,7 @@ mod tests {
     /// Holds the trigger so that the release lands `elapsed` ms after
     /// `START`, and returns the release's event.
     fn start_solve_at(timer: &mut Timer, elapsed: u64) -> Option<TimerEvent> {
-        timer.handle(TimerInput::Press, at(START + elapsed - THRESHOLD));
+        let _ = timer.handle(TimerInput::Press, at(START + elapsed - THRESHOLD));
         timer.handle(TimerInput::Release, at(START + elapsed))
     }
 
@@ -750,7 +760,7 @@ mod tests {
     #[test]
     fn press_and_release_in_idle_with_inspection_starts_inspecting() {
         let mut timer = wca_timer();
-        timer.handle(TimerInput::Press, at(1_000));
+        let _ = timer.handle(TimerInput::Press, at(1_000));
         assert_eq!(
             timer.handle(TimerInput::Release, at(1_100)),
             Some(TimerEvent::InspectionStarted)
@@ -763,7 +773,7 @@ mod tests {
     #[test]
     fn the_hold_threshold_does_not_apply_to_the_press_that_starts_inspection() {
         let mut timer = wca_timer();
-        timer.handle(TimerInput::Press, at(1_000));
+        let _ = timer.handle(TimerInput::Press, at(1_000));
         assert_eq!(
             timer.handle(TimerInput::Release, at(1_001)),
             Some(TimerEvent::InspectionStarted)
@@ -773,8 +783,8 @@ mod tests {
     #[test]
     fn inspection_is_timed_from_the_release_not_the_press() {
         let mut timer = wca_timer();
-        timer.handle(TimerInput::Press, at(1_000));
-        timer.handle(TimerInput::Release, at(2_000));
+        let _ = timer.handle(TimerInput::Press, at(1_000));
+        let _ = timer.handle(TimerInput::Release, at(2_000));
         assert_eq!(
             timer.view(at(2_000)).inspection.map(|i| i.remaining_ms),
             Some(15_000)
@@ -788,7 +798,7 @@ mod tests {
     #[test]
     fn duplicate_press_while_waiting_for_the_inspection_release_is_ignored() {
         let mut timer = wca_timer();
-        timer.handle(TimerInput::Press, at(1_000));
+        let _ = timer.handle(TimerInput::Press, at(1_000));
         assert_eq!(timer.handle(TimerInput::Press, at(1_100)), None);
         assert_eq!(
             timer.handle(TimerInput::Release, at(1_200)),
@@ -799,7 +809,7 @@ mod tests {
     #[test]
     fn cancel_after_the_press_that_would_start_inspection_returns_to_idle_without_an_event() {
         let mut timer = wca_timer();
-        timer.handle(TimerInput::Press, at(1_000));
+        let _ = timer.handle(TimerInput::Press, at(1_000));
         assert_eq!(timer.handle(TimerInput::Cancel, at(1_100)), None);
         assert_eq!(phase(&timer, 1_100), TimerPhase::Idle);
         // The release of the cancelled press must not start inspection.
@@ -822,7 +832,7 @@ mod tests {
     #[test]
     fn cancel_while_holding_during_inspection_discards_and_returns_to_idle() {
         let mut timer = inspecting();
-        timer.handle(TimerInput::Press, at(START + 4_000));
+        let _ = timer.handle(TimerInput::Press, at(START + 4_000));
         assert_eq!(
             timer.handle(TimerInput::Cancel, at(START + 4_100)),
             Some(TimerEvent::Discarded)
@@ -840,7 +850,7 @@ mod tests {
     #[test]
     fn duplicate_press_while_holding_during_inspection_does_not_restart_the_hold() {
         let mut timer = inspecting();
-        timer.handle(TimerInput::Press, at(START + 1_000));
+        let _ = timer.handle(TimerInput::Press, at(START + 1_000));
         assert_eq!(timer.handle(TimerInput::Press, at(START + 1_200)), None);
         assert_eq!(
             timer.handle(TimerInput::Release, at(START + 1_300)),
@@ -908,7 +918,7 @@ mod tests {
     #[test]
     fn the_countdown_keeps_running_while_holding_during_inspection() {
         let mut timer = inspecting();
-        timer.handle(TimerInput::Press, at(START + 1_000));
+        let _ = timer.handle(TimerInput::Press, at(START + 1_000));
         let holding = timer.view(at(START + 1_000 + THRESHOLD - 1));
         assert_eq!(holding.phase, TimerPhase::Holding);
         assert_eq!(holding.inspection.map(|i| i.remaining_ms), Some(13_701));
@@ -921,7 +931,7 @@ mod tests {
     #[test]
     fn early_release_during_inspection_returns_to_inspecting_without_resetting_the_countdown() {
         let mut timer = inspecting();
-        timer.handle(TimerInput::Press, at(START + 1_000));
+        let _ = timer.handle(TimerInput::Press, at(START + 1_000));
         assert_eq!(
             timer.handle(TimerInput::Release, at(START + 1_000 + THRESHOLD - 1)),
             None
@@ -933,8 +943,8 @@ mod tests {
     #[test]
     fn a_hold_can_be_retried_after_an_early_release_during_inspection() {
         let mut timer = inspecting();
-        timer.handle(TimerInput::Press, at(START + 1_000));
-        timer.handle(TimerInput::Release, at(START + 1_100));
+        let _ = timer.handle(TimerInput::Press, at(START + 1_000));
+        let _ = timer.handle(TimerInput::Release, at(START + 1_100));
         assert_eq!(
             start_solve_at(&mut timer, 5_000),
             Some(TimerEvent::SolveStarted)
@@ -989,7 +999,7 @@ mod tests {
     fn a_dnf_from_inspection_still_reports_the_measured_time_in_the_stopped_view() {
         let mut timer = inspecting();
         start_solve_at(&mut timer, 20_000);
-        timer.handle(TimerInput::Press, at(START + 20_000 + 8_765));
+        let _ = timer.handle(TimerInput::Press, at(START + 20_000 + 8_765));
         let view = timer.view(at(START + 40_000));
         assert_eq!(view.phase, TimerPhase::Stopped);
         assert_eq!(view.elapsed, Some(raw(8_765).as_solve_time()));
@@ -999,7 +1009,7 @@ mod tests {
     fn the_penalty_is_decided_at_the_start_release_not_the_hold_press() {
         // Pressed at 14 500 ms (no penalty yet) but released at 15 000 ms.
         let mut late = inspecting();
-        late.handle(TimerInput::Press, at(START + 14_500));
+        let _ = late.handle(TimerInput::Press, at(START + 14_500));
         assert_eq!(
             late.handle(TimerInput::Release, at(START + 15_000)),
             Some(TimerEvent::SolveStarted)
@@ -1014,8 +1024,8 @@ mod tests {
 
         // Pressed at 16 700 ms (+2 range) but released at 17 000 ms.
         let mut dnf = inspecting();
-        dnf.handle(TimerInput::Press, at(START + 16_700));
-        dnf.handle(TimerInput::Release, at(START + 17_000));
+        let _ = dnf.handle(TimerInput::Press, at(START + 16_700));
+        let _ = dnf.handle(TimerInput::Release, at(START + 17_000));
         assert_eq!(
             dnf.handle(TimerInput::Press, at(START + 22_000)),
             Some(TimerEvent::SolveFinished {
@@ -1026,8 +1036,8 @@ mod tests {
 
         // Pressed at 14 000 ms and released at 14 999 ms: still no penalty.
         let mut on_time = inspecting();
-        on_time.handle(TimerInput::Press, at(START + 14_000));
-        on_time.handle(TimerInput::Release, at(START + 14_999));
+        let _ = on_time.handle(TimerInput::Press, at(START + 14_000));
+        let _ = on_time.handle(TimerInput::Release, at(START + 14_999));
         assert_eq!(
             on_time.handle(TimerInput::Press, at(START + 19_999)),
             Some(TimerEvent::SolveFinished {
@@ -1063,7 +1073,7 @@ mod tests {
     fn after_a_solve_with_inspection_the_next_press_and_release_starts_a_new_inspection() {
         let mut timer = inspecting();
         start_solve_at(&mut timer, 5_000);
-        timer.handle(TimerInput::Press, at(START + 10_000));
+        let _ = timer.handle(TimerInput::Press, at(START + 10_000));
         assert_eq!(phase(&timer, START + 10_000), TimerPhase::Stopped);
         assert_eq!(timer.handle(TimerInput::Release, at(START + 10_100)), None);
         assert_eq!(phase(&timer, START + 10_100), TimerPhase::Idle);
@@ -1110,10 +1120,56 @@ mod tests {
     #[test]
     fn with_inspection_off_a_long_wait_never_applies_a_penalty() {
         let mut timer = timer();
-        timer.handle(TimerInput::Press, at(1_000));
-        timer.handle(TimerInput::Release, at(100_000));
+        let _ = timer.handle(TimerInput::Press, at(1_000));
+        let _ = timer.handle(TimerInput::Release, at(100_000));
         assert_eq!(
             timer.handle(TimerInput::Press, at(105_000)),
+            Some(TimerEvent::SolveFinished {
+                raw_time: raw(5_000),
+                penalty: Penalty::None,
+            })
+        );
+    }
+
+    #[test]
+    fn release_in_idle_with_inspection_is_ignored() {
+        let mut timer = wca_timer();
+        assert_eq!(timer.handle(TimerInput::Release, at(1_000)), None);
+        assert_eq!(phase(&timer, 1_000), TimerPhase::Idle);
+        // The ignored release must not have armed inspection.
+        assert_eq!(timer.handle(TimerInput::Release, at(1_100)), None);
+        assert_eq!(phase(&timer, 1_100), TimerPhase::Idle);
+    }
+
+    #[test]
+    fn cancel_in_idle_with_inspection_is_ignored() {
+        let mut timer = wca_timer();
+        assert_eq!(timer.handle(TimerInput::Cancel, at(1_000)), None);
+        assert_eq!(phase(&timer, 1_000), TimerPhase::Idle);
+    }
+
+    /// Timestamps from the caller are not trusted to be ordered, so a solve
+    /// start released before inspection began has no elapsed inspection time
+    /// (`MonotonicMillis::saturating_since` clamps to zero) and takes no
+    /// penalty.
+    #[test]
+    fn a_start_release_before_the_inspection_start_has_no_penalty() {
+        let mut timer = Timer::new(TimerConfig {
+            hold_threshold_ms: 0,
+            inspection: InspectionMode::Wca,
+        });
+        let _ = timer.handle(TimerInput::Press, at(100_000));
+        assert_eq!(
+            timer.handle(TimerInput::Release, at(100_000)),
+            Some(TimerEvent::InspectionStarted)
+        );
+        let _ = timer.handle(TimerInput::Press, at(90_000));
+        assert_eq!(
+            timer.handle(TimerInput::Release, at(90_000)),
+            Some(TimerEvent::SolveStarted)
+        );
+        assert_eq!(
+            timer.handle(TimerInput::Press, at(95_000)),
             Some(TimerEvent::SolveFinished {
                 raw_time: raw(5_000),
                 penalty: Penalty::None,

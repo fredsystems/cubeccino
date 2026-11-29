@@ -10,6 +10,7 @@
 //! A3 and Regulation A4d. Every function takes the milliseconds elapsed since
 //! inspection started.
 
+use conv2::ValueInto;
 use cubeccino_core::Penalty;
 
 use crate::view::{InspectionView, InspectionWarning};
@@ -79,7 +80,7 @@ pub fn warning_after(elapsed_ms: u64) -> InspectionWarning {
 /// going and the pending penalty reaches a DNF.
 pub fn view_after(elapsed_ms: u64) -> InspectionView {
     let allowance = i64::from(PLUS_TWO_FROM_MS);
-    let elapsed = i64::try_from(elapsed_ms).unwrap_or(i64::MAX);
+    let elapsed: i64 = elapsed_ms.value_into().unwrap_or(i64::MAX);
     InspectionView {
         remaining_ms: allowance.saturating_sub(elapsed),
         warning: warning_after(elapsed_ms),

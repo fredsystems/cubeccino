@@ -11,7 +11,7 @@
 //! after it started, and the reported time is exactly the time between the
 //! start release and the stop press.
 
-use cubeccino_core::Penalty;
+use cubeccino_core::{Penalty, RawTime};
 use cubeccino_timer::{
     InspectionMode, MonotonicMillis, Timer, TimerConfig, TimerEvent, TimerInput,
 };
@@ -29,11 +29,15 @@ fn any_input() -> impl Strategy<Value = TimerInput> {
 }
 
 /// Gaps are mostly short, so the hold threshold is crossed about half the time,
-/// with a tail long enough to cross every inspection boundary (up to 20 s).
+/// with a tail long enough to cross every inspection boundary (up to 20 s) and
+/// rare gaps of up to about 55 hours and about 58 days, so solves cross the raw
+/// time cap and `u32::MAX` milliseconds.
 fn any_gap_ms() -> impl Strategy<Value = u64> {
     prop_oneof![
-        6 => 0_u64..=400,
-        3 => 0_u64..=20_000,
+        60 => 0_u64..=400,
+        30 => 0_u64..=20_000,
+        8 => 0_u64..=200_000_000,
+        2 => 0_u64..=5_000_000_000,
     ]
 }
 
@@ -52,12 +56,20 @@ fn any_steps() -> impl Strategy<Value = Vec<Step>> {
     prop::collection::vec((any_input(), any_gap_ms()), 0..200)
 }
 
+/// Mostly a modest start, occasionally a reading far into the `u64` range so
+/// large timestamps are exercised. `replay` adds gaps with `saturating_add`, so
+/// no start can overflow.
 fn any_start_ms() -> impl Strategy<Value = u64> {
-    0_u64..=1_000_000_000
+    prop_oneof![
+        9 => 0_u64..=1_000_000_000,
+        1 => (u64::MAX / 2)..=(u64::MAX / 2 + 1_000_000),
+    ]
 }
 
-/// What one input did: when it arrived and the event it produced.
+/// What one input did: what it was, when it arrived and the event it
+/// produced.
 struct Observation {
+    input: TimerInput,
     at: u64,
     event: Option<TimerEvent>,
 }
@@ -70,11 +82,17 @@ fn replay(config: TimerConfig, start_ms: u64, steps: &[Step]) -> Vec<Observation
     let mut observations = Vec::with_capacity(steps.len());
     let _ = timer.view(MonotonicMillis::new(now));
     for &(input, gap_ms) in steps {
-        now += gap_ms;
+        // Saturating, so a start near `u64::MAX` cannot overflow; timestamps
+        // stay non-decreasing either way.
+        now = now.saturating_add(gap_ms);
         let at = MonotonicMillis::new(now);
         let event = timer.handle(input, at);
         let _ = timer.view(at);
-        observations.push(Observation { at: now, event });
+        observations.push(Observation {
+            input,
+            at: now,
+            event,
+        });
     }
     observations
 }
@@ -161,6 +179,86 @@ proptest! {
                     prop_assert_eq!(penalty, Penalty::None);
                 }
                 Some(TimerEvent::SolveStarted | TimerEvent::Discarded) | None => {}
+            }
+        }
+    }
+
+    /// A stop press discards the solve only when it ran longer than the raw
+    /// time cap, and the cap is the only reason it can: a solve that fits is
+    /// always finished, never discarded.
+    #[test]
+    fn a_stop_press_discards_only_a_solve_longer_than_the_raw_time_cap(
+        config in any_config(),
+        start_ms in any_start_ms(),
+        steps in any_steps(),
+    ) {
+        let cap = u64::from(RawTime::MAX.millis());
+        let mut started_at: Option<u64> = None;
+        for observation in replay(config, start_ms, &steps) {
+            match observation.event {
+                Some(TimerEvent::SolveStarted) => started_at = Some(observation.at),
+                Some(TimerEvent::SolveFinished { .. }) => started_at = None,
+                Some(TimerEvent::Discarded) => {
+                    if let (TimerInput::Press, Some(started)) = (observation.input, started_at) {
+                        prop_assert!(
+                            observation.at - started > cap,
+                            "a solve of {} ms was discarded below the cap of {cap} ms",
+                            observation.at - started,
+                        );
+                    }
+                    started_at = None;
+                }
+                Some(TimerEvent::InspectionStarted) | None => {}
+            }
+        }
+    }
+
+    /// With WCA inspection the penalty follows the time from the start of
+    /// inspection to the release that starts the solve: none below 15 s, `+2`
+    /// from 15 s up to but excluding 17 s, and a DNF from 17 s (WCA
+    /// Regulations A4d1, A4d1+, A4d2 and A4d2+). The finished solve carries
+    /// that penalty.
+    #[test]
+    fn with_wca_inspection_the_penalty_follows_the_time_to_the_start_release(
+        hold_threshold_ms in 0_u32..=1_000,
+        start_ms in any_start_ms(),
+        steps in any_steps(),
+    ) {
+        let config = TimerConfig {
+            hold_threshold_ms,
+            inspection: InspectionMode::Wca,
+        };
+        let mut inspection_started: Option<u64> = None;
+        let mut expected: Option<Penalty> = None;
+        for observation in replay(config, start_ms, &steps) {
+            match observation.event {
+                Some(TimerEvent::InspectionStarted) => inspection_started = Some(observation.at),
+                Some(TimerEvent::SolveStarted) => {
+                    prop_assert!(
+                        inspection_started.is_some(),
+                        "a solve started without an inspection"
+                    );
+                    if let Some(inspected) = inspection_started {
+                        let elapsed = observation.at - inspected;
+                        expected = Some(if elapsed >= 17_000 {
+                            Penalty::Dnf
+                        } else if elapsed >= 15_000 {
+                            Penalty::PlusTwo
+                        } else {
+                            Penalty::None
+                        });
+                    }
+                }
+                Some(TimerEvent::SolveFinished { penalty, .. }) => {
+                    prop_assert_eq!(Some(penalty), expected);
+                    inspection_started = None;
+                    expected = None;
+                }
+                Some(TimerEvent::Discarded) => {
+                    inspection_started = None;
+                    expected = None;
+                }
+                None => {}
             }
         }
     }

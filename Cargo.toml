@@ -22,6 +22,7 @@ clap = { version = "4.6.10", features = ["derive"] }
 clap-cargo = { version = "0.19.1", features = ["cargo_metadata"] }
 clap-verbosity-flag = "3.0.4"
 color-eyre = "0.6.5"
+conv2 = "0.4.2"
 # Dioxus and its CLI (`dx`, from the dev shell) must stay on the same minor
 # line; the dev shell's `dioxus-cli` is the version `dx` reports.
 dioxus = { version = "0.7.10", features = ["router"] }

@@ -15,8 +15,8 @@
 //! - Pure and deterministic. The caller supplies every timestamp as a
 //!   [`MonotonicMillis`] reading; this crate never reads a clock, so every
 //!   transition is unit-testable and the same code runs on wasm32.
-//! - WCA inspection behaviour (15 s, 8 s / 12 s warnings, +2 and DNF) follows
-//!   the WCA Regulations; see the `cubeccino-wca-rules` skill.
+//! - WCA inspection behaviour (15 s +2 and 17 s DNF, 8 s / 12 s warnings)
+//!   follows the WCA Regulations; see the `cubeccino-wca-rules` skill.
 //! - No knowledge of audio, the DOM, or any UI framework.
 //!
 //! Drive a [`Timer`] with [`Timer::handle`] and read what to display from

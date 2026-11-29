@@ -10,7 +10,8 @@ use cubeccino_core::{Penalty, SolveTime};
 /// The phase the timer is in, for choosing what to display.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum TimerPhase {
-    /// Waiting for the trigger.
+    /// Waiting for the trigger. With inspection on, this also covers the
+    /// trigger being down in idle, before the release that starts inspection.
     Idle,
     /// Counting down inspection time.
     Inspecting,
@@ -29,11 +30,14 @@ pub enum TimerPhase {
 pub struct TimerView {
     /// The current phase.
     pub phase: TimerPhase,
-    /// The time to show: the running time while running, the final time once
-    /// stopped. `None` when there is no time to show, including a stopped
-    /// solve that was too long to record.
+    /// The time to show: the running time while running; once stopped, the
+    /// raw time without any penalty (the penalty is in
+    /// [`TimerEvent::SolveFinished`](crate::TimerEvent::SolveFinished)).
+    /// `None` when there is no time to show, including a stopped solve that
+    /// was too long to record.
     pub elapsed: Option<SolveTime>,
-    /// The inspection countdown, while inspecting.
+    /// The inspection countdown while inspection is running, including while
+    /// holding or ready during inspection; `None` otherwise.
     pub inspection: Option<InspectionView>,
 }
 
@@ -41,9 +45,10 @@ pub struct TimerView {
 /// 2026, article A3 and Regulation A4d).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct InspectionView {
-    /// Milliseconds left of the 15 second allowance (WCA Regulation A3a1).
-    /// Negative once the allowance is used. Inspection does not end by
-    /// itself, so it keeps decreasing until the solve starts or is cancelled.
+    /// Milliseconds left of the 15 second allowance. The allowance is strictly
+    /// less than 15 seconds (WCA Regulation A3a1), so this is zero at exactly
+    /// 15 seconds and negative after. Inspection does not end by itself, so
+    /// it keeps decreasing until the solve starts or is cancelled.
     pub remaining_ms: i64,
     /// Which warning point has been reached.
     pub warning: InspectionWarning,
