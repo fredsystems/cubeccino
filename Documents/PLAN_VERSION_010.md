@@ -693,8 +693,10 @@ Deliverable: round-trip tests for every face, amount and depth form;
 rejection tests (`R3`, `Rw'2`, empty tokens); inverse-of-inverse identity.
 
 **Done (baadaf5).** `Move` fields are private behind `Move::new`, which
-rejects depth 0 (`ScrambleError::ZeroDepth`); only canonical spellings parse
-(`2Rw` and `03Rw` are rejected), so `Display` round-trips exactly. Adds
+rejects depth 0 (`ScrambleError::ZeroDepth`). The final review (c108ee3)
+made `2Rw` parse as `Rw` per WCA Regulation 12a2+; `1Rw`, `03Rw` and
+rotations are rejected, and `Display` is canonical (`Rw`), so
+`parse(display(m)) == m`. `InvalidMove` keeps at most 32 characters. Adds
 `Face::axis` and `Axis` for the generator. Maximum depth is `layers / 2`.
 
 #### 4.3 — Facelet model
@@ -756,7 +758,7 @@ Deliverable: tests for dispatch and `preview` of a known scramble.
 **Done (9521765).** `RandomState` returns `ScrambleError::Unsupported {
 puzzle, kind }` without drawing from the rng. `preview` keeps its infallible
 signature through the new `CubeState::for_puzzle` and a crate-internal
-`apply_scramble` (a `Scramble`'s moves already fit its puzzle); this touched
+`CubeState::scrambled` (a `Scramble`'s moves already fit its puzzle); this touched
 `error.rs` and `cube.rs` beyond the listed scope.
 
 #### 4.6 — Random-state 2x2/3x3/4x4 via twsearch (conditional on 4.1)
@@ -817,6 +819,21 @@ generation exists. Baseline (Criterion mean estimate, 2026-11-29, dev shell,
   half-depth move on `D`, `L` or `B`; regenerated and re-checked goldens.
 - Scheduling: Task 4, before merge, if the orchestrator approves the
   narrower move set; otherwise the orchestrator reschedules it.
+
+##### 4.C2 — Each turn rebuilds every sticker
+
+- Surface point: final review of Task 4.
+- Impact: `CubeState::turn` recomputes all `6n²` sticker positions and
+  allocates a new vector per move, so `preview/7x7` costs about 230 µs. That
+  is fine once per scramble, but too slow if the preview were recomputed on
+  every render.
+- Scope of fix: Task 7's scramble preview component; `cubeccino-scramble`
+  only if a per-render call is unavoidable.
+- Approach: compute `preview` once per new scramble (memoised with the
+  scramble), never per frame. If profiling still shows it, touch only the
+  turned layers in `turn` and compare against the `preview/7x7` baseline.
+- Verification: the 7.3 review confirms `preview` runs once per scramble.
+- Scheduling: Task 7 (7.3, scramble bar and preview).
 
 ---
 
