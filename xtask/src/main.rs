@@ -324,8 +324,19 @@ fn app_clippy_args(app: AppTarget) -> Vec<&'static str> {
 /// Whether [`css`] keeps running and recompiles on change.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CssMode {
+    /// Compile once and exit.
     Once,
+    /// Recompile on change until stdin closes.
+    ///
+    /// This is what `cargo xtask css --watch` uses: a person runs it directly,
+    /// and Tailwind exiting on stdin EOF stops a watcher orphaned by its
+    /// parent going away.
     Watch,
+    /// Recompile on change even after stdin closes.
+    ///
+    /// Only for a watcher that xtask itself stops, such as the one [`serve`]
+    /// runs alongside `dx`.
+    WatchAlways,
 }
 
 impl CssMode {
@@ -362,8 +373,10 @@ fn css_args(mode: CssMode, output: CssOutput) -> Vec<&'static str> {
     if output == CssOutput::Minified {
         args.push("--minify");
     }
-    if mode == CssMode::Watch {
-        args.push("--watch");
+    match mode {
+        CssMode::Once => {}
+        CssMode::Watch => args.push("--watch"),
+        CssMode::WatchAlways => args.push("--watch=always"),
     }
     args
 }
@@ -375,6 +388,16 @@ enum ServePlatform {
     Web,
     /// The native desktop renderer.
     Desktop,
+}
+
+/// The `tailwindcss` arguments for the stylesheet watcher [`serve`] runs.
+///
+/// [`serve`] stops the watcher itself, so it must not depend on stdin: with
+/// bare `--watch`, Tailwind exits as soon as stdin is closed (for example
+/// under `</dev/null` or a detached terminal) and the stylesheet silently
+/// stops updating.
+fn serve_watcher_args() -> Vec<&'static str> {
+    css_args(CssMode::WatchAlways, CssOutput::Readable)
 }
 
 /// The `dx` arguments serving the app on one [`ServePlatform`].
@@ -534,7 +557,7 @@ fn css(mode: CssMode, output: CssOutput) -> Result<()> {
 fn serve(platform: ServePlatform) -> Result<()> {
     ensure_css()?;
     let root = workspace_root()?;
-    let tailwind = cmd("tailwindcss", css_args(CssMode::Watch, CssOutput::Readable)).dir(&root);
+    let tailwind = cmd("tailwindcss", serve_watcher_args()).dir(&root);
     tracing::info!("running command: {:?}", tailwind);
     let watcher = tailwind.start()?;
     let dx = cmd("dx", serve_args(platform)).dir(&root).run_with_trace();
@@ -737,7 +760,8 @@ mod tests {
     use super::{
         APP_TARGETS, AppTarget, Args, CSS_INPUT, Command, CssMode, CssOutput, ServePlatform,
         WASM_EXCLUDED, WASM_LIBRARIES, app_clippy_args, css_args, css_is_missing,
-        root_from_manifest_dir, serve_args, wasm_library_check_args, workspace_root,
+        root_from_manifest_dir, serve_args, serve_watcher_args, wasm_library_check_args,
+        workspace_root,
     };
     use clap::{CommandFactory, Parser};
     use std::path::Path;
@@ -875,6 +899,41 @@ mod tests {
                 "--watch"
             ]
         );
+    }
+
+    #[test]
+    fn css_watch_always_keeps_watching_when_stdin_closes() {
+        assert_eq!(
+            css_args(CssMode::WatchAlways, CssOutput::Minified),
+            [
+                "-i",
+                "cubeccino/styles/main.css",
+                "-o",
+                "cubeccino/assets/main.css",
+                "--minify",
+                "--watch=always"
+            ]
+        );
+    }
+
+    #[test]
+    fn serve_watcher_keeps_watching_when_stdin_closes() {
+        assert_eq!(
+            serve_watcher_args(),
+            [
+                "-i",
+                "cubeccino/styles/main.css",
+                "-o",
+                "cubeccino/assets/main.css",
+                "--watch=always"
+            ]
+        );
+    }
+
+    #[test]
+    fn the_css_watch_flag_selects_the_stdin_bound_watcher() {
+        assert_eq!(CssMode::from_flag(true), CssMode::Watch);
+        assert_eq!(CssMode::from_flag(false), CssMode::Once);
     }
 
     #[test]

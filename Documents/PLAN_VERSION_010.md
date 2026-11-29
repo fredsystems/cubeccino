@@ -1305,6 +1305,9 @@ Verification: unit test of the watcher arguments.
 
 Scheduling: Task 6, before merge.
 
+**Done (2026-11-29).** `CssMode::WatchAlways` (`--watch=always`) for `serve`'s watcher via
+`serve_watcher_args`; `cargo xtask css --watch` keeps bare `--watch`, as decided above.
+
 ---
 
 ## Task 7 — Timer screen
