@@ -17,10 +17,14 @@ use super::ThemeSettings;
 /// The embedded values are the static ASCII strings from
 /// [`attribute_value`](super::Flavor::attribute_value), so no escaping is
 /// needed.
+///
+/// The script ends in `return null;` because the web evaluator treats a
+/// script that returns nothing as a failed one.
 fn theme_script(settings: ThemeSettings) -> String {
     format!(
         "document.documentElement.setAttribute(\"data-flavor\", \"{}\");\n\
-         document.documentElement.setAttribute(\"data-accent\", \"{}\");",
+         document.documentElement.setAttribute(\"data-accent\", \"{}\");\n\
+         return null;",
         settings.flavor.attribute_value(),
         settings.accent.attribute_value(),
     )
@@ -57,6 +61,12 @@ mod tests {
         assert!(
             script.contains("document.documentElement.setAttribute(\"data-accent\", \"teal\")")
         );
+    }
+
+    #[test]
+    fn theme_script_returns_null_so_the_web_evaluator_does_not_report_failure() {
+        let script = theme_script(ThemeSettings::default());
+        assert!(script.ends_with("\nreturn null;"));
     }
 
     #[test]

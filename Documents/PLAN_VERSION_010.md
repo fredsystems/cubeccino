@@ -949,6 +949,8 @@ Verification: the updated unit test; `cargo xtask test`, `lint-clippy`.
 
 Scheduling: Task 6, immediately after 6.3 (before 6.4).
 
+**Done (2026-11-29).** `theme_script` ends in `return null;`, with a test.
+
 ---
 
 ## Task 7 — Timer screen
