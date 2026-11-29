@@ -85,6 +85,8 @@ jobs:
         run: |
           nix develop .#ci --impure --command bash -e -c '
             set -euxo pipefail
+            # asset! needs the generated stylesheet before the clippy hook compiles the app
+            cargo xtask css
             pre-commit run --all-files
             cargo xtask check-app
             cargo xtask check-docs

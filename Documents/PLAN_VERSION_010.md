@@ -941,6 +941,10 @@ Verification: CI `build-and-check` passes on the Task 6 PR from a clean checkout
 Scheduling: Task 6, before merge; needs the orchestrator to grant the
 `ci.yml` scope or choose the alternative.
 
+**Done (2026-11-29).** Orchestrator chose the CI step: `build-and-check` runs
+`cargo xtask css` before `pre-commit run --all-files` (`tailwindcss` is in the `ci`
+shell); clean-checkout simulation passes the clippy hook.
+
 #### 6.C2 — Spurious theme warning on the web renderer
 
 Surface point: 6.2, found during 6.3. The web evaluator in `dioxus-web` 0.7.10
