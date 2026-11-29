@@ -15,7 +15,7 @@
 use std::{
     io,
     path::{Path, PathBuf},
-    process::Output,
+    process::{Output, Stdio},
 };
 
 use clap::{Parser, Subcommand, ValueEnum};
@@ -328,15 +328,10 @@ enum CssMode {
     Once,
     /// Recompile on change until stdin closes.
     ///
-    /// This is what `cargo xtask css --watch` uses: a person runs it directly,
-    /// and Tailwind exiting on stdin EOF stops a watcher orphaned by its
-    /// parent going away.
+    /// Tailwind exits on stdin EOF, which stops a watcher orphaned by its
+    /// parent going away. `cargo xtask css --watch` hands it the terminal's
+    /// stdin; [`serve`] hands it a pipe it owns.
     Watch,
-    /// Recompile on change even after stdin closes.
-    ///
-    /// Only for a watcher that xtask itself stops, such as the one [`serve`]
-    /// runs alongside `dx`.
-    WatchAlways,
 }
 
 impl CssMode {
@@ -376,7 +371,6 @@ fn css_args(mode: CssMode, output: CssOutput) -> Vec<&'static str> {
     match mode {
         CssMode::Once => {}
         CssMode::Watch => args.push("--watch"),
-        CssMode::WatchAlways => args.push("--watch=always"),
     }
     args
 }
@@ -392,12 +386,11 @@ enum ServePlatform {
 
 /// The `tailwindcss` arguments for the stylesheet watcher [`serve`] runs.
 ///
-/// [`serve`] stops the watcher itself, so it must not depend on stdin: with
-/// bare `--watch`, Tailwind exits as soon as stdin is closed (for example
-/// under `</dev/null` or a detached terminal) and the stylesheet silently
-/// stops updating.
+/// Bare `--watch`: Tailwind exits when its stdin closes. [`serve`] owns the
+/// watcher's stdin pipe, so it neither exits early when xtask's own stdin is
+/// closed, e.g. under `</dev/null`, nor outlives an xtask that dies.
 fn serve_watcher_args() -> Vec<&'static str> {
-    css_args(CssMode::WatchAlways, CssOutput::Readable)
+    css_args(CssMode::Watch, CssOutput::Readable)
 }
 
 /// The `dx` arguments serving the app on one [`ServePlatform`].
@@ -554,17 +547,32 @@ fn css(mode: CssMode, output: CssOutput) -> Result<()> {
 ///
 /// Tailwind runs in the background for as long as `dx` does; it is stopped
 /// whether `dx` succeeds or fails, and `dx`'s result is returned.
+///
+/// The watcher's stdin is a pipe owned by this process rather than xtask's own
+/// stdin. Tailwind exits when its stdin closes, so the watcher neither exits
+/// early when xtask's stdin is closed (for example under `</dev/null`) nor
+/// outlives an xtask that dies without cleaning up: the operating system
+/// closes the pipe and Tailwind exits.
 fn serve(platform: ServePlatform) -> Result<()> {
     ensure_css()?;
     let root = workspace_root()?;
-    let tailwind = cmd("tailwindcss", serve_watcher_args()).dir(&root);
+    let mut tailwind = std::process::Command::new("tailwindcss");
+    tailwind
+        .args(serve_watcher_args())
+        .current_dir(&root)
+        .stdin(Stdio::piped());
     tracing::info!("running command: {:?}", tailwind);
-    let watcher = tailwind.start()?;
+    let mut watcher = tailwind.spawn()?;
     let dx = cmd("dx", serve_args(platform)).dir(&root).run_with_trace();
     // Tailwind is useless without `dx`; a failure to stop it must not hide
-    // the result of the serve itself.
+    // the result of the serve itself. Closing its stdin first lets it exit on
+    // its own; the kill covers a watcher that is slow to notice.
+    drop(watcher.stdin.take());
     if let Err(err) = watcher.kill() {
         tracing::warn!("failed to stop tailwindcss: {err}");
+    }
+    if let Err(err) = watcher.wait() {
+        tracing::warn!("failed to reap tailwindcss: {err}");
     }
     dx?;
     Ok(())
@@ -902,22 +910,7 @@ mod tests {
     }
 
     #[test]
-    fn css_watch_always_keeps_watching_when_stdin_closes() {
-        assert_eq!(
-            css_args(CssMode::WatchAlways, CssOutput::Minified),
-            [
-                "-i",
-                "cubeccino/styles/main.css",
-                "-o",
-                "cubeccino/assets/main.css",
-                "--minify",
-                "--watch=always"
-            ]
-        );
-    }
-
-    #[test]
-    fn serve_watcher_keeps_watching_when_stdin_closes() {
+    fn serve_watcher_uses_bare_watch() {
         assert_eq!(
             serve_watcher_args(),
             [
@@ -925,7 +918,7 @@ mod tests {
                 "cubeccino/styles/main.css",
                 "-o",
                 "cubeccino/assets/main.css",
-                "--watch=always"
+                "--watch"
             ]
         );
     }

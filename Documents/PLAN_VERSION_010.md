@@ -1308,8 +1308,11 @@ Verification: unit test of the watcher arguments.
 
 Scheduling: Task 6, before merge.
 
-**Done (2026-11-29).** `CssMode::WatchAlways` (`--watch=always`) for `serve`'s watcher via
-`serve_watcher_args`; `cargo xtask css --watch` keeps bare `--watch`, as decided above.
+**Done (2026-11-29).** Revised after review: `--watch=always` let the watcher outlive an
+xtask killed on its own, so `serve` instead spawns Tailwind (bare `--watch`) with a stdin
+pipe xtask owns: it survives `</dev/null` and exits on EOF when xtask dies. `cargo xtask
+css --watch` is unchanged. Pipe behaviour checked in the dev shell (exits on close,
+keeps running while open).
 
 ---
 
