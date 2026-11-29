@@ -710,6 +710,14 @@ Deliverable: for every size, every move applied four times is the identity;
 its inverse is solved; one golden test per size comparing the U face after a
 fixed algorithm to hand-verified colours.
 
+**Done (84852a7).** Turns rotate 3D sticker coordinates instead of per-face
+strip tables, which is generic in size and depth. `solved` and `apply` return
+`Result` (layer range and over-deep moves are rejected, state untouched);
+`apply` takes `Move` by value since it is `Copy`. Cross-checked with
+hand-written strip tables for every face and depth, a hand-derived `R F`, and
+the known orders of `R U` (105 on 3x3, 15 on 2x2). Golden U faces after
+`B U' R U` (wide variants on 4x4+) were re-derived by the task lead.
+
 #### 4.4 — Random-move generator
 
 Scope: `cubeccino-scramble/Cargo.toml`, `cubeccino-scramble/src/random_move.rs`,
