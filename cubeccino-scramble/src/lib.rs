@@ -15,8 +15,10 @@
 //!   are reproducible and golden scrambles can be pinned.
 //! - Produces data, not markup: preview rendering lives in the app crate.
 
+mod cube;
 mod error;
 mod notation;
 
+pub use cube::{Color, CubeState};
 pub use error::ScrambleError;
 pub use notation::{Algorithm, Amount, Axis, Face, Move};

@@ -203,7 +203,7 @@ impl Move {
 }
 
 /// The deepest move accepted on a cube with `layers` layers.
-const fn max_depth(layers: u8) -> Result<u8, ScrambleError> {
+pub const fn max_depth(layers: u8) -> Result<u8, ScrambleError> {
     if layers < MIN_LAYERS || layers > MAX_LAYERS {
         return Err(ScrambleError::LayersOutOfRange { layers });
     }
