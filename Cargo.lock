@@ -1158,6 +1158,7 @@ dependencies = [
 name = "cubeccino-scramble"
 version = "0.1.0-alpha.0"
 dependencies = [
+ "criterion",
  "cubeccino-core",
  "rand 0.10.4",
  "rand_chacha 0.10.0",
