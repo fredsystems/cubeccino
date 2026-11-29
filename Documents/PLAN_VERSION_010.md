@@ -143,6 +143,10 @@ round-trip of each variant.
 
 Prohibitions: no floats anywhere; no `Display` yet (2.5).
 
+**Done.** `SolveTime` keeps the bare-number wire format but uses serde
+`try_from`/`into` so deserialisation re-checks `MAX`; `uuid` is added in 2.3,
+where it is first used; `serde_json` is a dev-dependency for the round-trip tests.
+
 #### 2.2 — Puzzle
 
 Scope: `cubeccino-core/src/puzzle.rs`, `cubeccino-core/src/lib.rs`.

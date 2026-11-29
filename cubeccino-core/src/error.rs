@@ -1,0 +1,27 @@
+// Copyright (C) 2026 Fred Clausen
+// Use of this source code is governed by an MIT-style
+// license that can be found in the LICENSE file or at
+// https://opensource.org/licenses/MIT.
+
+//! Errors raised when a domain invariant would be violated.
+
+use thiserror::Error;
+
+/// A domain invariant of `cubeccino-core` was violated.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum CoreError {
+    /// A solve time exceeded [`SolveTime::MAX`](crate::SolveTime::MAX).
+    #[error("solve time of {millis} ms exceeds the maximum of {max} ms")]
+    SolveTimeOutOfRange {
+        /// The rejected duration in milliseconds.
+        millis: u32,
+        /// The largest accepted duration in milliseconds.
+        max: u32,
+    },
+    /// Adding a +2 penalty pushed a time past the maximum solve time.
+    #[error("+2 penalty on a raw time of {raw_millis} ms exceeds the maximum solve time")]
+    PenaltyOverflow {
+        /// The raw time, before the penalty, in milliseconds.
+        raw_millis: u32,
+    },
+}

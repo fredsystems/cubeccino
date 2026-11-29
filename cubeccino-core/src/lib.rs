@@ -18,3 +18,11 @@
 //!   `wasm32-unknown-unknown`.
 //! - Identifiers are client-generated UUIDv7 so records created offline (the
 //!   desktop and mobile apps) can sync without server round-trips.
+
+mod error;
+mod penalty;
+mod time;
+
+pub use error::CoreError;
+pub use penalty::Penalty;
+pub use time::{SolveResult, SolveTime};
