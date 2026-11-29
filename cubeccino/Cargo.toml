@@ -17,6 +17,7 @@ ignored = ["wasm-bindgen"]
 
 [dependencies]
 dioxus.workspace = true
+serde.workspace = true
 
 # A direct dependency only so the exact `=` pin in the workspace manifest
 # governs the version Dioxus resolves; see the comment there. Nothing in the
@@ -32,6 +33,9 @@ default = []
 desktop = ["dioxus/desktop"]
 mobile = ["dioxus/mobile"]
 web = ["dioxus/web"]
+
+[dev-dependencies]
+serde_json.workspace = true
 
 [lints]
 workspace = true

@@ -871,6 +871,10 @@ Deliverable: unit tests that every `Flavor`/`Accent` serialises to exactly
 the attribute value present in `styles/catppuccin.css` (the test reads the
 CSS file and checks each selector exists).
 
+**Done (2026-11-29).** `Flavor` / `Accent` / `ThemeSettings` with `ALL`, attribute values,
+labels and serde; context signal plus `apply_theme` via `document::eval`. A provisional
+`ThemePicker` in `app.rs` makes switching usable until the header's theme menu.
+
 #### 6.3 — Local persistence
 
 Scope: `cubeccino/src/storage.rs`, `cubeccino/src/app.rs`, `cubeccino/Cargo.toml`.

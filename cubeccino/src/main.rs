@@ -15,34 +15,9 @@
 //! `cubeccino-stats` and persistence in `cubeccino-store` (see the
 //! `cubeccino-architecture` skill).
 
-use dioxus::prelude::*;
+mod app;
+mod theme;
 
 fn main() {
-    dioxus::launch(App);
-}
-
-/// The compiled Tailwind stylesheet.
-///
-/// `cargo xtask css` generates this file from `cubeccino/styles/`; it is a
-/// build artefact and is not committed. `asset!` fails the build when it is
-/// missing, which is why every xtask path that builds the app compiles it
-/// first.
-#[expect(
-    clippy::volatile_composites,
-    reason = "Dioxus 0.7's `asset!` (manganis) expands to a `read_volatile` of its `&[u8]` \
-              link-section data so the linker keeps the asset; the read is in third-party \
-              macro code this crate cannot change"
-)]
-const MAIN_CSS: Asset = asset!("/assets/main.css");
-
-/// The root component.
-#[component]
-fn App() -> Element {
-    rsx! {
-        document::Stylesheet { href: MAIN_CSS }
-        main {
-            h1 { "Cubeccino" }
-            p { "Scaffold only; the timer arrives with v0.1.0." }
-        }
-    }
+    dioxus::launch(app::App);
 }
