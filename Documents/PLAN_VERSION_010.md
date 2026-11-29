@@ -728,7 +728,9 @@ Scope: `cubeccino-scramble/Cargo.toml`, `cubeccino-scramble/src/random_move.rs`,
 
 What: `random_move_scramble(puzzle, rng) -> Scramble`. Lengths: 2x2 11,
 3x3 25, 4x4 40, 5x5 60, 6x6 80, 7x7 100. Allowed depths: 1 on 2x2/3x3,
-1–2 on 4x4/5x5, 1–3 on 6x6/7x7. Constraint: within a run of consecutive
+1–2 on 4x4/5x5, 1–3 on 6x6/7x7; on even cubes the half-depth move
+(depth `layers / 2`) is drawn only on U, R and F, so 2x2 uses U, R, F only
+(decided in 4.C1). Constraint: within a run of consecutive
 moves on the same axis, no (face, depth) pair repeats -- this removes
 cancellations and redundant commuting sequences. Amounts uniform.
 
@@ -810,15 +812,21 @@ generation exists. Baseline (Criterion mean estimate, 2026-11-29, dev shell,
   constraint was meant to prevent. Scrambles stay valid; they are slightly
   weaker than their length suggests. Odd cubes are unaffected.
 - Scope of fix: `cubeccino-scramble/src/random_move.rs` and its golden tests.
-- Approach (needs an orchestrator decision, as it narrows the move set the
-  plan specifies): on even cubes, draw depth `layers / 2` only on `U`, `R`
-  and `F` (on 2x2 that means only `U`, `R`, `F`). This matches the common
-  random-move convention as remembered from csTimer; confirm against
-  csTimer's scrambler source before implementing.
+- Decision (orchestrator, 2026-11-29): on even cubes, draw depth
+  `layers / 2` only on `U`, `R` and `F` (on 2x2 that means only `U`, `R`,
+  `F`); odd cubes unchanged. This is the rule of TNoodle, the WCA's official
+  scrambler (`CubePuzzle.CubeState.getScrambleSuccessors` in
+  `thewca/tnoodle-lib`, which skips L, D and B for the half-depth move of an
+  even cube); it is a reference implementation, not a WCA regulation.
 - Verification: a test that no generated even-cube scramble contains a
   half-depth move on `D`, `L` or `B`; regenerated and re-checked goldens.
-- Scheduling: Task 4, before merge, if the orchestrator approves the
-  narrower move set; otherwise the orchestrator reschedules it.
+- Scheduling: Task 4, before merge.
+- **Done (d9332f5).** The allowed pairs are built once per scramble. Only the
+  2x2, 4x4 and 6x6 goldens changed; the task lead hand-checked them. Against
+  the 4.7 baseline, `generate/random_move/*` is 20–54% faster in the same
+  session where the untouched `generate/random_state/*` moved about 2%. An
+  earlier per-draw filter cost odd cubes 12–14% and was reworked before
+  commit.
 
 ##### 4.C2 — Each turn rebuilds every sticker
 
