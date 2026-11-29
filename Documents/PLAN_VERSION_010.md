@@ -873,7 +873,8 @@ CSS file and checks each selector exists).
 
 **Done (2026-11-29).** `Flavor` / `Accent` / `ThemeSettings` with `ALL`, attribute values,
 labels and serde; context signal plus `apply_theme` via `document::eval`. A provisional
-`ThemePicker` in `app.rs` makes switching usable until the header's theme menu.
+`ThemePicker` in `app.rs` made switching usable until the header's theme menu
+(replaced in 6.4).
 
 #### 6.3 — Local persistence
 
@@ -975,6 +976,140 @@ Verification: `cargo xtask lint-clippy`, `cargo xtask test`.
 Scheduling: Task 6, in the 6.4 commit (needed for that commit to be green).
 
 **Done (2026-11-29).** Removed in the 6.4 commit.
+
+#### 6.C4 — Layout contrast, colour-only state and theming gaps
+
+Surface point: final Task 6 review of 6.4. In Latte, `text-subtext0` on
+`bg-base` / `bg-mantle`, `text-subtext1` on `bg-surface0`, `text-text` on
+`bg-surface1` / `bg-surface2`, the `text-accent` heading and `text-base` on
+`bg-accent` fall below WCAG 2.2 AA 4.5:1; the selected flavour is shown by
+colour alone; bare `shadow` emits Tailwind's black shadow colour; the panel
+class carries `flex` alongside `hidden`; the pickers use `aria-pressed`
+instead of the radio-group pattern; the puzzle `select` lacks the focus
+ring; the `-` placeholders read as "dash"; `FlavourPicker` mixes spellings;
+the colour-scan test misses arbitrary values; two tests restate constants.
+
+Impact: theming-skill accessibility rules not met in Latte.
+
+Scope of fix: `cubeccino/src/layout/{mod,header,sidebar}.rs`,
+`cubeccino/src/theme/mod.rs` (label test only).
+
+Approach: AA-passing token pairs, a non-colour selected marker, `shadow-crust`,
+radio-group ARIA, a contrast test that parses all four flavours of
+`styles/catppuccin.css` for every text/background pair the layout uses.
+
+Verification: the contrast test; `cargo xtask test`, `lint-clippy`.
+
+Scheduling: Task 6, after the final review, before the report.
+
+#### 6.C5 — xtask paths relative to the current directory
+
+Surface point: final Task 6 review of 6.1. `ensure_css`, `css` and `serve`
+resolve `cubeccino/...` against the current directory, so `cargo xtask
+check-app` from a subdirectory fails; `Serve` lacks a `visible_alias`.
+
+Impact: xtask app paths only work from the workspace root.
+
+Scope of fix: `xtask/src/main.rs`.
+
+Approach: resolve the workspace root from `CARGO_MANIFEST_DIR` and run
+`tailwindcss` / `dx` there; add an alias and group `Serve` with `Css`.
+
+Verification: a unit test for the root resolution; `cargo xtask check-app`
+from `cubeccino/`.
+
+Scheduling: Task 6, after 6.C4.
+
+#### 6.C6 — Storage error type and untested theme-persistence wiring
+
+Surface point: final Task 6 review of 6.3. `StorageError` hand-implements
+`Display` / `Error` (repo rule: `thiserror`); the "no save before restore"
+rule in `app.rs` has no test; a theme picked while the restore is pending is
+overwritten, and the restored (or default) value is written straight back;
+the `LocalStore` context is provided but unused.
+
+Impact: a regression could silently overwrite a stored theme.
+
+Scope of fix: `cubeccino/src/storage.rs`, `cubeccino/src/app.rs`,
+`cubeccino/Cargo.toml`, workspace `Cargo.toml`, `Cargo.lock`.
+
+Approach: `thiserror`; the restore/save decisions as pure functions with
+tests; the hook reads the store from context; a headless `VirtualDom` test
+with the in-memory backend where Dioxus supports it.
+
+Verification: the new tests; `cargo xtask test`, `lint-clippy`, `cargo machete`.
+
+Scheduling: Task 6, after 6.C5.
+
+#### 6.C7 — Theme menu stays open when focus tabs out
+
+Surface point: final Task 6 review of 6.4. Escape only closes the panel while
+focus is inside it; tabbing out leaves it open (permitted for a non-modal
+disclosure, but inconsistent with outside-click dismissal).
+
+Impact: minor keyboard-UX inconsistency.
+
+Scope of fix: `cubeccino/src/layout/header.rs`.
+
+Approach: close on focus leaving the menu wrapper, sharing the approach with
+the settings dialog's focus handling.
+
+Verification: manual keyboard check recorded in the PR.
+
+Scheduling: Task 7, subtask 7.6 (the settings dialog adds the second popover
+and needs the same focus-dismiss behaviour).
+
+#### 6.C8 — Desktop `localStorage` persistence across restarts
+
+Surface point: final Task 6 review of 6.3. `dioxus-desktop` 0.7.10 creates
+its WebKitGTK context with no data directory on Linux; whether
+`localStorage` survives an app restart is unverified.
+
+Impact: desktop users could lose the theme (and later the solves) on restart.
+
+Scope of fix: `cubeccino/src/main.rs` (desktop launch config) if it fails.
+
+Approach: maintainer check during the 6.4 sign-off (pick Latte, restart
+`dx serve --platform desktop`); if lost, launch with a persistent data
+directory.
+
+Verification: the maintainer check.
+
+Scheduling: Task 6, with the 6.4 MAINTAINER sign-off.
+
+#### 6.C9 — Flash of the default theme before restore
+
+Surface point: final Task 6 review of 6.3. Mocha paints until the async
+restore finishes for users with another saved theme.
+
+Impact: a brief flash on load.
+
+Scope of fix: the web HTML shell.
+
+Approach: an inline head script that applies `cubeccino.v1.theme` before the
+wasm bundle loads.
+
+Verification: manual reload check in Latte.
+
+Scheduling: Task 23 (PWA and release workflow owns the web HTML shell).
+
+#### 6.C10 — Accent focus ring contrast with light accents in Latte
+
+Surface point: final Task 6 review of 6.4. The theming skill mandates an
+accent-coloured focus ring; light accents (yellow, rosewater, ...) on Latte
+backgrounds may fall below WCAG 1.4.11's 3:1 for UI components.
+
+Impact: weak focus visibility for some flavour/accent combinations.
+
+Scope of fix: `cubeccino/src/layout/mod.rs` (`FOCUS_RING`) or the skill.
+
+Approach: maintainer decision at the 6.4 sign-off: keep the accent ring,
+add a contrasting double ring (`outline-text` inner plus accent), or amend
+the skill.
+
+Verification: the 6.4 visual sign-off.
+
+Scheduling: Task 6, with the 6.4 MAINTAINER sign-off.
 
 ---
 
