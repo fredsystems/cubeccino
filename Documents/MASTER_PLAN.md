@@ -43,11 +43,11 @@ with. Android precedes iOS because it builds on the Linux dev shell.
 | #  | Task                                      | Version | Status        | Depends on |
 | -- | ----------------------------------------- | ------- | ------------- | ---------- |
 | 1  | Publish and CI bring-up (MAINTAINER)      | v0.1.0  | Complete      | —          |
-| 2  | Core domain types                         | v0.1.0  | Pending merge | 1          |
-| 3  | Timer state machine                       | v0.1.0  | In progress   | 2          |
+| 2  | Core domain types                         | v0.1.0  | Complete      | 1          |
+| 3  | Timer state machine                       | v0.1.0  | Complete      | 2          |
 | 4  | Scramble generation and cube model        | v0.1.0  | In progress   | 2          |
 | 5  | Statistics engine                         | v0.1.0  | In progress   | 2          |
-| 6  | App shell, theming and asset pipeline     | v0.1.0  | Planned       | 1          |
+| 6  | App shell, theming and asset pipeline     | v0.1.0  | In progress   | 1          |
 | 7  | Timer screen                              | v0.1.0  | Planned       | 3, 4, 5, 6 |
 | 8  | Cube management                           | v0.1.0  | Planned       | 7          |
 | 9  | Fixture capture and protocol verification | v0.2.0  | Stub          | 8          |
@@ -76,10 +76,10 @@ with. Android precedes iOS because it builds on the Linux dev shell.
 | # | Started    | Completed  | Notes                                                   |
 | - | ---------- | ---------- | ------------------------------------------------------- |
 | 1 | 2026-11-29 | 2026-11-29 | Repository created and pushed; ruleset mirrors freminal |
-| 2 | 2026-11-29 | —          |                                                         |
-| 3 | 2026-11-29 | —          |                                                         |
+| 2 | 2026-11-29 | 2026-11-29 | PR #3; display follows WCA 9f1/9f2                      |
+| 3 | 2026-11-29 | 2026-11-29 | PR #5; inspection per WCA A3a1, A4d1, A4d2              |
 | 4 | 2026-11-29 | —          |                                                         |
 | 5 | 2026-11-29 | —          |                                                         |
-| 6 | —          | —          |                                                         |
+| 6 | 2026-11-29 | —          |                                                         |
 | 7 | —          | —          |                                                         |
 | 8 | —          | —          |                                                         |
