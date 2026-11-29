@@ -41,6 +41,11 @@ v0.1.0/v0.2.0 is imported into the account on first sign-in.
 - **Local import**: on first sign-in the client offers to upload the
   `localStorage` log; ids are already UUIDv7 so the import is a plain push.
 
+## Scheduled cleanup entries
+
+- **2.C5** (Task 14): `Cube` gains a creation timestamp together with the
+  sync columns; see `PLAN_VERSION_010.md`, entry 2.C5.
+
 ## Open questions (decide at activation)
 
 - Passkeys in this version or later.

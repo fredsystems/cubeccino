@@ -81,6 +81,10 @@ Add `CODECOV_TOKEN`, `GH_ACCESS_TOKEN` (merge-queue skipper) and `PAT`
 (flake updates) as repository secrets. Install the Renovate and Codecov apps
 for the repository.
 
+**Done (2026-11-29).** `PAT` and `CODECOV_TOKEN` added and the Renovate and
+Codecov apps installed by the maintainer; `GH_ACCESS_TOKEN` is supplied by the
+organisation.
+
 #### 1.3 — First CI run
 
 Open a trivial PR (for example the README badge row) and confirm every job
@@ -88,6 +92,9 @@ in `.github/workflows/ci.yml` passes. Any failure is fixed in this task
 before Task 2 starts. In particular confirm the `build-and-check` job's
 `nix develop .#ci` shell builds WebKitGTK from the binary cache rather than
 from source.
+
+**Done (2026-11-29).** PR #2 passed every job after tracking
+`.cargo/config.toml`; WebKitGTK is copied from `cache.nixos.org`, not built.
 
 ---
 
@@ -103,8 +110,9 @@ enforced at construction and serde support.
   `display.rs`. `lib.rs` re-exports the public types.
 - Dependencies: `serde` (derive), `thiserror`, `uuid` (with `serde`).
   The `id-generation` feature enables `uuid/v7` and the `generate()`
-  constructors; library crates never enable it, the app does. On wasm32 the
-  app enables `uuid/js` for randomness.
+  constructors; library crates never enable it, the app does. The feature
+  also enables `uuid/js`, so wasm32 builds get randomness without further
+  configuration (2.C4).
 - Errors: one `CoreError` enum in `error.rs` with a variant per invariant.
 
 ### Subtasks (Task 2)
@@ -136,6 +144,12 @@ round-trip of each variant.
 
 Prohibitions: no floats anywhere; no `Display` yet (2.5).
 
+**Done.** `SolveTime` keeps the bare-number wire format but uses serde
+`try_from`/`into` so deserialisation re-checks `MAX`; `uuid` is added in 2.3,
+where it is first used; `serde_json` is a dev-dependency for the round-trip tests.
+Superseded by 2.C1: `from_raw` takes a `RawTime` and is infallible, and
+`PenaltyOverflow` is gone.
+
 #### 2.2 — Puzzle
 
 Scope: `cubeccino-core/src/puzzle.rs`, `cubeccino-core/src/lib.rs`.
@@ -148,6 +162,9 @@ WCA event id as the string form; `FromStr` accepts the same ids;
 
 Deliverable: tests for the id round-trip of every variant, `layers`, and an
 unknown id rejected with `CoreError::UnknownPuzzle`.
+
+**Done.** Serde names are per-variant renames, with a test pinning them to
+`wca_event_id`; `error.rs` also gained the `UnknownPuzzle` variant.
 
 #### 2.3 — Identifiers and timestamps
 
@@ -169,6 +186,10 @@ Deliverable: tests for Display/FromStr round-trip, a distinct type per id
 (a compile-fail is not needed; a doc comment states it), and under
 `--features id-generation` that two generated ids are distinct and ordered
 by creation.
+
+**Done.** `uuid` added here (first use); `error.rs` gained `InvalidId`; the
+generation tests run in `cargo xtask test` because libraries are tested with
+all features.
 
 #### 2.4 — Validated text, cube, session and solve
 
@@ -201,20 +222,216 @@ Deliverable: tests for trimming, empty and over-length rejection (including
 a multi-byte character count), deserialisation rejecting invalid text, and
 `Solve::result` with each penalty.
 
+**Done.** Struct fields are public (invariants live in the field types);
+`BoundedText` exposes `MAX_CHARS`; `error.rs` gained `EmptyText` and `TextTooLong`.
+Since 2.C1, `raw_time` is a `RawTime` and `result()` is infallible. See also
+2.C3, 2.C5 and 2.C7.
+
 #### 2.5 — Time display
 
 Scope: `cubeccino-core/src/display.rs`, `cubeccino-core/src/lib.rs`.
 
-What: `Precision { Hundredths, Thousandths }`;
-`format_result(result: SolveResult, precision: Precision) -> String`.
-Formats `DNF`, `S.ss`, `M:SS.ss` (and `.sss`), truncating -- not rounding --
-to the precision, citing the WCA Regulation on truncating single results
-(look up and cite the current number). `format_average(millis: u64,
-precision) -> String` rounds to the nearest hundredth for averages per the
-corresponding regulation (cite it). Load `cubeccino-wca-rules`.
+What (rewritten 2026-11-29 with the maintainer's decisions; WCA Regulations
+version April 1, 2026):
 
-Deliverable: boundary tests (59.999 s, 60.000 s, 9:59.99, truncation of
-x.xx9, average rounding at .xx5).
+- `Precision { Hundredths, Thousandths }`.
+- `format_result(result: SolveResult, precision: Precision) -> String` for
+  single results. `SolveResult::Dnf` is `"DNF"`.
+- `format_average(sum_millis: u64, count: NonZeroU32, precision: Precision)
+  -> String` for averages and means. It rounds the exact rational
+  `sum_millis / count` **once**, with integer arithmetic only (no floats;
+  widen to `u128` so no input can overflow). A DNF average is displayed by
+  the caller as `format_result(SolveResult::Dnf, _)`.
+- `Hundredths` follows the WCA exactly, with one 10-minute threshold:
+  - Singles under 10 minutes are truncated to hundredths (Regulation 9f1).
+  - Singles of 10 minutes or more are truncated to whole seconds
+    (Regulation 9f2).
+  - Averages and means under 10 minutes are rounded to the nearest
+    hundredth, half up (Regulation 9f1).
+  - Averages and means of 10 minutes or more are rounded to the nearest
+    second, half up (Regulation 9f2: X.49 becomes X, X.50 becomes X+1).
+  - An average of exactly 10:00.000 uses 9f2. 9f1 says "under 10 minutes"
+    and 9f2 says "over 10 minutes" for averages, which leaves exactly 10
+    minutes uncovered. Our reading is one threshold, "10 minutes or more",
+    for singles and averages alike. The doc comment states this reading.
+  - The threshold is applied to the exact value, before truncating or
+    rounding. The layout is chosen from the truncated or rounded value. For
+    example, an average of 9:59.995 rounds to `10:00.00`, and an average of
+    59.996 s is shown as `1:00.00`.
+- `Thousandths` is an explicit **non-WCA** mode, documented as such. Singles
+  show the exact stored milliseconds at every length, with no 10-minute
+  rule. Averages are rounded half up to the nearest millisecond from the sum
+  and count.
+- Layout: below one minute `S.ss` (`0.50`, `59.99`); 1 to 59 minutes
+  `M:SS.ss`; one hour or more `H:MM:SS.ss`. Each form has `.sss` in
+  `Thousandths`, and no fraction where 9f2 applies (whole seconds): `10:00`,
+  `1:02:03`. In `Thousandths`, `1:02:03.456`.
+
+Load `cubeccino-wca-rules`.
+
+Deliverable:
+
+- Boundary tests: 59.999 s (`59.99`); 60.000 s (`1:00.00`); 9:59.99 and
+  9:59.999 (`9:59.99`); 10:00.000 and 10:00.999 (`10:00`); 59:59.99
+  (`59:59`) and 1:00:00 (`1:00:00`) in `Hundredths`, with the same values
+  in `Thousandths`; truncation of x.xx9; `DNF`.
+- Average rounding: at .xx5 (half up) and .xx4; at the 9f2 half second
+  (X.499 and X.500); an exact 10:00.000 average; 9:59.995 rounding up to
+  `10:00.00`.
+- Regression: the mean of 12.344, 12.345 and 12.345 (sum 37 034 ms, count 3)
+  is `12.34`.
+- `Thousandths` average rounding half up (sum 3, count 2 is `0.002`), and a
+  `u64::MAX` sum does not panic.
+
+**Decided (2026-11-29).** The maintainer settled the five open questions
+recorded here earlier, and the contract above states the decisions. Task 5's
+design carries the matching requirement that averages keep their sum and
+count.
+
+**Done.** `display.rs`: one truncation function, one rounding function and
+one renderer, all integer arithmetic in `u128`. The lib.rs crate doc now
+mentions display. `Precision` also derives `Default` (`Hundredths`) and
+snake_case serde, because Task 7 persists the user's choice.
+
+#### Cleanup entries (Task 2)
+
+##### 2.C1 — `+2` overflow makes every `Solve::result` fallible
+
+- Surface point: final review of 2.1–2.4 (commit 2833732).
+- Impact: `raw_time` may be as large as `SolveTime::MAX`, so `MAX` with
+  `PlusTwo` is representable (the fields are public and deserialisable).
+  `SolveResult::from_raw` and `Solve::result` therefore return `Result` for
+  every solve. Every consumer (the timer in Task 3, statistics in Task 5, the
+  solve list in Task 7) must decide what `PenaltyOverflow` means, so that
+  rule ends up scattered across the consumers.
+- Scope of fix: `cubeccino-core/src/time.rs`, `solve.rs`, `error.rs`,
+  `lib.rs`.
+- Decision (maintainer, 2026-11-29): cap the raw time at
+  `SolveTime::MAX - 2 s`. Every construction path rejects a raw time above
+  the cap, deserialisation included. `SolveResult::from_raw` and
+  `Solve::result` become infallible.
+- Approach: a `RawTime` newtype in `time.rs`, capped at
+  `RawTime::MAX = SolveTime::MAX - 2 s`, validated in `from_millis` and in
+  serde (`try_from = "u32"`), with `CoreError::RawTimeOutOfRange`.
+  `Solve::raw_time` becomes a `RawTime`, so the fields stay public and the
+  invariant lives in the field type. `from_raw(RawTime, Penalty) ->
+  SolveResult` is infallible, and `CoreError::PenaltyOverflow` is removed.
+  Consumer impact: Task 3's `TimerEvent::SolveFinished.raw_time` is a
+  `RawTime` (see 2.C6).
+- Verification: boundary tests at the cap (accepted, and `+2` reaches
+  exactly `SolveTime::MAX`) and at cap + 1 ms (rejected, by the constructor
+  and by deserialisation); `cargo xtask test`.
+- Scheduling: Task 2, before 2.5.
+- **Done.** `RawTime` in `time.rs`; `from_raw` and `Solve::result` are
+  infallible `const fn`s, and a compile-time assertion ties the cap to
+  `SolveTime::MAX`.
+
+##### 2.C2 — No CI gate builds the pure library crates for wasm32
+
+- Surface point: final review of 2.1–2.4.
+- Impact: `cargo xtask check-app` is the only wasm32 build, and the app does
+  not yet depend on `cubeccino-core`, `-timer`, `-scramble` or `-stats`. A
+  change that breaks wasm32 in those crates would pass CI until Task 7 wires
+  them into the app.
+- Scope of fix: `xtask/src/main.rs`.
+- Approach: add `cargo check --target wasm32-unknown-unknown` (no features)
+  for `cubeccino-core`, `cubeccino-timer`, `cubeccino-scramble` and
+  `cubeccino-stats` to `check-app`, or to a new step that `ci` runs.
+- Verification: the step runs in `cargo xtask ci` and fails on a deliberate
+  wasm32-only compile error in a library crate, for example
+  `#[cfg(target_arch = "wasm32")] compile_error!("probe");` (checked locally,
+  then reverted). A compile check cannot catch code that compiles for wasm32
+  but panics at run time, such as `std::time::Instant::now()`; that stays the
+  job of the crates' "no clocks" rule and review.
+- Scheduling: Task 6, alongside 6.1, which already edits `xtask/src/main.rs`.
+
+##### 2.C3 — `BoundedText` accepts control and invisible characters
+
+- Surface point: final review of 2.1–2.4.
+- Impact: `str::trim` strips only Unicode white space, so a name made of
+  `U+200B` or `U+0000` is accepted although nothing is visible. Single-line
+  names (`CubeName`, `SessionName`) can contain line breaks.
+- Scope of fix: `cubeccino-core/src/text.rs`, `error.rs`.
+- Approach: reject `char::is_control` characters, with line breaks allowed
+  only in multi-line fields (`Comment`), and reject text made only of
+  invisible format characters. Add a single-line / multi-line marker to the
+  type if needed.
+- Verification: tests for NUL, zero-width-only, and a newline in a name
+  (rejected) versus a newline in a comment (accepted).
+- Scheduling: Task 8. Cube management is the first UI that takes typed names
+  and notes, so the rule must be in core before then.
+
+##### 2.C4 — `id-generation` enables `uuid/js` itself
+
+- Surface point: final review of 2.1–2.4.
+- Impact: without the change, every crate that enables `id-generation` for
+  wasm32 must also remember `uuid/js`.
+- Scope of fix: `cubeccino-core/Cargo.toml`, the crate docs, and this
+  plan's Task 2 design note.
+- Decision (maintainer, 2026-11-29): approved on two conditions, both
+  verified by the task lead against uuid 1.29.3:
+  - `js` adds no dependencies or behaviour off wasm32. `wasm-bindgen` is
+    under
+    `cfg(all(target_family = "wasm", any(target_os = "unknown", target_os = "none")))`,
+    and `js-sys` is under the same cfg narrowed further to
+    `target_feature = "atomics"`. Every `feature = "js"` code path in `src/rng.rs` and
+    `src/timestamp.rs` sits under the same cfg. The native `cargo tree` is
+    unchanged.
+  - A wasm32 build of `cubeccino-core` with `id-generation` plus `uuid/js`
+    compiles with no extra RUSTFLAGS. On wasm, uuid uses its vendored
+    WebCrypto source through `wasm-bindgen` (resolved to the pinned 0.2.130).
+    `getrandom` is a uuid dependency only off wasm, so getrandom's
+    `getrandom_backend` cfg is not needed.
+- Approach: `id-generation = ["uuid/v7", "uuid/js"]`. Update the Cargo.toml
+  comment, the crate `# Features` docs, and the design note above.
+- Verification: `cargo check -p cubeccino-core --target
+  wasm32-unknown-unknown --features id-generation` succeeds;
+  `cargo xtask test`.
+- Scheduling: Task 2, with 2.C1.
+- **Done.** The feature enables `uuid/js`; `Cargo.lock` is unchanged; the
+  wasm32 check with `id-generation` passes.
+
+##### 2.C5 — `Cube` has no creation timestamp
+
+- Surface point: final review of 2.1–2.4.
+- Impact: `Session` has `created_at`, but `Cube` has no timestamp.
+- Scope of fix: `cubeccino-core/src/cube.rs` and the cube table.
+- Approach: add the field together with the sync-ready columns
+  (`cubeccino-database`). Follow the stored-records rule in the crate docs:
+  the new field is `Option` or `#[serde(default)]`.
+- Verification: v0.1 cube JSON without the field still deserialises.
+- Scheduling: Task 14, where the sync columns are decided for every synced
+  table.
+  `PLAN_VERSION_030.md` points back to this entry.
+
+##### 2.C6 — Converting the timer's elapsed time into `RawTime`
+
+- Surface point: final review of 2.1–2.4.
+- Impact: Task 3 computes the raw time as a `u64` difference of
+  `MonotonicMillis` and must turn it into a `RawTime` (2.C1), including a
+  solve longer than `RawTime::MAX`. Task 3's design names `raw_time:
+  SolveTime` in `TimerEvent::SolveFinished`; that field is a `RawTime`.
+- Scope of fix: `cubeccino-timer`.
+- Approach: `u32::try_from` followed by `RawTime::from_millis` inside the
+  timer. Task 3 decides how it handles an over-long solve. A new core
+  constructor is requested from the orchestrator only if call sites repeat.
+- Verification: a timer test for a solve longer than 24 h.
+- Scheduling: Task 3 (3.1).
+
+##### 2.C7 — Text errors do not name the field
+
+- Surface point: final review of 2.1–2.4.
+- Impact: `EmptyText` and `TextTooLong` carry no field name. A failed
+  deserialisation of a whole `Solve` reports only serde's position.
+- Scope of fix: `cubeccino-core/src/error.rs` or the import layer.
+- Approach: the importer attaches the field name and record index when it
+  reports errors, and core stays field-agnostic unless that proves
+  insufficient.
+- Verification: an import test with a bad name reports the field and the
+  record.
+- Scheduling: Task 20 (import and export), the first place where a user
+  needs per-field error reports.
+  `PLAN_VERSION_040.md` points back to this entry.
 
 ---
 
@@ -237,7 +454,8 @@ optional WCA inspection, deterministic and fully unit-tested. Load
   MonotonicMillis) -> Option<TimerEvent>`, `Timer::view(&self, now:
   MonotonicMillis) -> TimerView`.
 - `TimerEvent { InspectionStarted, SolveStarted, SolveFinished { raw_time:
-  SolveTime, penalty: Penalty }, Discarded }`.
+  RawTime, penalty: Penalty }, Discarded }`. `raw_time` is a `RawTime`,
+  capped two seconds below `SolveTime::MAX` (see 2.C1 and 2.C6).
 - `TimerView { phase: TimerPhase, elapsed: Option<SolveTime>,
   inspection: Option<InspectionView> }`,
   `InspectionView { remaining_ms: i64, warning: InspectionWarning,
@@ -262,6 +480,9 @@ What: all types above; the `InspectionMode::Off` flow: Press in `Idle` ->
 Deliverable: unit tests for every transition, including release at exactly
 the threshold (ready), 1 ms before (idle), and that the stop is measured at
 press, not release.
+
+Carries cleanup entry 2.C6: converting the measured duration into a
+`RawTime`, including a solve longer than `RawTime::MAX`.
 
 #### 3.2 — WCA inspection
 
@@ -408,9 +629,19 @@ exactly. Load `cubeccino-wca-rules`.
 
 - Functions take `&[SolveResult]` in chronological order (oldest first), so
   the crate does not depend on how solves are stored.
-- `Average` results are `AverageResult { Millis(u64), Dnf }`, kept in exact
-  integer milliseconds (sum / count with the remainder carried for
-  rounding at display through `cubeccino-core::format_average`).
+- `Average` results are an `AverageResult` that is either a DNF or the
+  exact sum and count of the counted results, displayed through
+  `cubeccino-core::format_average` (see the requirement below). Comparisons
+  between averages, such as finding the best average, should be exact, for
+  example by cross-multiplying (`sum_a * count_b` against `sum_b * count_a`
+  in `u128`), and never compare rounded values.
+- **Requirement (maintainer decision, recorded with Task 2):**
+  `AverageResult` carries the exact sum and count of the counted results,
+  for example `Mean { sum_millis: u64, count: NonZeroU32 }`, never
+  pre-rounded milliseconds. `cubeccino-core::format_average(sum_millis,
+  count, precision)` rounds the exact rational once. Rounding to milliseconds
+  first would round twice and can display the wrong hundredth. Task 5 picks
+  the exact type; this requirement is fixed.
 - Trimming: `trim_count(n) = ceil(n * 5 / 100)` per side for `n >= 12`; for
   `n = 5` it is 1; `n < 5` is not an average (means only). Documented as the
   community convention, not a WCA rule, except ao5 (cite the regulation).
@@ -479,6 +710,9 @@ working flavour/accent switcher on web and desktop. Load
 
 Scope: `xtask/src/main.rs`, `cubeccino/src/main.rs`, `cubeccino/assets/`
 (new directory, `.gitkeep` only), `.gitignore`.
+
+Carries cleanup entry 2.C2: a wasm32 `cargo check` gate for the pure library
+crates, in `xtask/src/main.rs`.
 
 What: the app loads the compiled stylesheet with
 `const MAIN_CSS: Asset = asset!("/assets/main.css")` and
@@ -631,7 +865,10 @@ Scope: `cubeccino/src/settings.rs`, `cubeccino/src/layout/header.rs`,
 
 What: a settings dialog for inspection (off / WCA), hold threshold
 (0–1000 ms, step 50) and time precision; persisted through `LocalStore` and
-applied to the controller's `TimerConfig`.
+applied to the controller's `TimerConfig`. Time precision is
+`cubeccino_core::Precision`, and all time text goes through
+`cubeccino_core::format_result` and `format_average`. The app does not
+format times itself.
 
 ---
 
@@ -639,6 +876,9 @@ applied to the controller's `TimerConfig`.
 
 **Goal.** Users record which physical cube they are using; every solve
 carries its cube.
+
+Carries cleanup entry 2.C3: rejecting control and invisible characters in
+`BoundedText`, before the cube forms accept typed names.
 
 ### Subtasks (Task 8)
 
