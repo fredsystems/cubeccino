@@ -1062,6 +1062,9 @@ version = "0.1.0-alpha.0"
 [[package]]
 name = "cubeccino-timer"
 version = "0.1.0-alpha.0"
+dependencies = [
+ "cubeccino-core",
+]
 
 [[package]]
 name = "darling"

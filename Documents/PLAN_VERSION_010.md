@@ -417,6 +417,10 @@ snake_case serde, because Task 7 persists the user's choice.
   constructor is requested from the orchestrator only if call sites repeat.
 - Verification: a timer test for a solve longer than 24 h.
 - Scheduling: Task 3 (3.1).
+- **Done.** Fixed in 3.1. The timer uses `u32::try_from`, then
+  `RawTime::from_millis`. A stop past the cap emits `TimerEvent::Discarded`
+  and invents no time. Tests cover the cap exactly, the cap + 1 ms, 90 000 000 ms
+  and more than `u32::MAX` ms. No new core constructor was needed.
 
 ##### 2.C7 — Text errors do not name the field
 
@@ -483,6 +487,13 @@ press, not release.
 
 Carries cleanup entry 2.C6: converting the measured duration into a
 `RawTime`, including a solve longer than `RawTime::MAX`.
+
+**Done.** `MonotonicMillis` has `new`, `millis` and `saturating_since`, and
+backwards timestamps measure as 0 ms. Ignored inputs leave the state alone.
+Cancel while holding or stopped returns to `Idle` without an event. A solve
+longer than `RawTime::MAX` stops as `Discarded` (`Stopped`, no time), and the
+running display saturates at the cap. `cubeccino-core` is a crate-local path
+dependency.
 
 #### 3.2 — WCA inspection
 
