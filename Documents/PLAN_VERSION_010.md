@@ -692,6 +692,11 @@ Depth above the puzzle's half-size is rejected by a separate
 Deliverable: round-trip tests for every face, amount and depth form;
 rejection tests (`R3`, `Rw'2`, empty tokens); inverse-of-inverse identity.
 
+**Done (baadaf5).** `Move` fields are private behind `Move::new`, which
+rejects depth 0 (`ScrambleError::ZeroDepth`); only canonical spellings parse
+(`2Rw` and `03Rw` are rejected), so `Display` round-trips exactly. Adds
+`Face::axis` and `Axis` for the generator. Maximum depth is `layers / 2`.
+
 #### 4.3 — Facelet model
 
 Scope: `cubeccino-scramble/src/cube.rs`, `cubeccino-scramble/src/lib.rs`.
