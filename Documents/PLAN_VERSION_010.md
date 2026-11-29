@@ -910,6 +910,24 @@ and count, so a wrong count with an equal value fails.
 - Scheduling: Task 5, before the final report.
 - **Done.** `best_average_10000_ao100` after the fixes: 1.113 ms (−1.5%).
 
+##### 5.C4 — PR review fixes
+
+- Surface point: automated review of the Task 5 pull request.
+- Impact and approach: docs called the ao5 "the WCA average" although the
+  inputs are stored milliseconds, not 9f1-recorded results (now qualified, and
+  the crate docs say it is precision-agnostic; see 5.C1); the `average_of`
+  `u32::MAX` limit applies to the counted results after trimming, not the
+  input length (doc and the 5.1 note corrected); tests that promised to check
+  the exact sum and count compared by value, which would accept `{14, 1}` for
+  `{42, 3}` (now destructured in `average.rs` and the `rolling.rs` unit
+  tests). The 5.C1 decision was recorded in the same change.
+- Scope of fix: `cubeccino-stats/src/`, this section.
+- Verification: `cargo xtask test`, `cargo xtask lint-clippy`; a mutation to
+  an equal-value pair (33 345 / 3 as 11 115 / 1, and 36 000 / 3 as
+  12 000 / 1) fails the converted tests.
+- Scheduling: Task 5, before merge.
+- **Done** in 9eeb7e1.
+
 ---
 
 ## Task 6 — App shell, theming and asset pipeline
