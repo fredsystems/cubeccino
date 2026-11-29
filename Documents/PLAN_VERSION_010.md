@@ -219,6 +219,9 @@ Deliverable: tests for trimming, empty and over-length rejection (including
 a multi-byte character count), deserialisation rejecting invalid text, and
 `Solve::result` with each penalty.
 
+**Done.** Struct fields are public (invariants live in the field types);
+`BoundedText` exposes `MAX_CHARS`; `error.rs` gained `EmptyText` and `TextTooLong`.
+
 #### 2.5 — Time display
 
 Scope: `cubeccino-core/src/display.rs`, `cubeccino-core/src/lib.rs`.

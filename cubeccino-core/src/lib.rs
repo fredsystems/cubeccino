@@ -19,16 +19,24 @@
 //! - Identifiers are client-generated UUIDv7 so records created offline (the
 //!   desktop and mobile apps) can sync without server round-trips.
 
+mod cube;
 mod error;
 mod id;
 mod penalty;
 mod puzzle;
+mod session;
+mod solve;
+mod text;
 mod time;
 mod timestamp;
 
+pub use cube::{Cube, CubeStatus};
 pub use error::CoreError;
 pub use id::{CubeId, SessionId, SolveId, UserId};
 pub use penalty::Penalty;
 pub use puzzle::Puzzle;
+pub use session::Session;
+pub use solve::{Solve, TimingSource};
+pub use text::{BoundedText, Comment, CubeName, ScrambleText, SessionName};
 pub use time::{SolveResult, SolveTime};
 pub use timestamp::UtcMillis;

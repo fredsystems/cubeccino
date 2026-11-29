@@ -38,4 +38,15 @@ pub enum CoreError {
         /// The rejected input, verbatim.
         input: String,
     },
+    /// Text was empty once surrounding whitespace was trimmed.
+    #[error("text is empty after trimming whitespace")]
+    EmptyText,
+    /// Text was longer than the field allows.
+    #[error("text is {actual} characters long, exceeding the maximum of {max}")]
+    TextTooLong {
+        /// The largest accepted length in characters.
+        max: usize,
+        /// The length of the rejected text in characters, after trimming.
+        actual: usize,
+    },
 }
