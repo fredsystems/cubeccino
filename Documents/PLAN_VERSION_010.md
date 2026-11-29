@@ -147,6 +147,8 @@ Prohibitions: no floats anywhere; no `Display` yet (2.5).
 **Done.** `SolveTime` keeps the bare-number wire format but uses serde
 `try_from`/`into` so deserialisation re-checks `MAX`; `uuid` is added in 2.3,
 where it is first used; `serde_json` is a dev-dependency for the round-trip tests.
+Superseded by 2.C1: `from_raw` takes a `RawTime` and is infallible, and
+`PenaltyOverflow` is gone.
 
 #### 2.2 — Puzzle
 
@@ -222,6 +224,8 @@ a multi-byte character count), deserialisation rejecting invalid text, and
 
 **Done.** Struct fields are public (invariants live in the field types);
 `BoundedText` exposes `MAX_CHARS`; `error.rs` gained `EmptyText` and `TextTooLong`.
+Since 2.C1, `raw_time` is a `RawTime` and `result()` is infallible. See also
+2.C3, 2.C5 and 2.C7.
 
 #### 2.5 — Time display
 
@@ -286,7 +290,8 @@ count.
 
 **Done.** `display.rs`: one truncation function, one rounding function and
 one renderer, all integer arithmetic in `u128`. The lib.rs crate doc now
-mentions display.
+mentions display. `Precision` also derives `Default` (`Hundredths`) and
+snake_case serde, because Task 7 persists the user's choice.
 
 #### Cleanup entries (Task 2)
 
@@ -362,10 +367,11 @@ mentions display.
   plan's Task 2 design note.
 - Decision (maintainer, 2026-11-29): approved on two conditions, both
   verified by the task lead against uuid 1.29.3:
-  - `js` adds no dependencies or behaviour off wasm32. Its dependencies
-    (`wasm-bindgen`, `js-sys`) are under
+  - `js` adds no dependencies or behaviour off wasm32. `wasm-bindgen` is
+    under
     `cfg(all(target_family = "wasm", any(target_os = "unknown", target_os = "none")))`,
-    and every `feature = "js"` code path in `src/rng.rs` and
+    and `js-sys` is under the same cfg narrowed further to
+    `target_feature = "atomics"`. Every `feature = "js"` code path in `src/rng.rs` and
     `src/timestamp.rs` sits under the same cfg. The native `cargo tree` is
     unchanged.
   - A wasm32 build of `cubeccino-core` with `id-generation` plus `uuid/js`
@@ -393,6 +399,8 @@ mentions display.
 - Verification: v0.1 cube JSON without the field still deserialises.
 - Scheduling: Task 14, where the sync columns are decided for every synced
   table.
+  `PLAN_VERSION_030.md` (Task 14) needs a pointer back to this entry. That
+  file is outside Task 2's scope, so the orchestrator adds the pointer.
 
 ##### 2.C6 — Converting the timer's elapsed time into `RawTime`
 
@@ -421,6 +429,8 @@ mentions display.
   record.
 - Scheduling: Task 20 (import and export), the first place where a user
   needs per-field error reports.
+  `PLAN_VERSION_040.md` (Task 20) needs a pointer back to this entry. That
+  file is outside Task 2's scope, so the orchestrator adds the pointer.
 
 ---
 
@@ -443,7 +453,8 @@ optional WCA inspection, deterministic and fully unit-tested. Load
   MonotonicMillis) -> Option<TimerEvent>`, `Timer::view(&self, now:
   MonotonicMillis) -> TimerView`.
 - `TimerEvent { InspectionStarted, SolveStarted, SolveFinished { raw_time:
-  SolveTime, penalty: Penalty }, Discarded }`.
+  RawTime, penalty: Penalty }, Discarded }`. `raw_time` is a `RawTime`,
+  capped two seconds below `SolveTime::MAX` (see 2.C1 and 2.C6).
 - `TimerView { phase: TimerPhase, elapsed: Option<SolveTime>,
   inspection: Option<InspectionView> }`,
   `InspectionView { remaining_ms: i64, warning: InspectionWarning,
@@ -468,6 +479,9 @@ What: all types above; the `InspectionMode::Off` flow: Press in `Idle` ->
 Deliverable: unit tests for every transition, including release at exactly
 the threshold (ready), 1 ms before (idle), and that the stop is measured at
 press, not release.
+
+Carries cleanup entry 2.C6: converting the measured duration into a
+`RawTime`, including a solve longer than `RawTime::MAX`.
 
 #### 3.2 — WCA inspection
 
@@ -614,9 +628,12 @@ exactly. Load `cubeccino-wca-rules`.
 
 - Functions take `&[SolveResult]` in chronological order (oldest first), so
   the crate does not depend on how solves are stored.
-- `Average` results are `AverageResult { Millis(u64), Dnf }`, kept in exact
-  integer milliseconds (sum / count with the remainder carried for
-  rounding at display through `cubeccino-core::format_average`).
+- `Average` results are an `AverageResult` that is either a DNF or the
+  exact sum and count of the counted results, displayed through
+  `cubeccino-core::format_average` (see the requirement below). Comparisons
+  between averages, such as finding the best average, should be exact, for
+  example by cross-multiplying (`sum_a * count_b` against `sum_b * count_a`
+  in `u128`), and never compare rounded values.
 - **Requirement (maintainer decision, recorded with Task 2):**
   `AverageResult` carries the exact sum and count of the counted results,
   for example `Mean { sum_millis: u64, count: NonZeroU32 }`, never
@@ -692,6 +709,9 @@ working flavour/accent switcher on web and desktop. Load
 
 Scope: `xtask/src/main.rs`, `cubeccino/src/main.rs`, `cubeccino/assets/`
 (new directory, `.gitkeep` only), `.gitignore`.
+
+Carries cleanup entry 2.C2: a wasm32 `cargo check` gate for the pure library
+crates, in `xtask/src/main.rs`.
 
 What: the app loads the compiled stylesheet with
 `const MAIN_CSS: Asset = asset!("/assets/main.css")` and
@@ -844,7 +864,10 @@ Scope: `cubeccino/src/settings.rs`, `cubeccino/src/layout/header.rs`,
 
 What: a settings dialog for inspection (off / WCA), hold threshold
 (0–1000 ms, step 50) and time precision; persisted through `LocalStore` and
-applied to the controller's `TimerConfig`.
+applied to the controller's `TimerConfig`. Time precision is
+`cubeccino_core::Precision`, and all time text goes through
+`cubeccino_core::format_result` and `format_average`. The app does not
+format times itself.
 
 ---
 
@@ -852,6 +875,9 @@ applied to the controller's `TimerConfig`.
 
 **Goal.** Users record which physical cube they are using; every solve
 carries its cube.
+
+Carries cleanup entry 2.C3: rejecting control and invisible characters in
+`BoundedText`, before the cube forms accept typed names.
 
 ### Subtasks (Task 8)
 
