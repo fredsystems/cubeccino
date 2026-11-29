@@ -35,6 +35,11 @@ data in and out of other timers.
   (`cubeccino-trust-boundary` import rules).
 - **Export**: CSV and Cubeccino JSON (a documented, versioned format).
 
+## Scheduled cleanup entries
+
+- **2.C7** (Task 20): import errors name the failing field and record; see
+  `PLAN_VERSION_010.md`, entry 2.C7.
+
 ## Open questions (decide at activation)
 
 - Chart library choice (above).

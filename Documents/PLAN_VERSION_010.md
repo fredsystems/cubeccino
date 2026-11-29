@@ -399,8 +399,7 @@ snake_case serde, because Task 7 persists the user's choice.
 - Verification: v0.1 cube JSON without the field still deserialises.
 - Scheduling: Task 14, where the sync columns are decided for every synced
   table.
-  `PLAN_VERSION_030.md` (Task 14) needs a pointer back to this entry. That
-  file is outside Task 2's scope, so the orchestrator adds the pointer.
+  `PLAN_VERSION_030.md` points back to this entry.
 
 ##### 2.C6 — Converting the timer's elapsed time into `RawTime`
 
@@ -429,8 +428,7 @@ snake_case serde, because Task 7 persists the user's choice.
   record.
 - Scheduling: Task 20 (import and export), the first place where a user
   needs per-field error reports.
-  `PLAN_VERSION_040.md` (Task 20) needs a pointer back to this entry. That
-  file is outside Task 2's scope, so the orchestrator adds the pointer.
+  `PLAN_VERSION_040.md` points back to this entry.
 
 ---
 
