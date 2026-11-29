@@ -1047,6 +1047,9 @@ Verification: the new tests; `cargo xtask test`, `lint-clippy`, `cargo machete`.
 
 Scheduling: Task 6, after 6.C5.
 
+**Done (2026-11-29).** `thiserror`; `restored_theme` / `should_save` with a moving baseline;
+the hook reads `LocalStore` from context; headless `VirtualDom` tests cover the wiring.
+
 #### 6.C7 — Theme menu stays open when focus tabs out
 
 Surface point: final Task 6 review of 6.4. Escape only closes the panel while

@@ -12,8 +12,6 @@
 //! [`StorageBackend`] so the store's behaviour is tested against an in-memory
 //! backend.
 
-use std::fmt;
-
 use dioxus::document;
 use dioxus::logger::tracing::warn;
 use dioxus::prelude::spawn;
@@ -32,23 +30,14 @@ fn storage_key(name: &str) -> String {
 }
 
 /// Why a storage backend could not read a value.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum StorageError {
     /// The script that talks to `localStorage` failed to run or to return a
     /// value, for example because storage is disabled in the webview. Holds
     /// the evaluator's error message.
+    #[error("local storage script failed: {0}")]
     Script(String),
 }
-
-impl fmt::Display for StorageError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Script(message) => write!(formatter, "local storage script failed: {message}"),
-        }
-    }
-}
-
-impl std::error::Error for StorageError {}
 
 /// A key-value text store: the boundary between [`LocalStore`] and the
 /// platform's `localStorage`.

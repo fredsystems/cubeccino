@@ -1084,6 +1084,7 @@ dependencies = [
  "dioxus",
  "serde",
  "serde_json",
+ "thiserror 2.0.21",
  "wasm-bindgen",
 ]
 
