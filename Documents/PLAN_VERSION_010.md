@@ -346,9 +346,11 @@ snake_case serde, because Task 7 persists the user's choice.
 - Scheduling: Task 6, alongside 6.1, which already edits `xtask/src/main.rs`.
 - **Done.** In `cargo xtask check-app` (which CI's `build-and-check` job and
   `cargo xtask ci` both run): one featureless `cargo check --target
-  wasm32-unknown-unknown` over the four crates, after the renderer clippy
-  passes. A wasm32-only `compile_error!` probe in `cubeccino-stats` failed
-  the step and was reverted.
+  wasm32-unknown-unknown`, before the renderer clippy passes, over the four
+  crates plus `cubeccino-stackmat` (whose decoder core must build for wasm32
+  too); a test keeps every `cubeccino-*` crate either checked or explicitly
+  excluded (`cubeccino-store`). A wasm32-only `compile_error!` probe in
+  `cubeccino-stats` failed the step and was reverted. See 6.C14.
 
 ##### 2.C3 — `BoundedText` accepts control and invisible characters
 
@@ -941,9 +943,10 @@ Verification: CI `build-and-check` passes on the Task 6 PR from a clean checkout
 Scheduling: Task 6, before merge; needs the orchestrator to grant the
 `ci.yml` scope or choose the alternative.
 
-**Done (2026-11-29).** Orchestrator chose the CI step: `build-and-check` runs
-`cargo xtask css` before `pre-commit run --all-files` (`tailwindcss` is in the `ci`
-shell); clean-checkout simulation passes the clippy hook.
+**Implemented (2026-11-29); CI confirmation pending on the PR.** Orchestrator chose the
+CI step: `build-and-check` runs `cargo xtask css` before `pre-commit run --all-files`
+(`tailwindcss` is in the `ci` shell); a clean-checkout simulation passes the clippy hook.
+The local fresh-clone half of the impact remains; see 6.C15.
 
 #### 6.C2 — Spurious theme warning on the web renderer
 
@@ -1195,6 +1198,42 @@ Scheduling: Task 6, before the report.
 
 **Done (2026-11-29).** Run-time `CARGO_MANIFEST_DIR`; every cargo invocation, machete and
 rustdoc run in the workspace root.
+
+#### 6.C14 — Architecture skill omits the direct wasm32 library check
+
+Surface point: review of the 2.C2 fix. The `cubeccino-architecture` skill's
+"wasm32 compatibility" section says `cargo xtask check-app` catches a library
+crate that stopped building for wasm32 by linting the app; it now also
+checks the library crates directly.
+
+Impact: the skill understates the gate; no behavioural effect.
+
+Scope of fix: `.opencode/skills/cubeccino-architecture/SKILL.md` (outside
+the task-lead's scope).
+
+Approach: one sentence naming the featureless wasm32 check of every library
+crate except `cubeccino-store`.
+
+Verification: markdownlint.
+
+Scheduling: Task 6, at the orchestrator's merge review.
+
+#### 6.C15 — Fresh local clone fails the clippy hook until the CSS exists
+
+Surface point: review of the 6.C1 fix. The CI step covers CI only; on a
+fresh local clone the shared `clippy` pre-commit hook fails until any xtask
+path (or `cargo xtask css`) has generated the stylesheet.
+
+Impact: one confusing first-commit failure for a new contributor.
+
+Scope of fix: `flake.nix` (dev-shell `shellHook`) or `README.md`.
+
+Approach: generate the stylesheet in the dev shell's `shellHook` when it is
+missing, or document `cargo xtask css` as the first step.
+
+Verification: a fresh clone commits cleanly after entering the dev shell.
+
+Scheduling: Task 21 (Nix package), which edits `flake.nix`.
 
 ---
 

@@ -83,11 +83,11 @@ enum Command {
     #[command(visible_alias = "c")]
     Check,
 
-    /// Clippy (warnings denied) over the app crate for every renderer, plus a wasm32 library check
+    /// A wasm32 library check, then clippy (warnings denied) over the app crate for every renderer
     ///
-    /// Runs once per renderer feature (`web` on wasm32, `desktop` on the
-    /// host) plus once with no features, then compile-checks the pure
-    /// library crates for wasm32. Needs the Nix dev shell.
+    /// First compile-checks the library crates for wasm32, then runs clippy
+    /// once per renderer feature (`web` on wasm32, `desktop` on the host)
+    /// plus once with no features. Needs the Nix dev shell.
     #[command(visible_alias = "ca")]
     CheckApp,
 
@@ -259,22 +259,29 @@ const APP_TARGETS: [AppTarget; 3] = [
     },
 ];
 
-/// The pure library crates that must build for wasm32 with no features.
+/// The library crates that must build for wasm32 with no features.
 ///
-/// The app depends on none of them yet, so the app's own wasm32 lint cannot
-/// notice a change that breaks their wasm32 build. [`check_app`] checks them
-/// directly instead.
-///
-/// `cubeccino-stackmat` is left out because its capture backends are chosen
-/// per renderer (Web Audio in the browser, cpal natively), so a feature-less
-/// wasm32 build says nothing about them; `cubeccino-store` is server-only and
-/// never built for wasm32.
-const WASM_LIBRARIES: [&str; 4] = [
+/// [`check_app`] checks them directly and without features, so their own
+/// wasm32 build is covered regardless of which crates and features the app
+/// pulls in. Every `cubeccino-*` crate other than the app is either here or
+/// in `WASM_EXCLUDED`.
+const WASM_LIBRARIES: [&str; 5] = [
     "cubeccino-core",
     "cubeccino-scramble",
+    "cubeccino-stackmat",
     "cubeccino-stats",
     "cubeccino-timer",
 ];
+
+/// The library crates that are deliberately not built for wasm32.
+///
+/// `cubeccino-store` is reachable only through the app's `server` feature, so
+/// it never ships in a browser bundle.
+///
+/// Only a test reads this list, to keep every crate classified one way or the
+/// other, so it is compiled for tests alone.
+#[cfg(test)]
+const WASM_EXCLUDED: [&str; 1] = ["cubeccino-store"];
 
 /// The wasm32 target the browser renderer is built for.
 const WASM_TARGET: &str = "wasm32-unknown-unknown";
@@ -458,14 +465,16 @@ fn check() -> Result<()> {
     run_cargo(args)
 }
 
-/// Clippy with warnings denied over the app crate, once per [`APP_TARGETS`],
-/// then a wasm32 compile check of the [`WASM_LIBRARIES`].
+/// A wasm32 compile check of the [`WASM_LIBRARIES`], then clippy with warnings
+/// denied over the app crate, once per [`APP_TARGETS`].
+///
+/// The library check runs first because it is the cheapest gate.
 fn check_app() -> Result<()> {
     ensure_css()?;
+    run_cargo(wasm_library_check_args())?;
     for app in APP_TARGETS {
         run_cargo(app_clippy_args(app))?;
     }
-    run_cargo(wasm_library_check_args())?;
     Ok(())
 }
 
@@ -727,8 +736,8 @@ impl ExpressionExt for duct::Expression {
 mod tests {
     use super::{
         APP_TARGETS, AppTarget, Args, CSS_INPUT, Command, CssMode, CssOutput, ServePlatform,
-        WASM_LIBRARIES, app_clippy_args, css_args, css_is_missing, root_from_manifest_dir,
-        serve_args, wasm_library_check_args, workspace_root,
+        WASM_EXCLUDED, WASM_LIBRARIES, app_clippy_args, css_args, css_is_missing,
+        root_from_manifest_dir, serve_args, wasm_library_check_args, workspace_root,
     };
     use clap::{CommandFactory, Parser};
     use std::path::Path;
@@ -796,6 +805,8 @@ mod tests {
                 "-p",
                 "cubeccino-scramble",
                 "-p",
+                "cubeccino-stackmat",
+                "-p",
                 "cubeccino-stats",
                 "-p",
                 "cubeccino-timer",
@@ -806,13 +817,35 @@ mod tests {
     }
 
     #[test]
-    fn every_wasm_library_is_a_workspace_crate() {
+    fn every_library_crate_is_wasm_checked_or_explicitly_excluded() {
         let root = workspace_root().unwrap();
+        let mut crates = Vec::new();
+        for entry in std::fs::read_dir(&root).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            if name.starts_with("cubeccino-") && path.join("Cargo.toml").exists() {
+                crates.push(name);
+            }
+        }
+        assert!(!crates.is_empty(), "found no cubeccino-* crates");
+        for name in &crates {
+            assert!(
+                WASM_LIBRARIES.contains(&name.as_str()) || WASM_EXCLUDED.contains(&name.as_str()),
+                "{name} is neither wasm32-checked nor listed in WASM_EXCLUDED"
+            );
+        }
         for library in WASM_LIBRARIES {
             assert!(
-                root.join(library).join("Cargo.toml").exists(),
+                crates.iter().any(|name| name == library),
                 "{library} has no manifest in the workspace"
             );
+        }
+    }
+
+    #[test]
+    fn no_crate_is_both_wasm_checked_and_excluded() {
+        for library in WASM_LIBRARIES {
+            assert!(!WASM_EXCLUDED.contains(&library), "{library} is in both");
         }
     }
 
