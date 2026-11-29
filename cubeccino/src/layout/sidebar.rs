@@ -8,11 +8,19 @@
 
 use dioxus::prelude::*;
 
-use super::FOCUS_RING;
-
 /// The id of the sidebar's content, referenced by the handle's
 /// `aria-controls`.
 const SHEET_CONTENT_ID: &str = "sidebar-content";
+
+/// The keyboard focus ring for the sheet's handle.
+///
+/// It is drawn inside the handle (a negative offset) rather than outside it
+/// like [`FOCUS_RING`](super::FOCUS_RING): the handle fills the sheet's width
+/// and height, and the sheet clips anything outside its own bounds, so an
+/// outside ring would never be seen. The literal classes live here so
+/// Tailwind's source scanner emits them.
+const HANDLE_FOCUS_RING: &str =
+    "focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-accent";
 
 /// The statistics shown in the placeholder table, in display order.
 const STATISTIC_LABELS: [&str; 4] = ["single", "mo3", "ao5", "ao12"];
@@ -86,7 +94,7 @@ pub fn Sidebar() -> Element {
             class: "fixed inset-x-0 bottom-0 z-10 rounded-t-lg border-t border-surface0 bg-mantle md:static md:z-auto md:w-80 md:shrink-0 md:rounded-none md:border-t-0 md:border-l {state().sheet_height_class()}",
             button {
                 r#type: "button",
-                class: "flex h-12 w-full flex-col items-center justify-center gap-1 rounded-t-lg text-sm text-subtext1 md:hidden {FOCUS_RING}",
+                class: "flex h-12 w-full flex-col items-center justify-center gap-1 rounded-t-lg text-sm text-subtext1 md:hidden {HANDLE_FOCUS_RING}",
                 aria_expanded: state().aria_expanded(),
                 aria_controls: SHEET_CONTENT_ID,
                 onclick: move |_| state.set(state().toggled()),
@@ -120,6 +128,20 @@ pub fn Sidebar() -> Element {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn handle_focus_ring_is_drawn_inside_the_handle_in_the_accent() {
+        let classes: Vec<&str> = HANDLE_FOCUS_RING.split_whitespace().collect();
+        assert!(classes.contains(&"focus-visible:-outline-offset-2"));
+        assert!(classes.contains(&"focus-visible:outline-accent"));
+        assert!(classes.contains(&"focus-visible:outline-2"));
+        assert!(
+            !classes
+                .iter()
+                .any(|class| class.starts_with("focus-visible:outline-offset-")),
+            "a positive offset would be clipped by the sheet"
+        );
+    }
 
     #[test]
     fn toggling_a_collapsed_sheet_expands_it() {

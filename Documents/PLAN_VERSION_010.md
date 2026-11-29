@@ -1280,6 +1280,10 @@ check at phone width.
 
 Scheduling: Task 6, before merge.
 
+**Done (2026-11-29).** `HANDLE_FOCUS_RING` draws the accent outline at
+`-outline-offset-2`, inside the handle; unit test plus compiled-CSS check. Manual check
+at phone width is part of the 6.4 sign-off.
+
 #### 6.C18 — `cargo xtask serve` loses its Tailwind watcher without stdin
 
 Surface point: PR review (CodeRabbit) of 6.1. Tailwind 4.3.5 with bare
