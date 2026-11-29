@@ -344,6 +344,11 @@ snake_case serde, because Task 7 persists the user's choice.
   but panics at run time, such as `std::time::Instant::now()`; that stays the
   job of the crates' "no clocks" rule and review.
 - Scheduling: Task 6, alongside 6.1, which already edits `xtask/src/main.rs`.
+- **Done.** In `cargo xtask check-app` (which CI's `build-and-check` job and
+  `cargo xtask ci` both run): one featureless `cargo check --target
+  wasm32-unknown-unknown` over the four crates, after the renderer clippy
+  passes. A wasm32-only `compile_error!` probe in `cubeccino-stats` failed
+  the step and was reverted.
 
 ##### 2.C3 — `BoundedText` accepts control and invisible characters
 

@@ -83,10 +83,11 @@ enum Command {
     #[command(visible_alias = "c")]
     Check,
 
-    /// Clippy (warnings denied) over the app crate for every renderer
+    /// Clippy (warnings denied) over the app crate for every renderer, plus a wasm32 library check
     ///
     /// Runs once per renderer feature (`web` on wasm32, `desktop` on the
-    /// host) plus once with no features. Needs the Nix dev shell.
+    /// host) plus once with no features, then compile-checks the pure
+    /// library crates for wasm32. Needs the Nix dev shell.
     #[command(visible_alias = "ca")]
     CheckApp,
 
@@ -250,13 +251,49 @@ const APP_TARGETS: [AppTarget; 3] = [
     },
     AppTarget {
         feature: Some("web"),
-        target: Some("wasm32-unknown-unknown"),
+        target: Some(WASM_TARGET),
     },
     AppTarget {
         feature: Some("desktop"),
         target: None,
     },
 ];
+
+/// The pure library crates that must build for wasm32 with no features.
+///
+/// The app depends on none of them yet, so the app's own wasm32 lint cannot
+/// notice a change that breaks their wasm32 build. [`check_app`] checks them
+/// directly instead.
+///
+/// `cubeccino-stackmat` is left out because its capture backends are chosen
+/// per renderer (Web Audio in the browser, cpal natively), so a feature-less
+/// wasm32 build says nothing about them; `cubeccino-store` is server-only and
+/// never built for wasm32.
+const WASM_LIBRARIES: [&str; 4] = [
+    "cubeccino-core",
+    "cubeccino-scramble",
+    "cubeccino-stats",
+    "cubeccino-timer",
+];
+
+/// The wasm32 target the browser renderer is built for.
+const WASM_TARGET: &str = "wasm32-unknown-unknown";
+
+/// The `cargo check` arguments building every [`WASM_LIBRARIES`] crate for
+/// wasm32 in one invocation.
+///
+/// Default target selection and no features: test and bench targets pull
+/// host-only dev-dependencies that do not build for wasm32. This is a compile
+/// check only; code that compiles for wasm32 but panics at run time, such as
+/// reading a clock, is not caught.
+fn wasm_library_check_args() -> Vec<&'static str> {
+    let mut args = vec!["check"];
+    for library in WASM_LIBRARIES {
+        args.extend(["-p", library]);
+    }
+    args.extend(["--target", WASM_TARGET]);
+    args
+}
 
 /// The `cargo clippy` arguments for one [`AppTarget`].
 ///
@@ -421,12 +458,14 @@ fn check() -> Result<()> {
     run_cargo(args)
 }
 
-/// Clippy with warnings denied over the app crate, once per [`APP_TARGETS`].
+/// Clippy with warnings denied over the app crate, once per [`APP_TARGETS`],
+/// then a wasm32 compile check of the [`WASM_LIBRARIES`].
 fn check_app() -> Result<()> {
     ensure_css()?;
     for app in APP_TARGETS {
         run_cargo(app_clippy_args(app))?;
     }
+    run_cargo(wasm_library_check_args())?;
     Ok(())
 }
 
@@ -688,8 +727,8 @@ impl ExpressionExt for duct::Expression {
 mod tests {
     use super::{
         APP_TARGETS, AppTarget, Args, CSS_INPUT, Command, CssMode, CssOutput, ServePlatform,
-        app_clippy_args, css_args, css_is_missing, root_from_manifest_dir, serve_args,
-        workspace_root,
+        WASM_LIBRARIES, app_clippy_args, css_args, css_is_missing, root_from_manifest_dir,
+        serve_args, wasm_library_check_args, workspace_root,
     };
     use clap::{CommandFactory, Parser};
     use std::path::Path;
@@ -744,6 +783,37 @@ mod tests {
     fn every_renderer_feature_is_checked_exactly_once() {
         let features: Vec<_> = APP_TARGETS.iter().map(|app| app.feature).collect();
         assert_eq!(features, [None, Some("web"), Some("desktop")]);
+    }
+
+    #[test]
+    fn wasm_libraries_are_checked_in_one_featureless_invocation() {
+        assert_eq!(
+            wasm_library_check_args(),
+            [
+                "check",
+                "-p",
+                "cubeccino-core",
+                "-p",
+                "cubeccino-scramble",
+                "-p",
+                "cubeccino-stats",
+                "-p",
+                "cubeccino-timer",
+                "--target",
+                "wasm32-unknown-unknown"
+            ]
+        );
+    }
+
+    #[test]
+    fn every_wasm_library_is_a_workspace_crate() {
+        let root = workspace_root().unwrap();
+        for library in WASM_LIBRARIES {
+            assert!(
+                root.join(library).join("Cargo.toml").exists(),
+                "{library} has no manifest in the workspace"
+            );
+        }
     }
 
     #[test]
