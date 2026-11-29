@@ -375,6 +375,8 @@ count.
   wasm32-unknown-unknown --features id-generation` succeeds;
   `cargo xtask test`.
 - Scheduling: Task 2, with 2.C1.
+- **Done.** The feature enables `uuid/js`; `Cargo.lock` is unchanged; the
+  wasm32 check with `id-generation` passes.
 
 ##### 2.C5 — `Cube` has no creation timestamp
 

@@ -24,9 +24,10 @@
 //! - `id-generation` enables the `generate()` constructors on the identifier
 //!   types (UUIDv7 via `Uuid::now_v7`). Library crates never enable it: they
 //!   receive identifiers from the caller, which keeps them deterministic. The
-//!   app enables it. On `wasm32-unknown-unknown` the enabling crate must also
-//!   enable `uuid/js`, because `uuid` refuses to compile there without a
-//!   source of randomness.
+//!   app enables it. The feature also enables `uuid/js`, which on
+//!   `wasm32-unknown-unknown` sources randomness and the clock from the
+//!   browser (`WebCrypto`, `Date.now`) and adds nothing on other targets, so no
+//!   further configuration is needed on any target.
 //!
 //! # Stored records
 //!

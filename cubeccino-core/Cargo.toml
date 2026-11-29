@@ -17,10 +17,11 @@ workspace = true
 [features]
 # Enables the `generate()` constructors on the identifier types. Library crates
 # never enable it: they receive identifiers from their caller so they stay
-# deterministic and testable. The app enables it. On `wasm32-unknown-unknown`
-# the enabling crate must also enable `uuid/js` so UUID generation has a source
-# of randomness.
-id-generation = ["uuid/v7"]
+# deterministic and testable. The app enables it. It also enables `uuid/js`,
+# which on `wasm32-unknown-unknown` sources randomness and the clock from the
+# browser (WebCrypto, `Date.now`) and adds nothing on other targets, so no
+# further configuration is needed on any target.
+id-generation = ["uuid/v7", "uuid/js"]
 
 [dependencies]
 serde = { workspace = true }
