@@ -144,6 +144,25 @@ mod tests {
     }
 
     #[test]
+    fn handle_uses_the_inset_focus_ring_and_not_the_shared_one() {
+        let source = include_str!("sidebar.rs");
+        let (production, _) = source
+            .split_once("#[cfg(test)]")
+            .expect("the file has a test module");
+        // Built at run time so this test's own text never contains them.
+        let handle_ring = format!("{{{}}}", "HANDLE_FOCUS_RING");
+        let shared_ring = format!("{{{}}}", "FOCUS_RING");
+        assert!(
+            production.contains(&handle_ring),
+            "the handle must interpolate its inset focus ring"
+        );
+        assert!(
+            !production.contains(&shared_ring),
+            "the shared ring's positive offset would be clipped by the sheet"
+        );
+    }
+
+    #[test]
     fn toggling_a_collapsed_sheet_expands_it() {
         assert_eq!(SheetState::Collapsed.toggled(), SheetState::Expanded);
     }

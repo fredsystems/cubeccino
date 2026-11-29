@@ -43,10 +43,13 @@ enum ThemeRestore {
     /// theme: their choice must win over whatever the read returns.
     UserEdited,
     /// The read has finished. Holds the baseline: the theme last read from or
-    /// written to the store, or the default when none was read (including
-    /// after a failed or corrupt read). A theme equal to the baseline needs no
-    /// save.
-    Restored(ThemeSettings),
+    /// written to the store, or the default when nothing was read and the user
+    /// has not edited the theme. A theme equal to the baseline needs no save.
+    ///
+    /// `None` means the store's contents are unknown (the read found nothing
+    /// or failed) after the user edited the theme, so their choice is saved
+    /// whatever it is, even the default.
+    Restored(Option<ThemeSettings>),
 }
 
 /// Whether the current theme should be written to the store.
@@ -64,6 +67,11 @@ enum ThemeSave {
 /// the first edit necessarily moves it off the default. A theme other than
 /// the default therefore means the user has edited it, and the phase stays
 /// `UserEdited` even if they later pick the default again.
+///
+/// This relies on the save effect observing each edit: every user event is its
+/// own turn, so effects run between clicks, whereas two writes within one turn
+/// merge into a single observation. Clicking the already-selected default
+/// while `Restoring` changes nothing, so the stored theme still wins.
 fn phase_after_change(phase: ThemeRestore, settings: ThemeSettings) -> ThemeRestore {
     match phase {
         ThemeRestore::Restoring if settings != ThemeSettings::default() => ThemeRestore::UserEdited,
@@ -87,17 +95,33 @@ const fn restored_theme(
     }
 }
 
+/// The baseline to record once the read has finished with `saved`.
+///
+/// A stored theme is the baseline. When nothing was read, an untouched
+/// default (`Restoring`) is the baseline, so it is never persisted; after a
+/// user edit (`UserEdited`) there is no baseline, so the user's choice is
+/// saved even when it equals the default. A `Restored` phase does not occur
+/// here and keeps its baseline.
+fn baseline_after_read(phase: ThemeRestore, saved: Option<ThemeSettings>) -> Option<ThemeSettings> {
+    match (phase, saved) {
+        (_, Some(saved)) => Some(saved),
+        (ThemeRestore::Restoring, None) => Some(ThemeSettings::default()),
+        (ThemeRestore::UserEdited, None) => None,
+        (ThemeRestore::Restored(baseline), None) => baseline,
+    }
+}
+
 /// Decides whether `settings` must be written to the store.
 ///
 /// Nothing is saved before the restore has finished, so the default cannot
 /// overwrite a stored theme. Afterwards a theme equal to the baseline is not
 /// written: that skips writing a restored theme straight back and keeps an
-/// untouched default out of the store.
+/// untouched default out of the store. Without a baseline the theme is saved.
 fn should_save(restore: ThemeRestore, settings: ThemeSettings) -> ThemeSave {
     match restore {
         ThemeRestore::Restoring | ThemeRestore::UserEdited => ThemeSave::Skip,
-        ThemeRestore::Restored(baseline) if baseline == settings => ThemeSave::Skip,
-        ThemeRestore::Restored(_) => ThemeSave::Save,
+        ThemeRestore::Restored(Some(baseline)) if baseline == settings => ThemeSave::Skip,
+        ThemeRestore::Restored(Some(_) | None) => ThemeSave::Save,
     }
 }
 
@@ -145,7 +169,7 @@ fn use_persisted_theme<B: StorageBackend + Clone + 'static>(mut theme: Signal<Th
             if restored != current {
                 theme.set(restored);
             }
-            restore.set(ThemeRestore::Restored(saved.unwrap_or_default()));
+            restore.set(ThemeRestore::Restored(baseline_after_read(phase, saved)));
         })
     });
 
@@ -164,7 +188,7 @@ fn use_persisted_theme<B: StorageBackend + Clone + 'static>(mut theme: Signal<Th
                 store.save(THEME_STORAGE_NAME, &settings);
                 // The store now holds `settings`; moving the baseline lets a
                 // later change back to the old baseline be saved too.
-                restore.set(ThemeRestore::Restored(settings));
+                restore.set(ThemeRestore::Restored(Some(settings)));
             }
         }
     });
@@ -240,7 +264,11 @@ mod tests {
     #[test]
     fn restore_keeps_the_current_theme_when_already_restored() {
         assert_eq!(
-            restored_theme(ThemeRestore::Restored(latte()), frappe(), Some(latte())),
+            restored_theme(
+                ThemeRestore::Restored(Some(latte())),
+                frappe(),
+                Some(latte())
+            ),
             frappe()
         );
     }
@@ -273,7 +301,7 @@ mod tests {
 
     #[test]
     fn a_restored_phase_is_unchanged_by_later_themes() {
-        let phase = ThemeRestore::Restored(latte());
+        let phase = ThemeRestore::Restored(Some(latte()));
         for settings in [frappe(), ThemeSettings::default(), latte()] {
             assert_eq!(phase_after_change(phase, settings), phase);
         }
@@ -291,8 +319,50 @@ mod tests {
     }
 
     #[test]
+    fn a_stored_theme_is_the_baseline_whatever_the_phase() {
+        for phase in [ThemeRestore::Restoring, ThemeRestore::UserEdited] {
+            assert_eq!(baseline_after_read(phase, Some(latte())), Some(latte()));
+        }
+    }
+
+    #[test]
+    fn an_empty_read_leaves_an_untouched_default_as_the_baseline() {
+        assert_eq!(
+            baseline_after_read(ThemeRestore::Restoring, None),
+            Some(ThemeSettings::default())
+        );
+    }
+
+    #[test]
+    fn an_empty_read_after_a_user_edit_leaves_no_baseline() {
+        assert_eq!(baseline_after_read(ThemeRestore::UserEdited, None), None);
+    }
+
+    #[test]
+    fn a_restored_phase_keeps_its_baseline_through_an_empty_read() {
+        assert_eq!(
+            baseline_after_read(ThemeRestore::Restored(Some(latte())), None),
+            Some(latte())
+        );
+        assert_eq!(
+            baseline_after_read(ThemeRestore::Restored(None), None),
+            None
+        );
+    }
+
+    #[test]
+    fn without_a_baseline_every_theme_is_saved_including_the_default() {
+        for settings in [ThemeSettings::default(), latte(), frappe()] {
+            assert_eq!(
+                should_save(ThemeRestore::Restored(None), settings),
+                ThemeSave::Save
+            );
+        }
+    }
+
+    #[test]
     fn an_untouched_default_is_not_saved_after_the_restore() {
-        let restore = ThemeRestore::Restored(ThemeSettings::default());
+        let restore = ThemeRestore::Restored(Some(ThemeSettings::default()));
         assert_eq!(
             should_save(restore, ThemeSettings::default()),
             ThemeSave::Skip
@@ -301,22 +371,28 @@ mod tests {
 
     #[test]
     fn a_restored_non_default_theme_is_not_written_straight_back() {
-        let restore = ThemeRestore::Restored(latte());
+        let restore = ThemeRestore::Restored(Some(latte()));
         assert_eq!(should_save(restore, latte()), ThemeSave::Skip);
     }
 
     #[test]
     fn a_theme_that_differs_from_the_baseline_is_saved() {
         assert_eq!(
-            should_save(ThemeRestore::Restored(ThemeSettings::default()), latte()),
+            should_save(
+                ThemeRestore::Restored(Some(ThemeSettings::default())),
+                latte()
+            ),
             ThemeSave::Save
         );
         assert_eq!(
-            should_save(ThemeRestore::Restored(latte()), ThemeSettings::default()),
+            should_save(
+                ThemeRestore::Restored(Some(latte())),
+                ThemeSettings::default()
+            ),
             ThemeSave::Save
         );
         assert_eq!(
-            should_save(ThemeRestore::Restored(latte()), frappe()),
+            should_save(ThemeRestore::Restored(Some(latte())), frappe()),
             ThemeSave::Save
         );
     }
@@ -329,12 +405,26 @@ mod tests {
         Closed(Option<Waker>),
     }
 
+    /// What a [`SharedMemory`] read returns once it completes.
+    #[derive(Clone, Copy)]
+    enum ReadOutcome {
+        /// The stored text, or `None` when absent.
+        Succeed,
+        /// A backend error, as with disabled storage.
+        Fail,
+    }
+
     /// An in-memory backend whose clones share one set of entries and one
     /// read gate.
+    ///
+    /// The shared state is `Arc<Mutex<..>>`, not `Rc<RefCell<..>>`, only so
+    /// the future returned by `get` is `Send` and `clippy::future_not_send`
+    /// stays quiet without a suppression.
     #[derive(Clone)]
     struct SharedMemory {
         entries: Arc<Mutex<HashMap<String, String>>>,
         gate: Arc<Mutex<ReadGate>>,
+        outcome: ReadOutcome,
     }
 
     impl Default for SharedMemory {
@@ -342,6 +432,7 @@ mod tests {
             Self {
                 entries: Arc::default(),
                 gate: Arc::new(Mutex::new(ReadGate::Open)),
+                outcome: ReadOutcome::Succeed,
             }
         }
     }
@@ -352,6 +443,12 @@ mod tests {
             let storage = Self::default();
             *storage.gate.lock().unwrap() = ReadGate::Closed(None);
             storage
+        }
+
+        /// Makes every read fail once it completes.
+        fn with_failing_reads(mut self) -> Self {
+            self.outcome = ReadOutcome::Fail;
+            self
         }
 
         /// Lets pending and future reads complete.
@@ -376,8 +473,12 @@ mod tests {
             let entries = Arc::clone(&self.entries);
             let gate = Arc::clone(&self.gate);
             let key = key.to_owned();
+            let outcome = self.outcome;
             std::future::poll_fn(move |context| match &mut *gate.lock().unwrap() {
-                ReadGate::Open => Poll::Ready(Ok(entries.lock().unwrap().get(&key).cloned())),
+                ReadGate::Open => Poll::Ready(match outcome {
+                    ReadOutcome::Succeed => Ok(entries.lock().unwrap().get(&key).cloned()),
+                    ReadOutcome::Fail => Err(StorageError::Script("storage disabled".to_owned())),
+                }),
                 ReadGate::Closed(waker) => {
                     *waker = Some(context.waker().clone());
                     Poll::Pending
@@ -539,5 +640,42 @@ mod tests {
             storage.stored("theme").as_deref(),
             Some(r#"{"flavor":"mocha","accent":"mauve"}"#)
         );
+    }
+
+    #[test]
+    fn a_failed_read_after_a_pick_and_return_to_the_default_still_saves_the_default() {
+        let storage = SharedMemory::with_closed_reads().with_failing_reads();
+        let (mut dom, theme) = start(&storage);
+        settle(&mut dom);
+
+        // Rendering between the edits lets the effect observe the first.
+        let picked = ThemeSettings {
+            accent: Accent::Red,
+            ..ThemeSettings::default()
+        };
+        set_theme(&dom, theme, picked);
+        settle(&mut dom);
+        set_theme(&dom, theme, ThemeSettings::default());
+        settle(&mut dom);
+        assert_eq!(storage.stored("theme"), None);
+
+        storage.open_reads();
+        settle(&mut dom);
+
+        assert_eq!(dom.in_runtime(|| *theme.peek()), ThemeSettings::default());
+        assert_eq!(
+            storage.stored("theme").as_deref(),
+            Some(r#"{"flavor":"mocha","accent":"mauve"}"#)
+        );
+    }
+
+    #[test]
+    fn a_failed_read_with_no_user_edit_saves_nothing() {
+        let storage = SharedMemory::default().with_failing_reads();
+        let (mut dom, theme) = start(&storage);
+        settle(&mut dom);
+
+        assert_eq!(dom.in_runtime(|| *theme.peek()), ThemeSettings::default());
+        assert_eq!(storage.stored("theme"), None);
     }
 }

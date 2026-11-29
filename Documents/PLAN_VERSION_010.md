@@ -1261,6 +1261,8 @@ Scheduling: Task 6, before merge.
 **Done (2026-11-29).** `ThemeRestore { Restoring, UserEdited, Restored }` with
 `phase_after_change`; the restore task also folds in an edit the effect has not seen yet.
 A gated in-memory read reproduces the scenario; reverting the phase check fails it.
+Follow-up from review: `Restored(None)` after a failed or empty read following a user edit
+forces one save (`baseline_after_read`); the effect-per-turn assumption is documented.
 
 #### 6.C17 — Sheet handle focus ring clipped
 
@@ -1283,6 +1285,7 @@ Scheduling: Task 6, before merge.
 **Done (2026-11-29).** `HANDLE_FOCUS_RING` draws the accent outline at
 `-outline-offset-2`, inside the handle; unit test plus compiled-CSS check. Manual check
 at phone width is part of the 6.4 sign-off.
+Follow-up from review: a source-scan test fails if the handle stops using the inset ring.
 
 #### 6.C18 — `cargo xtask serve` loses its Tailwind watcher without stdin
 
