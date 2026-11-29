@@ -1121,10 +1121,9 @@ Deliverable: `dx serve` renders the layout at desktop and phone widths;
 screenshots attached to the PR for maintainer review (MAINTAINER sign-off on
 the look before Task 7).
 
-**Implemented (2026-11-29), awaiting MAINTAINER sign-off.** Header with theme menu
-(flavour buttons, accent swatches, Escape and outside-click close), timer placeholder,
-sidebar that is a bottom sheet below `md`. Screenshots and the visual sign-off are
-outstanding. See 6.C3.
+**Done (2026-11-29).** Header with theme menu (flavour buttons, accent swatches,
+Escape and outside-click close), timer placeholder, sidebar that is a bottom sheet
+below `md`. Look signed off by the maintainer on 2026-11-29. See 6.C3.
 
 #### 6.C1 — CI pre-commit clippy on a clean checkout
 
@@ -1338,6 +1337,8 @@ Verification: the 6.4 visual sign-off.
 
 Scheduling: Task 6, with the 6.4 MAINTAINER sign-off.
 
+**Done (2026-11-29).** Accent ring kept as is: accepted with the 6.4 sign-off.
+
 #### 6.C11 — Tailwind scans the whole repository
 
 Surface point: Task 6 follow-up review. `@import "tailwindcss"` in
@@ -1519,6 +1520,51 @@ xtask killed on its own, so `serve` instead spawns Tailwind (bare `--watch`) wit
 pipe xtask owns: it survives `</dev/null` and exits on EOF when xtask dies. `cargo xtask
 css --watch` is unchanged. Pipe behaviour checked in the dev shell (exits on close,
 keeps running while open).
+
+#### 6.C19 — Fonts are not bundled
+
+Surface point: maintainer review after the 6.4 sign-off. `--font-sans` and
+`--font-mono` name Inter and JetBrains Mono, but no font files ship with the
+app; they render only where the system has them installed, and the timer
+digits fall back to the platform's monospace elsewhere.
+
+Impact: the look, and the width of the timer digits, differ by platform.
+
+Scope of fix: `cubeccino/assets/fonts/` (new), `cubeccino/styles/main.css`,
+`cubeccino/src/app.rs` or `cubeccino/src/main.rs` (asset declarations), the
+repository `README.md` (licence note), and `.gitattributes` if binary handling
+needs it.
+
+Approach (maintainer-approved):
+
+- Both fonts are SIL Open Font License 1.1, verified at source on 2026-11-29:
+  `rsms/inter` `LICENSE.txt` ("Copyright (c) 2016 The Inter Project Authors")
+  and `JetBrains/JetBrainsMono` `OFL.txt` ("Copyright 2020 The JetBrains Mono
+  Project Authors"). Neither declares a Reserved Font Name. OFL clause 2
+  permits bundling with software provided each copy carries the copyright
+  notice and the licence.
+- Ship the **unmodified** upstream variable `woff2` files from each project's
+  latest tagged GitHub release (no subsetting, no renaming, so no Modified
+  Version arises). Record each file's source URL, release tag and SHA-256 in
+  `cubeccino/assets/fonts/README.md`.
+- Commit each project's licence file verbatim beside the fonts, and declare
+  it as an asset so it ships in every bundle (OFL clause 2).
+- State in the repository `README.md` licence section that
+  `cubeccino/assets/fonts/` is under the OFL-1.1, not the repository's MIT
+  licence (OFL clause 5).
+- Before committing, confirm the copyright and licence strings embedded in
+  each font's `name` table match the licence files; any mismatch is a stop.
+- Load with `@font-face` (`font-display: swap`) through `asset!` URLs so web,
+  desktop and mobile resolve them offline; keep the existing fallback stacks.
+  Upright faces only unless an italic is used.
+
+Verification: the app renders Inter and JetBrains Mono with the system fonts
+absent (for example a browser profile with `font.system.whitelist` or a
+container without them; or `fc-match` evidence plus a devtools check that the
+bundled face is used); `cargo xtask ci` green.
+
+Scheduling: Task 7, first, before 7.2 (the timer display depends on the
+monospace digits).
 
 ---
 
