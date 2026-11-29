@@ -779,6 +779,23 @@ What: Criterion benchmarks for `generate` per puzzle and kind, and `preview`
 for 7x7. Record the baseline numbers in this plan section (the
 `performance-benchmarks` procedure).
 
+**Done (0f5726a).** `cargo bench -p cubeccino-scramble --bench generate`.
+The random-state rows measure the `Unsupported` error path until random-state
+generation exists. Baseline (Criterion mean estimate, 2026-11-29, dev shell,
+32-core host at load about 2.7); a no-change rerun moved every row by at most
+2.5%:
+
+| Benchmark                   | Baseline  |
+| --------------------------- | --------- |
+| generate/random_move/2x2    | 427.66 ns |
+| generate/random_move/3x3    | 962.07 ns |
+| generate/random_move/4x4    | 2.9860 µs |
+| generate/random_move/5x5    | 4.4971 µs |
+| generate/random_move/6x6    | 8.0779 µs |
+| generate/random_move/7x7    | 10.093 µs |
+| generate/random_state/(all) | 3.71 ns   |
+| preview/7x7                 | 229.88 µs |
+
 #### Cleanup entries (Task 4)
 
 ##### 4.C1 — Rotation-equivalent half-depth moves on even cubes
