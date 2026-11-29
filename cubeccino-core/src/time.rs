@@ -26,7 +26,17 @@ pub struct SolveTime(u32);
 
 impl SolveTime {
     /// The longest accepted solve: 24 hours.
+    ///
+    /// The bound is far above any real solve and exists to reject malformed
+    /// input. It also leaves `u32` headroom (24 hours is about 86 million of a
+    /// possible 4.29 billion milliseconds), so adding a penalty to any valid
+    /// time cannot overflow `u32`.
     pub const MAX: Self = Self(86_400_000);
+
+    /// Two seconds, the duration a `+2` penalty adds. Kept here because the
+    /// field is private to this module; [`Penalty::PLUS_TWO`] is the public
+    /// name for it.
+    pub(crate) const TWO_SECONDS: Self = Self(2000);
 
     /// Builds a solve time from milliseconds.
     ///
@@ -78,18 +88,39 @@ impl From<SolveTime> for u32 {
 
 /// The outcome of a solve once its penalty is applied: a time, or a DNF.
 ///
-/// Results are ordered best to worst, so a DNF is greater than every time.
+/// Results are ordered best to worst, so a DNF is greater than every time: a
+/// DNF is the worst possible result (WCA Regulation 9f7).
+///
+/// A result is derived from a solve's raw time and penalty (`Solve::result`)
+/// and is not a storage format; persist the raw time and penalty instead.
+///
+/// # Examples
+///
+/// ```
+/// use cubeccino_core::{Penalty, SolveResult, SolveTime};
+///
+/// # fn main() -> Result<(), cubeccino_core::CoreError> {
+/// let raw = SolveTime::from_millis(9_870)?;
+/// assert_eq!(
+///     SolveResult::from_raw(raw, Penalty::PlusTwo)?,
+///     SolveResult::Time(SolveTime::from_millis(11_870)?)
+/// );
+/// assert_eq!(SolveResult::from_raw(raw, Penalty::Dnf)?, SolveResult::Dnf);
+/// # Ok(())
+/// # }
+/// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SolveResult {
     /// A finished solve with its (penalty-adjusted) time.
     Time(SolveTime),
-    /// Did not finish.
+    /// Did not finish (WCA Regulation 9f4).
     Dnf,
 }
 
 impl SolveResult {
-    /// Applies a penalty to a raw measured time.
+    /// Applies a penalty to a raw measured time: `+2` adds two seconds
+    /// (WCA Regulation 10e3) and a DNF discards the time (WCA Regulation 9f4).
     ///
     /// # Errors
     ///
@@ -99,9 +130,7 @@ impl SolveResult {
         match penalty {
             Penalty::None => Ok(Self::Time(raw)),
             Penalty::PlusTwo => raw
-                .millis()
-                .checked_add(Penalty::PLUS_TWO_MILLIS)
-                .and_then(|millis| SolveTime::from_millis(millis).ok())
+                .checked_add(Penalty::PLUS_TWO)
                 .map(Self::Time)
                 .ok_or_else(|| CoreError::PenaltyOverflow {
                     raw_millis: raw.millis(),
@@ -111,6 +140,8 @@ impl SolveResult {
     }
 }
 
+/// Orders results best to worst; a DNF is the worst possible result (WCA
+/// Regulation 9f7), so it is greater than every time and equal to another DNF.
 impl Ord for SolveResult {
     fn cmp(&self, other: &Self) -> Ordering {
         match (self, other) {
@@ -222,6 +253,7 @@ mod tests {
         );
     }
 
+    /// A DNF is the worst possible result (WCA Regulation 9f7).
     #[test]
     fn sorting_results_puts_dnf_last() {
         let mut results = vec![
@@ -263,6 +295,13 @@ mod tests {
             serde_json::from_str::<SolveTime>("1234").unwrap(),
             time(1_234)
         );
+    }
+
+    #[test]
+    fn deserialising_a_negative_fractional_or_string_time_is_rejected() {
+        assert!(serde_json::from_str::<SolveTime>("-1").is_err());
+        assert!(serde_json::from_str::<SolveTime>("1.5").is_err());
+        assert!(serde_json::from_str::<SolveTime>("\"1234\"").is_err());
     }
 
     #[test]

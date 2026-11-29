@@ -186,6 +186,31 @@ mod tests {
     }
 
     #[test]
+    fn deserialising_a_solve_with_an_unknown_field_ignores_it() {
+        let json =
+            serde_json::to_string(&sample())
+                .unwrap()
+                .replacen('{', r#"{"added_later":42,"#, 1);
+        assert_eq!(serde_json::from_str::<Solve>(&json).unwrap(), sample());
+    }
+
+    #[test]
+    fn deserialising_a_solve_with_an_unknown_puzzle_timing_source_or_penalty_fails() {
+        let base = serde_json::to_string(&sample()).unwrap();
+        let broken = [
+            base.replace(r#""puzzle":"333""#, r#""puzzle":"333oh""#),
+            base.replace(
+                r#""timing_source":"keyboard""#,
+                r#""timing_source":"voice""#,
+            ),
+            base.replace(r#""penalty":"none""#, r#""penalty":"plus_four""#),
+        ];
+        for json in broken {
+            assert!(serde_json::from_str::<Solve>(&json).is_err(), "{json}");
+        }
+    }
+
+    #[test]
     fn deserialising_a_solve_with_an_out_of_range_time_fails() {
         let json = serde_json::to_string(&sample())
             .unwrap()

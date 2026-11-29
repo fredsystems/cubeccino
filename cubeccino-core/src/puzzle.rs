@@ -17,7 +17,9 @@ use crate::CoreError;
 /// its WCA event identifier (`"222"` through `"777"`), the same identifiers
 /// the WCA uses for its events. Using them keeps stored data and exports
 /// interchangeable with WCA tooling.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+///
+/// Puzzles are ordered smallest to largest, matching [`Puzzle::ALL`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum Puzzle {
     /// The 2x2x2 cube.
     #[serde(rename = "222")]
@@ -125,6 +127,15 @@ mod tests {
                 Puzzle::Cube7x7,
             ]
         );
+    }
+
+    #[test]
+    fn puzzles_order_smallest_to_largest_matching_all() {
+        assert!(Puzzle::ALL.windows(2).all(|pair| pair[0] < pair[1]));
+        let mut sorted = Puzzle::ALL;
+        sorted.reverse();
+        sorted.sort();
+        assert_eq!(sorted, Puzzle::ALL);
     }
 
     #[test]

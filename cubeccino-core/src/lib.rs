@@ -18,6 +18,23 @@
 //!   `wasm32-unknown-unknown`.
 //! - Identifiers are client-generated UUIDv7 so records created offline (the
 //!   desktop and mobile apps) can sync without server round-trips.
+//!
+//! # Features
+//!
+//! - `id-generation` enables the `generate()` constructors on the identifier
+//!   types (UUIDv7 via `Uuid::now_v7`). Library crates never enable it: they
+//!   receive identifiers from the caller, which keeps them deterministic. The
+//!   app enables it. On `wasm32-unknown-unknown` the enabling crate must also
+//!   enable `uuid/js`, because `uuid` refuses to compile there without a
+//!   source of randomness.
+//!
+//! # Stored records
+//!
+//! [`Cube`], [`Session`] and [`Solve`] are persisted as JSON. A field added
+//! later must therefore be an `Option` or carry `#[serde(default)]`, so
+//! records written by an earlier version still deserialise. Unknown fields are
+//! ignored (there is no `deny_unknown_fields`), so records written by a later
+//! version can still be read.
 
 mod cube;
 mod error;

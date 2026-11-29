@@ -61,6 +61,10 @@ macro_rules! define_id {
             }
         }
 
+        /// Parses every textual form the `uuid` crate accepts: hyphenated,
+        /// simple (no hyphens), braced and `urn:uuid:`, in any case.
+        /// [`Display`](fmt::Display) always writes the lowercase hyphenated form,
+        /// and serde deserialisation accepts the same forms as parsing.
         impl FromStr for $name {
             type Err = CoreError;
 
@@ -122,6 +126,24 @@ mod tests {
                 fn from_str_round_trips_the_displayed_form() {
                     let id = $name::from_uuid(fixed_uuid());
                     assert_eq!(id.to_string().parse::<$name>(), Ok(id));
+                }
+
+                #[test]
+                fn every_uuid_text_form_parses_to_the_same_id_and_redisplays_canonically() {
+                    let expected = $name::from_uuid(fixed_uuid());
+                    let forms = [
+                        FIXED.to_uppercase(),
+                        FIXED.replace('-', ""),
+                        format!("{{{FIXED}}}"),
+                        format!("urn:uuid:{FIXED}"),
+                    ];
+                    for form in forms {
+                        let parsed = form.parse::<$name>().unwrap();
+                        assert_eq!(parsed, expected, "form {form}");
+                        assert_eq!(parsed.to_string(), FIXED, "form {form}");
+                        let from_json = serde_json::from_str::<$name>(&format!("\"{form}\""));
+                        assert_eq!(from_json.unwrap(), expected, "serde form {form}");
+                    }
                 }
 
                 #[test]
