@@ -348,11 +348,25 @@ fn serve_args(platform: ServePlatform) -> Vec<&'static str> {
 /// path only works from the root. The xtask crate sits directly below the
 /// root, which makes its manifest directory's parent the root regardless of
 /// where the command is run from.
+///
+/// The manifest directory is read from the environment at run time: `cargo
+/// run` sets it to the checkout actually being built. The compile-time value
+/// is only a fallback, because a build directory shared between worktrees can
+/// hold a binary compiled for another checkout.
 fn workspace_root() -> Result<PathBuf> {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .map(Path::to_path_buf)
-        .ok_or_else(|| eyre!("the xtask manifest directory has no parent"))
+    let manifest_dir = std::env::var_os("CARGO_MANIFEST_DIR")
+        .map_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")), PathBuf::from);
+    root_from_manifest_dir(&manifest_dir)
+}
+
+/// The workspace root for the xtask crate's manifest directory `dir`.
+fn root_from_manifest_dir(dir: &Path) -> Result<PathBuf> {
+    dir.parent().map(Path::to_path_buf).ok_or_else(|| {
+        eyre!(
+            "the xtask manifest directory {} has no parent",
+            dir.display()
+        )
+    })
 }
 
 /// Whether the compiled stylesheet at `output` still has to be generated.
@@ -438,6 +452,7 @@ fn check_docs() -> Result<()> {
     args.extend(LIB_SCOPE);
     args.push("--all-features");
     cmd("cargo", args)
+        .dir(workspace_root()?)
         .env("RUSTDOCFLAGS", "-D warnings")
         .run_with_trace()?;
     Ok(())
@@ -491,7 +506,9 @@ fn deny() -> Result<()> {
 
 /// Check for unused dependencies.
 fn machete() -> Result<()> {
-    cmd!("cargo-machete").run_with_trace()?;
+    cmd!("cargo-machete")
+        .dir(workspace_root()?)
+        .run_with_trace()?;
     Ok(())
 }
 
@@ -640,9 +657,13 @@ fn precommit() -> Result<()> {
     machete()
 }
 
-/// Run a cargo subcommand.
+/// Run a cargo subcommand in the workspace root.
+///
+/// Package selection, `deny.toml` discovery and relative output paths such as
+/// the coverage report all depend on the working directory, so no cargo
+/// invocation inherits the caller's.
 fn run_cargo(args: Vec<&str>) -> Result<()> {
-    cmd("cargo", args).run_with_trace()?;
+    cmd("cargo", args).dir(workspace_root()?).run_with_trace()?;
     Ok(())
 }
 
@@ -667,7 +688,8 @@ impl ExpressionExt for duct::Expression {
 mod tests {
     use super::{
         APP_TARGETS, AppTarget, Args, CSS_INPUT, Command, CssMode, CssOutput, ServePlatform,
-        app_clippy_args, css_args, css_is_missing, serve_args, workspace_root,
+        app_clippy_args, css_args, css_is_missing, root_from_manifest_dir, serve_args,
+        workspace_root,
     };
     use clap::{CommandFactory, Parser};
     use std::path::Path;
@@ -813,5 +835,16 @@ mod tests {
         let root = workspace_root().unwrap();
         assert!(root.join("Cargo.toml").exists());
         assert!(root.join(CSS_INPUT).exists());
+    }
+
+    #[test]
+    fn root_is_the_parent_of_the_manifest_directory() {
+        let root = root_from_manifest_dir(Path::new("/work/cubeccino/xtask")).unwrap();
+        assert_eq!(root, Path::new("/work/cubeccino"));
+    }
+
+    #[test]
+    fn manifest_directory_without_a_parent_is_an_error() {
+        assert!(root_from_manifest_dir(Path::new("/")).is_err());
     }
 }

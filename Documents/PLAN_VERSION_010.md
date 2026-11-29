@@ -1184,6 +1184,9 @@ Verification: unit test; `cargo xtask machete` from `cubeccino/`.
 
 Scheduling: Task 6, before the report.
 
+**Done (2026-11-29).** Run-time `CARGO_MANIFEST_DIR`; every cargo invocation, machete and
+rustdoc run in the workspace root.
+
 ---
 
 ## Task 7 — Timer screen
