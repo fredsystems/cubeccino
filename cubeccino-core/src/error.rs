@@ -30,4 +30,12 @@ pub enum CoreError {
         /// The rejected input, verbatim.
         id: String,
     },
+    /// A string is not a valid UUID for the named identifier type.
+    #[error("invalid {kind} {input:?}: expected a UUID")]
+    InvalidId {
+        /// The identifier type that was being parsed, such as `SolveId`.
+        kind: &'static str,
+        /// The rejected input, verbatim.
+        input: String,
+    },
 }

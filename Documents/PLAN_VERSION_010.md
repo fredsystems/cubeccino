@@ -184,6 +184,10 @@ Deliverable: tests for Display/FromStr round-trip, a distinct type per id
 `--features id-generation` that two generated ids are distinct and ordered
 by creation.
 
+**Done.** `uuid` added here (first use); `error.rs` gained `InvalidId`; the
+generation tests run in `cargo xtask test` because libraries are tested with
+all features.
+
 #### 2.4 — Validated text, cube, session and solve
 
 Scope: `cubeccino-core/src/text.rs`, `cubeccino-core/src/cube.rs`,

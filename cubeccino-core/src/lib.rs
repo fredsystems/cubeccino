@@ -20,11 +20,15 @@
 //!   desktop and mobile apps) can sync without server round-trips.
 
 mod error;
+mod id;
 mod penalty;
 mod puzzle;
 mod time;
+mod timestamp;
 
 pub use error::CoreError;
+pub use id::{CubeId, SessionId, SolveId, UserId};
 pub use penalty::Penalty;
 pub use puzzle::Puzzle;
 pub use time::{SolveResult, SolveTime};
+pub use timestamp::UtcMillis;
