@@ -1218,6 +1218,8 @@ Verification: markdownlint.
 
 Scheduling: Task 6, at the orchestrator's merge review.
 
+**Done.** The skill's "wasm32 compatibility" section names the direct check.
+
 #### 6.C15 — Fresh local clone fails the clippy hook until the CSS exists
 
 Surface point: review of the 6.C1 fix. The CI step covers CI only; on a

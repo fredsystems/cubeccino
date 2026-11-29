@@ -56,8 +56,10 @@ Every crate except `cubeccino-store` and `xtask` must build for
 - A dependency that pulls `getrandom` must enable its wasm backend in the
   app's wasm target section, not in a library crate.
 
-`cargo xtask check-app` lints the app on wasm32, which is what catches a
-library crate that stopped building there.
+`cargo xtask check-app` first runs a featureless
+`cargo check --target wasm32-unknown-unknown` over every library crate
+except `cubeccino-store`, then lints the app on wasm32, so a library crate
+that stops building there fails CI even before the app depends on it.
 
 ## Renderer features (app crate)
 
