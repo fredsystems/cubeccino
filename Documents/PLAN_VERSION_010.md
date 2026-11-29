@@ -692,6 +692,13 @@ Depth above the puzzle's half-size is rejected by a separate
 Deliverable: round-trip tests for every face, amount and depth form;
 rejection tests (`R3`, `Rw'2`, empty tokens); inverse-of-inverse identity.
 
+**Done (baadaf5).** `Move` fields are private behind `Move::new`, which
+rejects depth 0 (`ScrambleError::ZeroDepth`). The final review (c108ee3)
+made `2Rw` parse as `Rw` per WCA Regulation 12a2+; `1Rw`, `03Rw` and
+rotations are rejected, and `Display` is canonical (`Rw`), so
+`parse(display(m)) == m`. `InvalidMove` keeps at most 32 characters. Adds
+`Face::axis` and `Axis` for the generator. Maximum depth is `layers / 2`.
+
 #### 4.3 — Facelet model
 
 Scope: `cubeccino-scramble/src/cube.rs`, `cubeccino-scramble/src/lib.rs`.
@@ -705,6 +712,14 @@ Deliverable: for every size, every move applied four times is the identity;
 its inverse is solved; one golden test per size comparing the U face after a
 fixed algorithm to hand-verified colours.
 
+**Done (84852a7).** Turns rotate 3D sticker coordinates instead of per-face
+strip tables, which is generic in size and depth. `solved` and `apply` return
+`Result` (layer range and over-deep moves are rejected, state untouched);
+`apply` takes `Move` by value since it is `Copy`. Cross-checked with
+hand-written strip tables for every face and depth, a hand-derived `R F`, and
+the known orders of `R U` (105 on 3x3, 15 on 2x2). Golden U faces after
+`B U' R U` (wide variants on 4x4+) were re-derived by the task lead.
+
 #### 4.4 — Random-move generator
 
 Scope: `cubeccino-scramble/Cargo.toml`, `cubeccino-scramble/src/random_move.rs`,
@@ -713,13 +728,23 @@ Scope: `cubeccino-scramble/Cargo.toml`, `cubeccino-scramble/src/random_move.rs`,
 
 What: `random_move_scramble(puzzle, rng) -> Scramble`. Lengths: 2x2 11,
 3x3 25, 4x4 40, 5x5 60, 6x6 80, 7x7 100. Allowed depths: 1 on 2x2/3x3,
-1–2 on 4x4/5x5, 1–3 on 6x6/7x7. Constraint: within a run of consecutive
+1–2 on 4x4/5x5, 1–3 on 6x6/7x7; on even cubes the half-depth move
+(depth `layers / 2`) is drawn only on U, R and F, so 2x2 uses U, R, F only
+(decided in 4.C1). Constraint: within a run of consecutive
 moves on the same axis, no (face, depth) pair repeats -- this removes
 cancellations and redundant commuting sequences. Amounts uniform.
 
 Deliverable: tests with a seeded `ChaCha8Rng`: exact length per puzzle;
 no axis-run repeats over 10 000 generated scrambles; every move passes
 `validate_for`; a golden scramble per puzzle for a fixed seed.
+
+**Done (4d51f25).** `Scramble` lives in its own `scramble.rs` with private
+fields, a validating `Scramble::new`, and `to_text` returning `Result`
+(`ScrambleError::Text` wraps `CoreError`, since `ScrambleText::new` is
+fallible). Each move is drawn uniformly from the allowed (face, depth) pairs
+minus those used in the current same-axis run, then the amount uniformly. The
+library pulls no `getrandom`. The task lead hand-checked every golden string
+against the length, depth and axis-run rules. See 4.C1.
 
 #### 4.5 — Puzzle-level API
 
@@ -731,6 +756,12 @@ What: `ScrambleKind { RandomMove, RandomState }`;
 `preview(&Scramble) -> CubeState` (solved state with the scramble applied).
 
 Deliverable: tests for dispatch and `preview` of a known scramble.
+
+**Done (9521765).** `RandomState` returns `ScrambleError::Unsupported {
+puzzle, kind }` without drawing from the rng. `preview` keeps its infallible
+signature through the new `CubeState::for_puzzle` and a crate-internal
+`CubeState::scrambled` (a `Scramble`'s moves already fit its puzzle); this touched
+`error.rs` and `cube.rs` beyond the listed scope.
 
 #### 4.6 — Random-state 2x2/3x3/4x4 via twsearch (conditional on 4.1)
 
@@ -751,6 +782,66 @@ workspace `Cargo.toml` (adding `criterion`).
 What: Criterion benchmarks for `generate` per puzzle and kind, and `preview`
 for 7x7. Record the baseline numbers in this plan section (the
 `performance-benchmarks` procedure).
+
+**Done (0f5726a).** `cargo bench -p cubeccino-scramble --bench generate`.
+The random-state rows measure the `Unsupported` error path until random-state
+generation exists. Baseline (Criterion mean estimate, 2026-11-29, dev shell,
+32-core host at load about 2.7); a no-change rerun moved every row by at most
+2.5%:
+
+| Benchmark                   | Baseline  |
+| --------------------------- | --------- |
+| generate/random_move/2x2    | 427.66 ns |
+| generate/random_move/3x3    | 962.07 ns |
+| generate/random_move/4x4    | 2.9860 µs |
+| generate/random_move/5x5    | 4.4971 µs |
+| generate/random_move/6x6    | 8.0779 µs |
+| generate/random_move/7x7    | 10.093 µs |
+| generate/random_state/(all) | 3.71 ns   |
+| preview/7x7                 | 229.88 µs |
+
+#### Cleanup entries (Task 4)
+
+##### 4.C1 — Rotation-equivalent half-depth moves on even cubes
+
+- Surface point: review of 4.4 (commit 4d51f25).
+- Impact: on an even cube the deepest allowed moves on opposite faces (`R`
+  and `L` on 2x2, `Rw` and `Lw` on 4x4, `3Rw` and `3Lw` on 6x6) together
+  turn the whole cube, so one equals the other plus a rotation. A run such
+  as `Lw2 Rw'` (4x4 golden) is therefore one effective move, which the axis-run
+  constraint was meant to prevent. Scrambles stay valid; they are slightly
+  weaker than their length suggests. Odd cubes are unaffected.
+- Scope of fix: `cubeccino-scramble/src/random_move.rs` and its golden tests.
+- Decision (orchestrator, 2026-11-29): on even cubes, draw depth
+  `layers / 2` only on `U`, `R` and `F` (on 2x2 that means only `U`, `R`,
+  `F`); odd cubes unchanged. This is the rule of TNoodle, the WCA's official
+  scrambler (`CubePuzzle.CubeState.getScrambleSuccessors` in
+  `thewca/tnoodle-lib`, which skips L, D and B for the half-depth move of an
+  even cube); it is a reference implementation, not a WCA regulation.
+- Verification: a test that no generated even-cube scramble contains a
+  half-depth move on `D`, `L` or `B`; regenerated and re-checked goldens.
+- Scheduling: Task 4, before merge.
+- **Done (d9332f5).** The allowed pairs are built once per scramble. Only the
+  2x2, 4x4 and 6x6 goldens changed; the task lead hand-checked them. Against
+  the 4.7 baseline, `generate/random_move/*` is 20–54% faster in the same
+  session where the untouched `generate/random_state/*` moved about 2%. An
+  earlier per-draw filter cost odd cubes 12–14% and was reworked before
+  commit.
+
+##### 4.C2 — Each turn rebuilds every sticker
+
+- Surface point: final review of Task 4.
+- Impact: `CubeState::turn` recomputes all `6n²` sticker positions and
+  allocates a new vector per move, so `preview/7x7` costs about 230 µs. That
+  is fine once per scramble, but too slow if the preview were recomputed on
+  every render.
+- Scope of fix: Task 7's scramble preview component; `cubeccino-scramble`
+  only if a per-render call is unavoidable.
+- Approach: compute `preview` once per new scramble (memoised with the
+  scramble), never per frame. If profiling still shows it, touch only the
+  turned layers in `turn` and compare against the `preview/7x7` baseline.
+- Verification: the 7.3 review confirms `preview` runs once per scramble.
+- Scheduling: Task 7 (7.3, scramble bar and preview).
 
 ---
 

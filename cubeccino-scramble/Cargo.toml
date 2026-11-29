@@ -13,3 +13,16 @@ categories.workspace = true
 
 [lints]
 workspace = true
+
+[dependencies]
+cubeccino-core = { workspace = true }
+rand = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+criterion = { workspace = true }
+rand_chacha = { workspace = true }
+
+[[bench]]
+name = "generate"
+harness = false
