@@ -284,6 +284,10 @@ recorded here earlier, and the contract above states the decisions. Task 5's
 design carries the matching requirement that averages keep their sum and
 count.
 
+**Done.** `display.rs`: one truncation function, one rounding function and
+one renderer, all integer arithmetic in `u128`. The lib.rs crate doc now
+mentions display.
+
 #### Cleanup entries (Task 2)
 
 ##### 2.C1 — `+2` overflow makes every `Solve::result` fallible

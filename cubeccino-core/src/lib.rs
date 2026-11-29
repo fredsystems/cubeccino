@@ -8,7 +8,7 @@
 //! This crate sits at the bottom of the dependency graph. It owns the
 //! vocabulary every other crate speaks: puzzle kinds, solve durations,
 //! penalties, solves, the user's physical cubes, sessions and the identifiers
-//! that tie them together.
+//! that tie them together, and how times are displayed.
 //!
 //! Rules for this crate (see the `cubeccino-architecture` skill):
 //!
@@ -38,6 +38,7 @@
 //! version can still be read.
 
 mod cube;
+mod display;
 mod error;
 mod id;
 mod penalty;
@@ -49,6 +50,7 @@ mod time;
 mod timestamp;
 
 pub use cube::{Cube, CubeStatus};
+pub use display::{Precision, format_average, format_result};
 pub use error::CoreError;
 pub use id::{CubeId, SessionId, SolveId, UserId};
 pub use penalty::Penalty;
