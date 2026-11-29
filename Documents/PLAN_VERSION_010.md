@@ -787,6 +787,12 @@ worst count make the average DNF), `trim_count(n)`.
 Deliverable: tests: ao5 with zero, one and two DNFs; ao12 with one and two
 DNFs; mo3 with a DNF; trim counts for 5, 12, 50, 100, 1000; ties.
 
+**Done.** `AverageResult` is `Mean { sum_millis: u64, count: NonZeroU32 } |
+Dnf`, with hand-written `Eq`/`Ord` by exact value (`u128` cross-multiplication,
+DNF last) and no `Hash`; `format(precision)` goes through `format_average`.
+`trim_count` uses the 5% formula for every `n >= 5` (6–11 trim one, like ao5).
+More than `u32::MAX` results give `None`. `conv2 = "0.4.2"` added to the workspace.
+
 #### 5.2 — Rolling statistics
 
 Scope: `cubeccino-stats/src/rolling.rs`, `cubeccino-stats/src/lib.rs`.

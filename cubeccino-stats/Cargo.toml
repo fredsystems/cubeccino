@@ -13,3 +13,7 @@ categories.workspace = true
 
 [lints]
 workspace = true
+
+[dependencies]
+conv2 = { workspace = true }
+cubeccino-core = { path = "../cubeccino-core" }

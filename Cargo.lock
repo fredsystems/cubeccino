@@ -1106,6 +1106,10 @@ version = "0.1.0-alpha.0"
 [[package]]
 name = "cubeccino-stats"
 version = "0.1.0-alpha.0"
+dependencies = [
+ "conv2",
+ "cubeccino-core",
+]
 
 [[package]]
 name = "cubeccino-store"
