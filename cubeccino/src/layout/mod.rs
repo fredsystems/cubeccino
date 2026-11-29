@@ -50,7 +50,7 @@ pub fn Layout() -> Element {
 mod tests {
     use std::collections::HashMap;
 
-    use crate::theme::Flavor;
+    use crate::theme::{Accent, Flavor};
 
     /// The sources scanned for colours that bypass the catppuccin tokens.
     const SCANNED_SOURCES: [(&str, &str); 6] = [
@@ -94,6 +94,20 @@ mod tests {
         ("statistic names", "subtext1", "mantle"),
         ("statistic values", "text", "mantle"),
     ];
+
+    /// The neutral palette tokens: backgrounds, borders and text. Used as
+    /// `text-*` they need a text entry in [`TEXT_BACKGROUND_PAIRS`], and used
+    /// as `bg-*` a background entry.
+    const NEUTRAL_TOKENS: [&str; 12] = [
+        "text", "subtext1", "subtext0", "overlay2", "overlay1", "overlay0", "surface2", "surface1",
+        "surface0", "base", "mantle", "crust",
+    ];
+
+    /// Neutral tokens used as a background only on elements that carry no
+    /// text, so they have no contrast pair. The sidebar handle's grip bar is
+    /// the only one. Adding a token here is a claim that nothing with that
+    /// background contains text.
+    const TEXTLESS_BACKGROUNDS: [&str; 1] = ["overlay0"];
 
     /// One flavour's colours: token name (without `--ctp-`) to RGB.
     type Palette = HashMap<String, [u8; 3]>;
@@ -164,11 +178,11 @@ mod tests {
 
     /// Fragments that only appear when a colour is written outside the
     /// catppuccin tokens: colour functions, arbitrary colour values, inline
-    /// styles, elevation utilities (which emit a fixed black) and the names of
-    /// Tailwind's removed default palette.
+    /// styles and the names of Tailwind's removed default palette.
     ///
     /// Each needle is assembled at run time so this file does not contain
-    /// them and trip its own scan.
+    /// them and trip its own scan. Shadow utilities are checked separately,
+    /// by class token, because the word is common in prose.
     fn forbidden_colour_fragments() -> Vec<String> {
         vec![
             ["rgb", "("].concat(),
@@ -177,7 +191,6 @@ mod tests {
             ["style", ":"].concat(),
             ["[color", ":"].concat(),
             ["-[", "#"].concat(),
-            ["sha", "dow"].concat(),
             ["-", "white"].concat(),
             ["-", "black"].concat(),
             ["-", "gray", "-"].concat(),
@@ -186,6 +199,170 @@ mod tests {
             ["-", "neutral", "-"].concat(),
             ["-", "stone", "-"].concat(),
         ]
+    }
+
+    /// The part of `source` before its test module.
+    ///
+    /// The class-token scans read production code only: the tests' own
+    /// fixtures and messages would otherwise trip them.
+    fn production_part(source: &str) -> &str {
+        source.split("#[cfg(test)]").next().unwrap_or(source)
+    }
+
+    /// The contents of every string literal in `source`, skipping comments.
+    ///
+    /// A backslash line continuation inside a literal becomes a space, so a
+    /// class string wrapped across lines keeps its classes apart.
+    fn string_literals(source: &str) -> Vec<String> {
+        let mut literals = Vec::new();
+        let mut current = String::new();
+        let mut in_string = false;
+        let mut chars = source.chars();
+        while let Some(character) = chars.next() {
+            if in_string {
+                match character {
+                    '\\' => {
+                        chars.next();
+                        current.push(' ');
+                    }
+                    '"' => {
+                        in_string = false;
+                        literals.push(std::mem::take(&mut current));
+                    }
+                    _ => current.push(character),
+                }
+                continue;
+            }
+            match character {
+                '"' => in_string = true,
+                '/' if chars.clone().next() == Some('/') => {
+                    for next in chars.by_ref() {
+                        if next == '\n' {
+                            break;
+                        }
+                    }
+                }
+                '\'' => {
+                    // A quote character literal must not open a string.
+                    let mut ahead = chars.clone();
+                    if ahead.next() == Some('"') && ahead.next() == Some('\'') {
+                        chars.next();
+                        chars.next();
+                    }
+                }
+                _ => {}
+            }
+        }
+        literals
+    }
+
+    /// The class tokens in `source`'s string literals, with any variant
+    /// prefix (`hover:`, `md:`, `has-checked:`) removed.
+    fn class_tokens(source: &str) -> Vec<String> {
+        string_literals(source)
+            .iter()
+            .flat_map(|literal| literal.split_whitespace())
+            .filter_map(|token| token.rsplit(':').next())
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// Describes each palette token in `source` that is used as text or as a
+    /// background without a matching entry in [`TEXT_BACKGROUND_PAIRS`].
+    ///
+    /// Only palette token names are considered, so `text-sm`, `text-center`
+    /// and the like are ignored. `text-timer-idle` counts as `text`, which is
+    /// how the stylesheet maps it. Accent swatch backgrounds (`bg-<accent>`)
+    /// are exempt because a swatch carries no text. Any other accent or
+    /// timer-state token used as text, or `bg-accent` as a background, is
+    /// reported: no contrast pair covers it.
+    fn unchecked_palette_tokens(source: &str) -> Vec<String> {
+        let is_accent_colour = |name: &str| {
+            Accent::ALL
+                .iter()
+                .any(|accent| accent.attribute_value() == name)
+        };
+        let mut problems = Vec::new();
+        for token in class_tokens(source) {
+            if let Some(name) = token.strip_prefix("text-") {
+                let name = if name == "timer-idle" { "text" } else { name };
+                if NEUTRAL_TOKENS.contains(&name) {
+                    if !TEXT_BACKGROUND_PAIRS.iter().any(|pair| pair.1 == name) {
+                        problems.push(format!("{token}: no text entry in the pair list"));
+                    }
+                } else if name == "accent" || name.starts_with("timer-") || is_accent_colour(name) {
+                    problems.push(format!("{token}: no contrast pair covers this text colour"));
+                }
+            } else if let Some(name) = token.strip_prefix("bg-") {
+                if NEUTRAL_TOKENS.contains(&name) {
+                    let listed = TEXT_BACKGROUND_PAIRS.iter().any(|pair| pair.2 == name);
+                    if !listed && !TEXTLESS_BACKGROUNDS.contains(&name) {
+                        problems.push(format!("{token}: no background entry in the pair list"));
+                    }
+                } else if name == "accent" || name.starts_with("timer-") {
+                    problems.push(format!("{token}: no contrast pair covers this background"));
+                }
+            }
+        }
+        problems
+    }
+
+    #[test]
+    fn string_literals_skip_comments_and_quote_characters() {
+        let source = "let a = \"one two\"; // \"in a comment\"\n\
+                      let b = '\"'; let c = \"wrapped \\\n    next\";";
+        let literals = string_literals(source);
+        assert_eq!(literals.len(), 2, "{literals:?}");
+        assert_eq!(literals[0], "one two");
+        assert_eq!(
+            literals[1].split_whitespace().collect::<Vec<_>>(),
+            ["wrapped", "next"]
+        );
+    }
+
+    #[test]
+    fn class_tokens_drop_variant_prefixes() {
+        let tokens = class_tokens("\"md:hover:bg-mantle text-text\"");
+        assert_eq!(tokens, ["bg-mantle", "text-text"]);
+    }
+
+    #[test]
+    fn token_scan_reports_text_and_backgrounds_missing_from_the_pair_list() {
+        let source = "\"text-subtext0 md:bg-surface2 text-accent bg-accent text-timer-holding\"";
+        assert_eq!(unchecked_palette_tokens(source).len(), 5);
+    }
+
+    #[test]
+    fn token_scan_accepts_listed_tokens_and_ignores_other_utilities() {
+        let source = "\"text-text text-timer-idle hover:bg-crust bg-base text-sm text-7xl \
+                       text-center bg-mauve bg-overlay0\"";
+        assert_eq!(unchecked_palette_tokens(source), Vec::<String>::new());
+    }
+
+    #[test]
+    fn every_palette_token_the_sources_use_has_a_contrast_pair() {
+        for (path, source) in SCANNED_SOURCES {
+            let problems = unchecked_palette_tokens(production_part(source));
+            assert!(problems.is_empty(), "{path}: {problems:#?}");
+        }
+        let layout_tokens = class_tokens(production_part(include_str!("header.rs")));
+        assert!(
+            layout_tokens.iter().any(|token| token == "text-text"),
+            "the scan found no classes in layout/header.rs"
+        );
+    }
+
+    #[test]
+    fn sources_use_no_shadow_utility() {
+        let shadow = ["sha", "dow"].concat();
+        for (path, source) in SCANNED_SOURCES {
+            for token in class_tokens(production_part(source)) {
+                assert!(
+                    token != shadow && !token.starts_with(&format!("{shadow}-")),
+                    "{path} uses the shadow utility {token:?}, which emits a fixed black"
+                );
+            }
+        }
     }
 
     #[test]

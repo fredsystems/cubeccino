@@ -37,9 +37,10 @@ const THEME_STORAGE_NAME: &str = "theme";
 enum ThemeRestore {
     /// The stored theme is still being read.
     Pending,
-    /// The read has finished. Holds the baseline: the theme the store is
-    /// known to hold, or the default when it holds none. A theme equal to the
-    /// baseline needs no save.
+    /// The read has finished. Holds the baseline: the theme last read from or
+    /// written to the store, or the default when none was read (including
+    /// after a failed or corrupt read). A theme equal to the baseline needs no
+    /// save.
     Restored(ThemeSettings),
 }
 
@@ -56,6 +57,10 @@ enum ThemeSave {
 ///
 /// The stored theme wins only while `current` is still the default: a theme
 /// the user picked while the read was pending is kept.
+///
+/// An explicit pick of the default while the read is pending is
+/// indistinguishable from an untouched default, so the stored theme wins in
+/// that short window.
 fn restored_theme(current: ThemeSettings, saved: Option<ThemeSettings>) -> ThemeSettings {
     match saved {
         Some(saved) if current == ThemeSettings::default() => saved,
@@ -274,7 +279,12 @@ mod tests {
         (dom, theme)
     }
 
-    /// Runs spawned tasks and effects until nothing more is pending.
+    /// Renders a fixed number of times, enough for the restore task, the
+    /// effects it triggers and the save that follows to all run.
+    ///
+    /// `VirtualDom` exposes no synchronous way to ask whether work is still
+    /// pending, so this does not detect quiescence: a chain longer than the
+    /// count would be cut short.
     fn settle(dom: &mut VirtualDom) {
         for _ in 0..8 {
             dom.render_immediate_to_vec();
@@ -343,13 +353,14 @@ mod tests {
     #[test]
     fn a_theme_picked_while_the_read_is_pending_wins_and_is_saved() {
         let storage = SharedMemory::default();
-        storage.set(
-            "cubeccino.v1.theme",
-            r#"{"flavor":"latte","accent":"teal"}"#.to_owned(),
-        );
+        let stored = r#"{"flavor":"latte","accent":"teal"}"#;
+        storage.set("cubeccino.v1.theme", stored.to_owned());
 
         let (mut dom, theme) = start(&storage);
-        // The restore task has not run yet: the first poll comes below.
+        // The restore task has not run yet: the first poll comes in `settle`.
+        // Were it to have run, the theme would already be the stored one.
+        assert_eq!(dom.in_runtime(|| *theme.peek()), ThemeSettings::default());
+        assert_eq!(storage.stored("theme").as_deref(), Some(stored));
         set_theme(&dom, theme, frappe());
         settle(&mut dom);
 

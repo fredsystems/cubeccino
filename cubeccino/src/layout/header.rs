@@ -46,6 +46,14 @@ const LEGEND_CLASS: &str = "mb-1 text-sm text-text";
 /// The literal classes live here so Tailwind's source scanner emits them.
 const FOCUS_RING_WITHIN: &str = "has-focus-visible:outline-2 has-focus-visible:outline-offset-2 has-focus-visible:outline-accent";
 
+/// The keyboard focus ring for an accent swatch.
+///
+/// It is [`FOCUS_RING_WITHIN`] with a larger offset. A checked swatch draws a
+/// selection ring and a gap in the panel's colour just outside itself, so the
+/// focus outline sits beyond them and both stay visible. The literal classes
+/// live here so Tailwind's source scanner emits them.
+const SWATCH_FOCUS_RING: &str = "has-focus-visible:outline-2 has-focus-visible:outline-offset-4 has-focus-visible:outline-accent";
+
 /// Whether the theme menu's panel is showing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ThemeMenuState {
@@ -206,7 +214,7 @@ fn FlavorPicker() -> Element {
                 for flavor in Flavor::ALL {
                     label {
                         key: "{flavor.attribute_value()}",
-                        class: "relative inline-flex cursor-pointer items-center gap-1 rounded border border-overlay0 bg-base px-2 py-1 text-sm text-text hover:bg-mantle has-checked:border-accent has-checked:ring-2 has-checked:ring-accent {FOCUS_RING_WITHIN}",
+                        class: "relative inline-flex cursor-pointer items-center gap-1 rounded border border-overlay0 bg-base px-2 py-1 text-sm text-text hover:bg-mantle has-checked:border-accent {FOCUS_RING_WITHIN}",
                         input {
                             r#type: "radio",
                             name: FLAVOR_RADIO_NAME,
@@ -241,7 +249,7 @@ fn AccentPicker() -> Element {
                     label {
                         key: "{accent.attribute_value()}",
                         title: accent.label(),
-                        class: "relative size-7 cursor-pointer rounded-full {accent_swatch_class(accent)} has-checked:ring-2 has-checked:ring-text has-checked:ring-offset-2 has-checked:ring-offset-surface0 {FOCUS_RING_WITHIN}",
+                        class: "relative size-7 cursor-pointer rounded-full {accent_swatch_class(accent)} has-checked:ring-2 has-checked:ring-text has-checked:ring-offset-2 has-checked:ring-offset-surface0 {SWATCH_FOCUS_RING}",
                         input {
                             r#type: "radio",
                             name: ACCENT_RADIO_NAME,

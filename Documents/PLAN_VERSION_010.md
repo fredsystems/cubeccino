@@ -1120,6 +1120,70 @@ Verification: the 6.4 visual sign-off.
 
 Scheduling: Task 6, with the 6.4 MAINTAINER sign-off.
 
+#### 6.C11 — Tailwind scans the whole repository
+
+Surface point: Task 6 follow-up review. `@import "tailwindcss"` in
+`cubeccino/styles/main.css` adds automatic source detection on top of
+`@source "../src"`, so class names mentioned in documents (for example
+`shadow`, which carries Tailwind's black shadow colour) are compiled in.
+
+Impact: unused, non-catppuccin utilities in `main.css`; the catppuccin-only
+guarantee holds only because nothing applies them.
+
+Scope of fix: `cubeccino/styles/main.css` (no Task 6 subtask owns it).
+
+Approach: `@import "tailwindcss" source(none);`, keeping `@source "../src";`.
+
+Verification: `cargo xtask css`; the compiled file has no `.shadow` rule.
+
+Scheduling: Task 7, subtask 7.3 (the first subtask whose scope includes
+`styles/main.css`), unless the orchestrator grants the scope to Task 6.
+
+#### 6.C12 — Theme picker focus and persistence test follow-ups
+
+Surface point: Task 6 follow-up review of 6.C4 / 6.C6. The focus outline
+merges with the selected ring on the checked flavour and swatch; the
+pending-window wiring test does not assert it ran in the pending window;
+`settle`'s comment overstates it; the `Restored` doc is inaccurate after a
+failed read; an explicit default pick during the pending window is
+overridden (undocumented); the contrast pair list is not guarded against new
+tokens; the `shadow` needle rejects ordinary words.
+
+Impact: weaker focus visibility; tests that could pass vacuously.
+
+Scope of fix: `cubeccino/src/layout/{header,mod}.rs`, `cubeccino/src/app.rs`.
+
+Approach: drop the flavour selected ring (border plus check remain), offset
+the swatch outline outside its ring; pre-condition asserts in the test;
+reworded docs; a token-coverage test for the pair list; class-token needles.
+
+Verification: `cargo xtask test`, `lint-clippy`.
+
+Scheduling: Task 6, before the report.
+
+**Done (2026-11-29).** Distinct focus outlines; pending-window pre-condition asserts;
+corrected docs; token-coverage guard for the contrast pairs; class-token shadow check.
+
+#### 6.C13 — Remaining xtask working-directory dependence
+
+Surface point: Task 6 follow-up review of 6.C5. `coverage`, `machete` and
+`deny` still run in the caller's directory; `workspace_root` uses the
+compile-time `CARGO_MANIFEST_DIR`, which can point at another worktree when
+a build directory is shared.
+
+Impact: wrong scope or output location when run from a subdirectory or a
+shared target.
+
+Scope of fix: `xtask/src/main.rs`.
+
+Approach: run those commands in the workspace root; read
+`CARGO_MANIFEST_DIR` at run time (set by `cargo run`), falling back to the
+compile-time value.
+
+Verification: unit test; `cargo xtask machete` from `cubeccino/`.
+
+Scheduling: Task 6, before the report.
+
 ---
 
 ## Task 7 — Timer screen
