@@ -753,6 +753,12 @@ What: `ScrambleKind { RandomMove, RandomState }`;
 
 Deliverable: tests for dispatch and `preview` of a known scramble.
 
+**Done (9521765).** `RandomState` returns `ScrambleError::Unsupported {
+puzzle, kind }` without drawing from the rng. `preview` keeps its infallible
+signature through the new `CubeState::for_puzzle` and a crate-internal
+`apply_scramble` (a `Scramble`'s moves already fit its puzzle); this touched
+`error.rs` and `cube.rs` beyond the listed scope.
+
 #### 4.6 — Random-state 2x2/3x3/4x4 via twsearch (conditional on 4.1)
 
 **Rescheduled to v0.4.0 (2026-11-29).** Reasons, from the 4.1 findings: a
