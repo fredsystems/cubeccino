@@ -1237,6 +1237,70 @@ Verification: a fresh clone commits cleanly after entering the dev shell.
 
 Scheduling: Task 21 (Nix package), which edits `flake.nix`.
 
+#### 6.C16 — A theme edit back to the default during restore is overwritten
+
+Surface point: PR review (CodeRabbit) of 6.C6. `restored_theme` treated
+"current equals the default" as "no user edit": with Latte/Teal stored,
+picking accent Red and then Mauve while the read is pending returns the
+theme to Mocha/Mauve, which the restore then replaced with Latte/Teal, and
+the save effect skipped. Verified against the code.
+
+Impact: an explicit user choice is silently discarded on a slow first load.
+
+Scope of fix: `cubeccino/src/app.rs`.
+
+Approach: named restore phases `Restoring` / `UserEdited` / `Restored`; the
+save effect records a user edit while restoring; the stored theme applies
+only when no edit happened. Supersedes the "indistinguishable" note in 6.C12.
+
+Verification: pure tests for the phase transitions and a headless
+`VirtualDom` test of the Red-then-Mauve scenario.
+
+Scheduling: Task 6, before merge.
+
+**Done (2026-11-29).** `ThemeRestore { Restoring, UserEdited, Restored }` with
+`phase_after_change`; the restore task also folds in an edit the effect has not seen yet.
+A gated in-memory read reproduces the scenario; reverting the phase check fails it.
+
+#### 6.C17 — Sheet handle focus ring clipped
+
+Surface point: PR review (CodeRabbit) of 6.4. Below `md` the sheet is
+`max-h-12 overflow-hidden` (`overflow-y-auto` when expanded) and the handle
+fills it, so `FOCUS_RING`'s outline, drawn outside the handle with a
+positive offset, is clipped. Verified against the classes.
+
+Impact: no visible keyboard focus on the sheet handle.
+
+Scope of fix: `cubeccino/src/layout/sidebar.rs`.
+
+Approach: an inset accent outline on the handle (negative offset).
+
+Verification: the compiled CSS contains the inset class; manual keyboard
+check at phone width.
+
+Scheduling: Task 6, before merge.
+
+#### 6.C18 — `cargo xtask serve` loses its Tailwind watcher without stdin
+
+Surface point: PR review (CodeRabbit) of 6.1. Tailwind 4.3.5 with bare
+`--watch` exits when stdin closes (confirmed with `</dev/null`: exit 0
+immediately, while `--watch=always` keeps running); `tailwindcss --help`
+documents `--watch[=always]`.
+
+Impact: `cargo xtask serve </dev/null` (or from a non-interactive launcher)
+serves without recompiling the stylesheet.
+
+Scope of fix: `xtask/src/main.rs`.
+
+Approach: `--watch=always` for the watcher `serve` manages and kills itself;
+`cargo xtask css --watch` keeps bare `--watch`, because it is run directly
+by a person and Tailwind's exit-on-EOF stops an orphaned watcher when its
+parent goes away.
+
+Verification: unit test of the watcher arguments.
+
+Scheduling: Task 6, before merge.
+
 ---
 
 ## Task 7 — Timer screen
