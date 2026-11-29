@@ -532,6 +532,11 @@ the machine never panics; `SolveFinished` is emitted only after
 `SolveStarted`; every `raw_time` equals the stop press minus the start
 release.
 
+**Done.** There are four properties over random configs (hold threshold
+0–1000 ms, either inspection mode) and up to 200 steps. The fourth checks that
+with inspection off there is no inspection event and no penalty. `view` is read
+after every input. `cargo deny check` passes with `proptest = "1.12.0"`.
+
 ---
 
 ## Task 4 — Scramble generation and cube model

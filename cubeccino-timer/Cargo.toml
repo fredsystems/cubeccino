@@ -16,3 +16,6 @@ workspace = true
 
 [dependencies]
 cubeccino-core = { path = "../cubeccino-core", version = "0.1.0-alpha.0" }
+
+[dev-dependencies]
+proptest = { workspace = true }
