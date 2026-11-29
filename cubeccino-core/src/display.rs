@@ -14,6 +14,9 @@
 //!   seconds, and timed averages and means over 10 minutes are rounded to the
 //!   nearest second (X.49 becomes X, X.50 becomes X+1).
 //!
+//! Halves round up everywhere: 9f1 only says "rounded to the nearest
+//! hundredth", so the half-up rule follows the example given in 9f2.
+//!
 //! WCA Regulation 9f1 says "under 10 minutes" and 9f2 says "over 10 minutes"
 //! for averages, which leaves exactly 10 minutes uncovered. This module reads
 //! the two as one threshold, "10 minutes or more", for singles and averages
@@ -57,7 +60,7 @@ pub enum Precision {
 }
 
 /// A value ready to render, in the unit it is shown in.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Shown {
     /// Hundredths of a second.
     Centis(u128),
@@ -106,7 +109,8 @@ pub fn format_result(result: SolveResult, precision: Precision) -> String {
 /// The exact quotient `sum_millis / count` is rounded once. In
 /// [`Precision::Hundredths`], an exact value under 10 minutes is rounded to
 /// the nearest hundredth (WCA Regulation 9f1) and one of 10 minutes or more
-/// to the nearest second (WCA Regulation 9f2), halves rounding up. In
+/// to the nearest second (WCA Regulation 9f2). Halves round up, following the
+/// example given in 9f2. In
 /// [`Precision::Thousandths`], which is not a WCA rule, it is rounded half up
 /// to the nearest millisecond.
 ///
@@ -120,10 +124,13 @@ pub fn format_result(result: SolveResult, precision: Precision) -> String {
 ///
 /// use cubeccino_core::{format_average, Precision};
 ///
-/// let three = NonZeroU32::new(3).unwrap();
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let three = NonZeroU32::new(3).ok_or("zero count")?;
 /// // 12.344, 12.345 and 12.345 average to 12.3446..., which rounds to 12.34.
 /// assert_eq!(format_average(37_034, three, Precision::Hundredths), "12.34");
 /// assert_eq!(format_average(37_034, three, Precision::Thousandths), "12.345");
+/// # Ok(())
+/// # }
 /// ```
 #[must_use]
 pub fn format_average(sum_millis: u64, count: NonZeroU32, precision: Precision) -> String {
@@ -144,9 +151,10 @@ const fn truncate_single(millis: u128, precision: Precision) -> Shown {
     }
 }
 
-/// Rounds the exact quotient `sum / count` to the unit `precision` shows,
-/// halves up (WCA Regulations 9f1 and 9f2). The only place averages are
-/// rounded. The 10-minute threshold is applied to the exact quotient.
+/// Rounds the exact quotient `sum / count` to the unit `precision` shows
+/// (WCA Regulations 9f1 and 9f2). Halves round up, following the example given
+/// in 9f2. The only place averages are rounded. The 10-minute threshold is
+/// applied to the exact quotient.
 const fn round_average(sum: u128, count: u128, precision: Precision) -> Shown {
     match precision {
         Precision::Thousandths => Shown::Millis((2 * sum + count) / (2 * count)),
@@ -279,7 +287,7 @@ mod tests {
     }
 
     #[test]
-    fn the_largest_solve_time_is_twenty_four_hours() {
+    fn largest_solve_time_renders_as_twenty_four_hours() {
         assert_eq!(
             format_result(SolveResult::Time(SolveTime::MAX), H),
             "24:00:00"
@@ -290,8 +298,8 @@ mod tests {
         );
     }
 
-    /// Averages under 10 minutes are rounded to the nearest hundredth, half
-    /// up (WCA Regulation 9f1).
+    /// Averages under 10 minutes are rounded to the nearest hundredth (WCA
+    /// Regulation 9f1), halves up, following the example given in 9f2.
     #[test]
     fn average_below_ten_minutes_rounds_half_up_to_hundredths() {
         assert_eq!(average(12_344, 1, H), "12.34");

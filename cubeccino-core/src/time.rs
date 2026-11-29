@@ -101,14 +101,14 @@ pub struct RawTime(u32);
 // Applying a `+2` penalty to the largest raw time must land exactly on the
 // largest solve time; `SolveResult::from_raw` relies on it to add without
 // overflow checks.
-const _: () = assert!(RawTime::MAX.0 + SolveTime::TWO_SECONDS.0 == SolveTime::MAX.0);
+const _: () = assert!(RawTime::MAX.0 + Penalty::PLUS_TWO.0 == SolveTime::MAX.0);
 
 impl RawTime {
     /// The longest accepted raw time: [`SolveTime::MAX`] minus two seconds.
     ///
     /// It leaves room for a `+2` penalty (WCA Regulation 10e3), so a raw time
     /// plus its penalty is always a valid [`SolveTime`].
-    pub const MAX: Self = Self(SolveTime::MAX.0 - SolveTime::TWO_SECONDS.0);
+    pub const MAX: Self = Self(SolveTime::MAX.0 - Penalty::PLUS_TWO.0);
 
     /// Builds a raw time from milliseconds.
     ///

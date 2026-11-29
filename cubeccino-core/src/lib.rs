@@ -12,7 +12,8 @@
 //!
 //! Rules for this crate (see the `cubeccino-architecture` skill):
 //!
-//! - Pure data and invariants only. No I/O, no clocks, no randomness, no
+//! - Pure data and invariants only. No I/O, no clocks, no randomness (except
+//!   behind the `id-generation` feature, which only the app enables), no
 //!   async, no UI and no database types.
 //! - Compiles for every target the app ships on, including
 //!   `wasm32-unknown-unknown`.
