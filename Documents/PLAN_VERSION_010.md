@@ -160,6 +160,9 @@ WCA event id as the string form; `FromStr` accepts the same ids;
 Deliverable: tests for the id round-trip of every variant, `layers`, and an
 unknown id rejected with `CoreError::UnknownPuzzle`.
 
+**Done.** Serde names are per-variant renames, with a test pinning them to
+`wca_event_id`; `error.rs` also gained the `UnknownPuzzle` variant.
+
 #### 2.3 — Identifiers and timestamps
 
 Scope: `cubeccino-core/Cargo.toml`, `cubeccino-core/src/id.rs`,

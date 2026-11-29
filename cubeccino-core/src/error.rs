@@ -24,4 +24,10 @@ pub enum CoreError {
         /// The raw time, before the penalty, in milliseconds.
         raw_millis: u32,
     },
+    /// A string is not the WCA event id of a supported puzzle.
+    #[error("unknown puzzle id {id:?}")]
+    UnknownPuzzle {
+        /// The rejected input, verbatim.
+        id: String,
+    },
 }

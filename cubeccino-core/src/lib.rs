@@ -21,8 +21,10 @@
 
 mod error;
 mod penalty;
+mod puzzle;
 mod time;
 
 pub use error::CoreError;
 pub use penalty::Penalty;
+pub use puzzle::Puzzle;
 pub use time::{SolveResult, SolveTime};
