@@ -417,6 +417,11 @@ snake_case serde, because Task 7 persists the user's choice.
   constructor is requested from the orchestrator only if call sites repeat.
 - Verification: a timer test for a solve longer than 24 h.
 - Scheduling: Task 3 (3.1).
+- **Done.** Fixed in 3.1. The timer uses `u32::try_from`, then
+  `RawTime::from_millis`. A stop past the cap emits `TimerEvent::Discarded`
+  and invents no time. Tests cover the cap exactly, the cap + 1 ms,
+  90 000 000 ms and more than `u32::MAX` ms. No new core constructor was
+  needed.
 
 ##### 2.C7 — Text errors do not name the field
 
@@ -484,6 +489,13 @@ press, not release.
 Carries cleanup entry 2.C6: converting the measured duration into a
 `RawTime`, including a solve longer than `RawTime::MAX`.
 
+**Done.** `MonotonicMillis` has `new`, `millis` and `saturating_since`, and
+backwards timestamps measure as 0 ms. Ignored inputs leave the state alone.
+Cancel while holding or stopped returns to `Idle` without an event. A solve
+longer than `RawTime::MAX` stops as `Discarded` (`Stopped`, no time), and the
+running display saturates at the cap. `cubeccino-core` is a crate-local path
+dependency.
+
 #### 3.2 — WCA inspection
 
 Scope: `cubeccino-timer/src/machine.rs`, `cubeccino-timer/src/inspection.rs`,
@@ -502,6 +514,15 @@ Deliverable: boundary tests at 8 000, 12 000, 15 000, 15 001, 17 000 and
 17 001 ms (exact boundary semantics per the regulation text), and a test
 that `Cancel` during inspection returns to `Idle`.
 
+**Done.** The thresholds come from the Regulations of 2026-04-01: A3a1,
+A3b3/A3b4, A4d1/A4d1+ and A4d2/A4d2+. Exactly 15 000 ms is a `+2`, exactly
+17 000 ms is a DNF, and the warnings start at exactly 8 000 and 12 000 ms.
+Inspection is timed from the release that starts it. Its penalty is decided
+when the release starts the solve. An early release during inspection returns
+to `Inspecting` without resetting the countdown. A `Cancel` during inspection
+emits `Discarded`. Inspection never ends by itself. `lib.rs` gained the
+`mod inspection;` line, which the scope had not listed.
+
 #### 3.3 — Property tests
 
 Scope: `cubeccino-timer/Cargo.toml`, `cubeccino-timer/tests/properties.rs`,
@@ -511,6 +532,86 @@ What: proptest over random input sequences with non-decreasing timestamps:
 the machine never panics; `SolveFinished` is emitted only after
 `SolveStarted`; every `raw_time` equals the stop press minus the start
 release.
+
+**Done.** There are four properties over random configs (hold threshold
+0–1000 ms, either inspection mode) and up to 200 steps. The fourth checks that
+with inspection off there is no inspection event and no penalty. `view` is read
+after every input. `cargo deny check` passes with `proptest = "1.12.0"`.
+
+#### Cleanup entries (Task 3)
+
+##### 3.C1 — Final-review fixes in `cubeccino-timer`
+
+- Surface point: final review of 3.1–3.3 (commit 4e88227).
+- Impact:
+  - Fallible integer conversions use std `TryFrom`, but
+    `cubeccino-numeric-conversions` mandates `conv2`.
+  - The properties never reach the over-long path, large timestamps, or WCA
+    penalties.
+  - Several public docs are imprecise: `TimerView.inspection` during a hold,
+    `remaining_ms` at exactly 15 s, the stopped time being raw, `IdlePressed`
+    shown as `Idle`, and the crate doc missing 17 s.
+  - A catch-all match arm would hide new variants.
+  - `Timer::handle` is not `#[must_use]`.
+  - Two unit-test gaps: Release/Cancel in `Idle` with inspection on, and a
+    start release timestamped before inspection.
+- Scope of fix: `cubeccino-timer/` (all files), the workspace `Cargo.toml`
+  (adding `conv2 = "0.4.2"`), `Cargo.lock`.
+- Approach:
+  - Use `conv2::ValueFrom`/`ValueInto` for `u64 -> u32` and `u64 -> i64`.
+  - Add rare huge gaps and start times plus a WCA-penalty property to
+    `tests/properties.rs`.
+  - Fix the docs and list the ignored `(state, input)` pairs explicitly.
+  - Add `#[must_use]` on `handle`, and add the missing unit tests.
+- Verification: `cargo xtask test`, `cargo xtask lint-clippy`, the wasm32
+  check, `cargo machete`, `cargo deny check`.
+- Scheduling: Task 3, before the final report.
+- **Done.** Conversions use `conv2` 0.4.2. There are six properties; a
+  probe confirmed that over-long discards, more than `u32::MAX` ms, and WCA
+  `+2`/DNF are all reached. The ignored pairs are explicit,
+  `handle` is `#[must_use]`, and the docs are fixed. Two unit tests were added.
+
+##### 3.C2 — `cubeccino-core` path dependency is crate-local
+
+- Surface point: final review of 3.1–3.3.
+- Impact: `cubeccino-timer` declares
+  `cubeccino-core = { path, version = "0.1.0-alpha.0" }` itself, chosen to
+  avoid a shared-file edit while Tasks 3–5 run in parallel. Each further
+  consumer adds a copy of the version that must be bumped in step.
+- Scope of fix: the workspace `Cargo.toml` and the member `Cargo.toml` files
+  that depend on `cubeccino-core`.
+- Approach: add `cubeccino-core` to `[workspace.dependencies]` and switch
+  every member to `{ workspace = true }`.
+- Verification: `cargo xtask ci`; `Cargo.lock` unchanged apart from ordering.
+- Scheduling: Task 7, whose first subtask adds the app's dependency edges
+  after Tasks 3–5 have merged.
+
+##### 3.C3 — `TimerConfig` has no serde support
+
+- Surface point: final review of 3.1–3.3.
+- Impact: 7.6 persists the inspection mode and hold threshold. Neither
+  `TimerConfig` nor `InspectionMode` derives `Serialize`/`Deserialize`.
+- Scope of fix: `cubeccino-timer/src/config.rs` and `Cargo.toml`, or the
+  app's `settings.rs`.
+- Approach: decide in 7.6 between serde derives in `cubeccino-timer`
+  (snake_case, like `Precision`) and an app-side settings type that maps
+  onto `TimerConfig`.
+- Verification: a settings round-trip test in 7.6.
+- Scheduling: Task 7 (7.6).
+
+##### 3.C4 — The timer cannot take a StackMat's own time
+
+- Surface point: final review of 3.1–3.3.
+- Impact: `cubeccino-timer-input` says the StackMat's own time is
+  authoritative for the solve duration. `SolveFinished.raw_time` is always
+  computed from monotonic timestamps, and no input carries an external
+  duration.
+- Scope of fix: `cubeccino-timer` (an input or a finish path that carries a
+  measured `RawTime`).
+- Approach: design it together with the StackMat adapter's event mapping.
+- Verification: a timer test where the reported raw time is the supplied
+  time, not the timestamp difference.
+- Scheduling: Task 12 (StackMat app integration), the first consumer.
 
 ---
 
@@ -547,6 +648,29 @@ steady-state generation time for each in a browser and natively; whether it
 exposes seeded generation (`derive_scramble_for_event_seeded`) usable for
 golden tests. The orchestrator decides from this report whether 4.6 goes
 ahead and records the decision here.
+
+**Done (2026-11-29).** Findings (twsearch 0.10.0, native release build on the
+dev shell's stable toolchain):
+
+- Builds for wasm32 only with `default-features = false` (the default `simd`
+  feature needs nightly on every target) and with getrandom's `wasm_js`
+  backend forced through `--cfg getrandom_backend="wasm_js"`, which `dx` does
+  not pass by default.
+- Size: about +250 KiB of wasm after `wasm-opt -Oz` (+95 KiB gzipped) for
+  2x2, 3x3 and 4x4.
+- Speed: 2x2 well under 1 ms. 3x3 median 20 ms, but one call in 20 took 2 s.
+  4x4 first call 52 s, later calls 4.6–21 s, one still running after 100 s.
+  No browser numbers were measured.
+- `derive_scramble_for_event_seeded` is public and deterministic (seed byte 0
+  is `0x67`, byte 1 the derivation level 8), usable for golden tests.
+- Licences: twsearch and cubing are MPL-2.0; every transitive licence is in
+  `deny.toml`'s allow list. `instant` carries the unmaintained advisory
+  RUSTSEC-2024-0384.
+- The library prints search progress to stderr on every 3x3 and 4x4 call,
+  plus an unconditional `dbg!`, with no API to silence it; `clap`,
+  `indicatif` and `console` are non-optional dependencies.
+
+Decision: 4.6 does not go ahead in v0.1.0 (see 4.6).
 
 #### 4.2 — Notation
 
@@ -603,11 +727,14 @@ Deliverable: tests for dispatch and `preview` of a known scramble.
 
 #### 4.6 — Random-state 2x2/3x3/4x4 via twsearch (conditional on 4.1)
 
-Withdrawn or rewritten by the orchestrator from the 4.1 findings. If it goes
-ahead: `RandomState` for 2x2, 3x3 and 4x4 delegates to twsearch behind a
-`random-state` cargo feature (default on), with the deny.toml MPL-2.0 entry
-comment updated. If it does not, it is rescheduled to v0.4.0 with the reason
-recorded here.
+**Rescheduled to v0.4.0 (2026-11-29).** Reasons, from the 4.1 findings: a
+3x3 call can take seconds, so random-state needs generation off the UI thread
+(a Web Worker on web), which v0.1.0 does not design; 4x4 is unusable at
+seconds to minutes per scramble; the library writes to stderr on every call
+with no way to turn it off; and the wasm32 build needs a getrandom cfg flag
+threaded through the `dx` build. v0.1.0 uses random-move scrambles for every
+puzzle, and 4.5's `ScrambleKind::RandomState` returns
+`ScrambleError::Unsupported`. `PLAN_VERSION_040.md` carries the follow-up.
 
 #### 4.7 — Benchmark
 
