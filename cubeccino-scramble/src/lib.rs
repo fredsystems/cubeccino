@@ -17,12 +17,14 @@
 
 mod cube;
 mod error;
+mod generator;
 mod notation;
 mod random_move;
 mod scramble;
 
 pub use cube::{Color, CubeState};
 pub use error::ScrambleError;
+pub use generator::{ScrambleKind, generate, preview};
 pub use notation::{Algorithm, Amount, Axis, Face, Move};
 pub use random_move::random_move_scramble;
 pub use scramble::Scramble;

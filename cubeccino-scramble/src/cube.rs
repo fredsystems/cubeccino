@@ -15,8 +15,11 @@
 
 use std::iter;
 
+use cubeccino_core::Puzzle;
+
 use crate::error::ScrambleError;
 use crate::notation::{Algorithm, Amount, Axis, Face, Move, max_depth};
+use crate::scramble::Scramble;
 
 /// The colour of a sticker, in the standard orientation: white on top, green
 /// in front.
@@ -78,12 +81,26 @@ impl CubeState {
     /// Returns [`ScrambleError::LayersOutOfRange`] if `layers` is not 2 to 7.
     pub fn solved(layers: u8) -> Result<Self, ScrambleError> {
         max_depth(layers)?;
+        Ok(Self::solved_with_layers(layers))
+    }
+
+    /// A solved cube of the given puzzle's size.
+    ///
+    /// Every [`Puzzle`] has 2 to 7 layers, so unlike [`CubeState::solved`] this
+    /// cannot fail.
+    #[must_use]
+    pub fn for_puzzle(puzzle: Puzzle) -> Self {
+        Self::solved_with_layers(puzzle.layers())
+    }
+
+    /// Builds the solved cube for a layer count already known to be 2 to 7.
+    fn solved_with_layers(layers: u8) -> Self {
         let cells = usize::from(layers) * usize::from(layers);
         let facelets = Face::ALL
             .iter()
             .flat_map(|&face| iter::repeat_n(Color::of_face(face), cells))
             .collect();
-        Ok(Self { layers, facelets })
+        Self { layers, facelets }
     }
 
     /// The number of layers along each edge.
@@ -152,6 +169,17 @@ impl CubeState {
             self.turn(mv);
         }
         Ok(())
+    }
+
+    /// Makes every move of a scramble in order, without checking depths.
+    ///
+    /// A [`Scramble`] already guarantees that its moves fit its puzzle, so the
+    /// cube must have that puzzle's layer count; the preview builds the cube
+    /// from the scramble's puzzle to ensure it.
+    pub(crate) fn apply_scramble(&mut self, scramble: &Scramble) {
+        for &mv in scramble.algorithm() {
+            self.turn(mv);
+        }
     }
 
     /// Turns the layers of a move already checked against this cube.
@@ -453,6 +481,17 @@ mod tests {
             assert_eq!(
                 state.facelets.len(),
                 6 * usize::from(layers) * usize::from(layers)
+            );
+        }
+    }
+
+    #[test]
+    fn for_puzzle_is_the_solved_cube_of_the_puzzles_size() {
+        for puzzle in Puzzle::ALL {
+            assert_eq!(
+                CubeState::for_puzzle(puzzle),
+                cube(puzzle.layers()),
+                "{puzzle:?}"
             );
         }
     }

@@ -3,12 +3,15 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT.
 
-//! Errors raised when notation is malformed or does not fit a puzzle.
+//! Errors raised by notation, validation and scramble generation.
 
-use cubeccino_core::CoreError;
+use cubeccino_core::{CoreError, Puzzle};
 use thiserror::Error;
 
-/// Move notation was malformed or does not fit the requested puzzle.
+use crate::generator::ScrambleKind;
+
+/// Notation was malformed, a scramble does not fit its puzzle, or a kind of
+/// scramble is not available.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum ScrambleError {
     /// A token is not a move in WCA notation.
@@ -35,6 +38,14 @@ pub enum ScrambleError {
         layers: u8,
         /// The deepest move that puzzle accepts.
         max: u8,
+    },
+    /// A kind of scramble is not available for a puzzle.
+    #[error("{} scrambles are not available for {}", .kind.name(), .puzzle.display_name())]
+    Unsupported {
+        /// The puzzle a scramble was requested for.
+        puzzle: Puzzle,
+        /// The kind of scramble that was requested.
+        kind: ScrambleKind,
     },
     /// A scramble's text was rejected as a [`ScrambleText`](cubeccino_core::ScrambleText).
     #[error("scramble text is invalid: {0}")]
@@ -67,6 +78,18 @@ mod tests {
         assert_eq!(
             error.to_string(),
             "unsupported layer count 8: expected 2 to 7"
+        );
+    }
+
+    #[test]
+    fn unsupported_message_names_the_kind_and_the_puzzle() {
+        let error = ScrambleError::Unsupported {
+            puzzle: Puzzle::Cube3x3,
+            kind: ScrambleKind::RandomState,
+        };
+        assert_eq!(
+            error.to_string(),
+            "random-state scrambles are not available for 3x3"
         );
     }
 
