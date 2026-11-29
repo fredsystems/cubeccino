@@ -17,6 +17,9 @@ ignored = ["wasm-bindgen"]
 
 [dependencies]
 dioxus.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
 
 # A direct dependency only so the exact `=` pin in the workspace manifest
 # governs the version Dioxus resolves; see the comment there. Nothing in the

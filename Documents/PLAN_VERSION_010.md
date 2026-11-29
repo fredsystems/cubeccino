@@ -344,6 +344,13 @@ snake_case serde, because Task 7 persists the user's choice.
   but panics at run time, such as `std::time::Instant::now()`; that stays the
   job of the crates' "no clocks" rule and review.
 - Scheduling: Task 6, alongside 6.1, which already edits `xtask/src/main.rs`.
+- **Done.** In `cargo xtask check-app` (which CI's `build-and-check` job and
+  `cargo xtask ci` both run): one featureless `cargo check --target
+  wasm32-unknown-unknown`, before the renderer clippy passes, over the four
+  crates plus `cubeccino-stackmat` (whose decoder core must build for wasm32
+  too); a test keeps every `cubeccino-*` crate either checked or explicitly
+  excluded (`cubeccino-store`). A wasm32-only `compile_error!` probe in
+  `cubeccino-stats` failed the step and was reverted. See 6.C14.
 
 ##### 2.C3 — `BoundedText` accepts control and invisible characters
 
@@ -853,6 +860,11 @@ does not exist. Add a unit test for the "needs CSS" predicate.
 Deliverable: `cargo xtask check-app` passes from a clean checkout; `dx
 serve --package cubeccino --platform web` shows the page styled in mocha.
 
+**Done (2026-11-29).** `ensure_css` runs before `check_app`, `coverage` and the app
+passes of `test_libs` / `test_docs`; `cargo xtask serve [--platform web|desktop]`
+added. `MAIN_CSS` carries a reasoned `#[expect(clippy::volatile_composites)]` for
+manganis's `read_volatile`. Visual mocha check is the maintainer's; see 6.C1.
+
 #### 6.2 — Theme types and switching
 
 Scope: `cubeccino/Cargo.toml`, `cubeccino/src/main.rs`, `cubeccino/src/app.rs`,
@@ -865,6 +877,11 @@ What: the theme types with `serde` (lower-case names matching the
 Deliverable: unit tests that every `Flavor`/`Accent` serialises to exactly
 the attribute value present in `styles/catppuccin.css` (the test reads the
 CSS file and checks each selector exists).
+
+**Done (2026-11-29).** `Flavor` / `Accent` / `ThemeSettings` with `ALL`, attribute values,
+labels and serde; context signal plus `apply_theme` via `document::eval`. A provisional
+`ThemePicker` in `app.rs` made switching usable until the header's theme menu
+(replaced in 6.4).
 
 #### 6.3 — Local persistence
 
@@ -880,6 +897,10 @@ Deliverable: unit tests for key namespacing and the corrupt-value path (the
 eval boundary is wrapped behind a small trait so tests use an in-memory
 implementation).
 
+**Done (2026-11-29).** `LocalStore` over a `StorageBackend` trait (`EvalStorage` in
+production); `load` is `async` because `document::eval` is. The theme is restored once
+(`ThemeRestore`) before changes are saved under `cubeccino.v1.theme`. See 6.C2.
+
 #### 6.4 — Layout skeleton
 
 Scope: `cubeccino/src/app.rs`, `cubeccino/src/layout/mod.rs`,
@@ -893,6 +914,405 @@ the `md` breakpoint. Only catppuccin tokens.
 Deliverable: `dx serve` renders the layout at desktop and phone widths;
 screenshots attached to the PR for maintainer review (MAINTAINER sign-off on
 the look before Task 7).
+
+**Implemented (2026-11-29), awaiting MAINTAINER sign-off.** Header with theme menu
+(flavour buttons, accent swatches, Escape and outside-click close), timer placeholder,
+sidebar that is a bottom sheet below `md`. Screenshots and the visual sign-off are
+outstanding. See 6.C3.
+
+#### 6.C1 — CI pre-commit clippy on a clean checkout
+
+Surface point: 6.1. `asset!("/assets/main.css")` fails to compile when the
+gitignored stylesheet is absent. The shared `clippy` pre-commit hook runs
+`cargo clippy --workspace --all-targets` (the app included) and, in
+`.github/workflows/ci.yml`, `pre-commit run --all-files` runs before any
+`cargo xtask` command, so on a fresh CI checkout the hook fails with "Asset at
+/assets/main.css doesn't exist" (reproduced locally by removing the file).
+
+Impact: the `build-and-check` CI job fails on the Task 6 PR; a fresh local clone
+fails the clippy hook until any xtask app path has run.
+
+Scope of fix: `.github/workflows/ci.yml` (outside every Task 6 subtask's scope).
+
+Approach: run `cargo xtask css` before `pre-commit run --all-files` in the
+`build-and-check` step. An alternative (a `build.rs` in the app generating the
+stylesheet) is a design decision for the orchestrator.
+
+Verification: CI `build-and-check` passes on the Task 6 PR from a clean checkout.
+
+Scheduling: Task 6, before merge; needs the orchestrator to grant the
+`ci.yml` scope or choose the alternative.
+
+**Implemented (2026-11-29); CI confirmation pending on the PR.** Orchestrator chose the
+CI step: `build-and-check` runs `cargo xtask css` before `pre-commit run --all-files`
+(`tailwindcss` is in the `ci` shell); a clean-checkout simulation passes the clippy hook.
+The local fresh-clone half of the impact remains; see 6.C15.
+
+#### 6.C2 — Spurious theme warning on the web renderer
+
+Surface point: 6.2, found during 6.3. The web evaluator in `dioxus-web` 0.7.10
+(`document.rs`) reports a script whose result stringifies to `undefined` as
+`EvalError::Communication`. `theme_script` returns nothing, so `apply_theme`
+logs "could not apply the theme" on every change in the browser although the
+attributes are set.
+
+Impact: a misleading warning in the browser console on every theme change.
+
+Scope of fix: `cubeccino/src/theme/apply.rs`.
+
+Approach: end `theme_script` with `return null;` (as `set_script` in
+`storage.rs` already does) and assert it in the script test.
+
+Verification: the updated unit test; `cargo xtask test`, `lint-clippy`.
+
+Scheduling: Task 6, immediately after 6.3 (before 6.4).
+
+**Done (2026-11-29).** `theme_script` ends in `return null;`, with a test.
+
+#### 6.C3 — Unused attribute-value lookups after the theme menu
+
+Surface point: 6.4. The header's button pickers replaced the provisional
+`select` pickers, leaving `Flavor::from_attribute_value` and
+`Accent::from_attribute_value` (added in 6.2) without callers; clippy denies
+the dead code.
+
+Impact: `cargo xtask lint-clippy` fails.
+
+Scope of fix: `cubeccino/src/theme/mod.rs` (the two functions and their tests).
+
+Approach: delete them; a later feature that parses attribute values can
+reintroduce a lookup with its caller.
+
+Verification: `cargo xtask lint-clippy`, `cargo xtask test`.
+
+Scheduling: Task 6, in the 6.4 commit (needed for that commit to be green).
+
+**Done (2026-11-29).** Removed in the 6.4 commit.
+
+#### 6.C4 — Layout contrast, colour-only state and theming gaps
+
+Surface point: final Task 6 review of 6.4. In Latte, `text-subtext0` on
+`bg-base` / `bg-mantle`, `text-subtext1` on `bg-surface0`, `text-text` on
+`bg-surface1` / `bg-surface2`, the `text-accent` heading and `text-base` on
+`bg-accent` fall below WCAG 2.2 AA 4.5:1; the selected flavour is shown by
+colour alone; bare `shadow` emits Tailwind's black shadow colour; the panel
+class carries `flex` alongside `hidden`; the pickers use `aria-pressed`
+instead of the radio-group pattern; the puzzle `select` lacks the focus
+ring; the `-` placeholders read as "dash"; `FlavourPicker` mixes spellings;
+the colour-scan test misses arbitrary values; two tests restate constants.
+
+Impact: theming-skill accessibility rules not met in Latte.
+
+Scope of fix: `cubeccino/src/layout/{mod,header,sidebar}.rs`,
+`cubeccino/src/theme/mod.rs` (label test only).
+
+Approach: AA-passing token pairs, a non-colour selected marker, `shadow-crust`,
+radio-group ARIA, a contrast test that parses all four flavours of
+`styles/catppuccin.css` for every text/background pair the layout uses.
+
+Verification: the contrast test; `cargo xtask test`, `lint-clippy`.
+
+Scheduling: Task 6, after the final review, before the report.
+
+**Done (2026-11-29).** AA-passing pairs guarded by a four-flavour contrast test; native
+radio inputs with a check glyph; no shadow; puzzle select focus ring; spoken "no value".
+
+#### 6.C5 — xtask paths relative to the current directory
+
+Surface point: final Task 6 review of 6.1. `ensure_css`, `css` and `serve`
+resolve `cubeccino/...` against the current directory, so `cargo xtask
+check-app` from a subdirectory fails; `Serve` lacks a `visible_alias`.
+
+Impact: xtask app paths only work from the workspace root.
+
+Scope of fix: `xtask/src/main.rs`.
+
+Approach: resolve the workspace root from `CARGO_MANIFEST_DIR` and run
+`tailwindcss` / `dx` there; add an alias and group `Serve` with `Css`.
+
+Verification: a unit test for the root resolution; `cargo xtask check-app`
+from `cubeccino/`.
+
+Scheduling: Task 6, after 6.C4.
+
+**Done (2026-11-29).** `workspace_root()` anchors CSS, `serve`, markdownlint, typos and the
+lib-target probe; `serve` aliased `s` and grouped with `css`.
+
+#### 6.C6 — Storage error type and untested theme-persistence wiring
+
+Surface point: final Task 6 review of 6.3. `StorageError` hand-implements
+`Display` / `Error` (repo rule: `thiserror`); the "no save before restore"
+rule in `app.rs` has no test; a theme picked while the restore is pending is
+overwritten, and the restored (or default) value is written straight back;
+the `LocalStore` context is provided but unused.
+
+Impact: a regression could silently overwrite a stored theme.
+
+Scope of fix: `cubeccino/src/storage.rs`, `cubeccino/src/app.rs`,
+`cubeccino/Cargo.toml`, workspace `Cargo.toml`, `Cargo.lock`.
+
+Approach: `thiserror`; the restore/save decisions as pure functions with
+tests; the hook reads the store from context; a headless `VirtualDom` test
+with the in-memory backend where Dioxus supports it.
+
+Verification: the new tests; `cargo xtask test`, `lint-clippy`, `cargo machete`.
+
+Scheduling: Task 6, after 6.C5.
+
+**Done (2026-11-29).** `thiserror`; `restored_theme` / `should_save` with a moving baseline;
+the hook reads `LocalStore` from context; headless `VirtualDom` tests cover the wiring.
+
+#### 6.C7 — Theme menu stays open when focus tabs out
+
+Surface point: final Task 6 review of 6.4. Escape only closes the panel while
+focus is inside it; tabbing out leaves it open (permitted for a non-modal
+disclosure, but inconsistent with outside-click dismissal).
+
+Impact: minor keyboard-UX inconsistency.
+
+Scope of fix: `cubeccino/src/layout/header.rs`.
+
+Approach: close on focus leaving the menu wrapper, sharing the approach with
+the settings dialog's focus handling.
+
+Verification: manual keyboard check recorded in the PR.
+
+Scheduling: Task 7, subtask 7.6 (the settings dialog adds the second popover
+and needs the same focus-dismiss behaviour).
+
+#### 6.C8 — Desktop `localStorage` persistence across restarts
+
+Surface point: final Task 6 review of 6.3. `dioxus-desktop` 0.7.10 creates
+its WebKitGTK context with no data directory on Linux; whether
+`localStorage` survives an app restart is unverified.
+
+Impact: desktop users could lose the theme (and later the solves) on restart.
+
+Scope of fix: `cubeccino/src/main.rs` (desktop launch config) if it fails.
+
+Approach: maintainer check during the 6.4 sign-off (pick Latte, restart
+`dx serve --platform desktop`); if lost, launch with a persistent data
+directory.
+
+Verification: the maintainer check.
+
+Scheduling: Task 6, with the 6.4 MAINTAINER sign-off.
+
+#### 6.C9 — Flash of the default theme before restore
+
+Surface point: final Task 6 review of 6.3. Mocha paints until the async
+restore finishes for users with another saved theme.
+
+Impact: a brief flash on load.
+
+Scope of fix: the web HTML shell.
+
+Approach: an inline head script that applies `cubeccino.v1.theme` before the
+wasm bundle loads.
+
+Verification: manual reload check in Latte.
+
+Scheduling: Task 23 (PWA and release workflow owns the web HTML shell).
+
+#### 6.C10 — Accent focus ring contrast with light accents in Latte
+
+Surface point: final Task 6 review of 6.4. The theming skill mandates an
+accent-coloured focus ring; light accents (yellow, rosewater, ...) on Latte
+backgrounds may fall below WCAG 1.4.11's 3:1 for UI components.
+
+Impact: weak focus visibility for some flavour/accent combinations.
+
+Scope of fix: `cubeccino/src/layout/mod.rs` (`FOCUS_RING`) or the skill.
+
+Approach: maintainer decision at the 6.4 sign-off: keep the accent ring,
+add a contrasting double ring (`outline-text` inner plus accent), or amend
+the skill.
+
+Verification: the 6.4 visual sign-off.
+
+Scheduling: Task 6, with the 6.4 MAINTAINER sign-off.
+
+#### 6.C11 — Tailwind scans the whole repository
+
+Surface point: Task 6 follow-up review. `@import "tailwindcss"` in
+`cubeccino/styles/main.css` adds automatic source detection on top of
+`@source "../src"`, so class names mentioned in documents (for example
+`shadow`, which carries Tailwind's black shadow colour) are compiled in.
+
+Impact: unused, non-catppuccin utilities in `main.css`; the catppuccin-only
+guarantee holds only because nothing applies them.
+
+Scope of fix: `cubeccino/styles/main.css` (no Task 6 subtask owns it).
+
+Approach: `@import "tailwindcss" source(none);`, keeping `@source "../src";`.
+
+Verification: `cargo xtask css`; the compiled file has no `.shadow` rule.
+
+Scheduling: Task 7, subtask 7.3 (the first subtask whose scope includes
+`styles/main.css`), unless the orchestrator grants the scope to Task 6.
+
+#### 6.C12 — Theme picker focus and persistence test follow-ups
+
+Surface point: Task 6 follow-up review of 6.C4 / 6.C6. The focus outline
+merges with the selected ring on the checked flavour and swatch; the
+pending-window wiring test does not assert it ran in the pending window;
+`settle`'s comment overstates it; the `Restored` doc is inaccurate after a
+failed read; an explicit default pick during the pending window is
+overridden (undocumented); the contrast pair list is not guarded against new
+tokens; the `shadow` needle rejects ordinary words.
+
+Impact: weaker focus visibility; tests that could pass vacuously.
+
+Scope of fix: `cubeccino/src/layout/{header,mod}.rs`, `cubeccino/src/app.rs`.
+
+Approach: drop the flavour selected ring (border plus check remain), offset
+the swatch outline outside its ring; pre-condition asserts in the test;
+reworded docs; a token-coverage test for the pair list; class-token needles.
+
+Verification: `cargo xtask test`, `lint-clippy`.
+
+Scheduling: Task 6, before the report.
+
+**Done (2026-11-29).** Distinct focus outlines; pending-window pre-condition asserts;
+corrected docs; token-coverage guard for the contrast pairs; class-token shadow check.
+
+#### 6.C13 — Remaining xtask working-directory dependence
+
+Surface point: Task 6 follow-up review of 6.C5. `coverage`, `machete` and
+`deny` still run in the caller's directory; `workspace_root` uses the
+compile-time `CARGO_MANIFEST_DIR`, which can point at another worktree when
+a build directory is shared.
+
+Impact: wrong scope or output location when run from a subdirectory or a
+shared target.
+
+Scope of fix: `xtask/src/main.rs`.
+
+Approach: run those commands in the workspace root; read
+`CARGO_MANIFEST_DIR` at run time (set by `cargo run`), falling back to the
+compile-time value.
+
+Verification: unit test; `cargo xtask machete` from `cubeccino/`.
+
+Scheduling: Task 6, before the report.
+
+**Done (2026-11-29).** Run-time `CARGO_MANIFEST_DIR`; every cargo invocation, machete and
+rustdoc run in the workspace root.
+
+#### 6.C14 — Architecture skill omits the direct wasm32 library check
+
+Surface point: review of the 2.C2 fix. The `cubeccino-architecture` skill's
+"wasm32 compatibility" section says `cargo xtask check-app` catches a library
+crate that stopped building for wasm32 by linting the app; it now also
+checks the library crates directly.
+
+Impact: the skill understates the gate; no behavioural effect.
+
+Scope of fix: `.opencode/skills/cubeccino-architecture/SKILL.md` (outside
+the task-lead's scope).
+
+Approach: one sentence naming the featureless wasm32 check of every library
+crate except `cubeccino-store`.
+
+Verification: markdownlint.
+
+Scheduling: Task 6, at the orchestrator's merge review.
+
+**Done.** The skill's "wasm32 compatibility" section names the direct check.
+
+#### 6.C15 — Fresh local clone fails the clippy hook until the CSS exists
+
+Surface point: review of the 6.C1 fix. The CI step covers CI only; on a
+fresh local clone the shared `clippy` pre-commit hook fails until any xtask
+path (or `cargo xtask css`) has generated the stylesheet.
+
+Impact: one confusing first-commit failure for a new contributor.
+
+Scope of fix: `flake.nix` (dev-shell `shellHook`) or `README.md`.
+
+Approach: generate the stylesheet in the dev shell's `shellHook` when it is
+missing, or document `cargo xtask css` as the first step.
+
+Verification: a fresh clone commits cleanly after entering the dev shell.
+
+Scheduling: Task 21 (Nix package), which edits `flake.nix`.
+
+#### 6.C16 — A theme edit back to the default during restore is overwritten
+
+Surface point: PR review (CodeRabbit) of 6.C6. `restored_theme` treated
+"current equals the default" as "no user edit": with Latte/Teal stored,
+picking accent Red and then Mauve while the read is pending returns the
+theme to Mocha/Mauve, which the restore then replaced with Latte/Teal, and
+the save effect skipped. Verified against the code.
+
+Impact: an explicit user choice is silently discarded on a slow first load.
+
+Scope of fix: `cubeccino/src/app.rs`.
+
+Approach: named restore phases `Restoring` / `UserEdited` / `Restored`; the
+save effect records a user edit while restoring; the stored theme applies
+only when no edit happened. Supersedes the "indistinguishable" note in 6.C12.
+
+Verification: pure tests for the phase transitions and a headless
+`VirtualDom` test of the Red-then-Mauve scenario.
+
+Scheduling: Task 6, before merge.
+
+**Done (2026-11-29).** `ThemeRestore { Restoring, UserEdited, Restored }` with
+`phase_after_change`; the restore task also folds in an edit the effect has not seen yet.
+A gated in-memory read reproduces the scenario; reverting the phase check fails it.
+Follow-up from review: `Restored(None)` after a failed or empty read following a user edit
+forces one save (`baseline_after_read`); the effect-per-turn assumption is documented.
+
+#### 6.C17 — Sheet handle focus ring clipped
+
+Surface point: PR review (CodeRabbit) of 6.4. Below `md` the sheet is
+`max-h-12 overflow-hidden` (`overflow-y-auto` when expanded) and the handle
+fills it, so `FOCUS_RING`'s outline, drawn outside the handle with a
+positive offset, is clipped. Verified against the classes.
+
+Impact: no visible keyboard focus on the sheet handle.
+
+Scope of fix: `cubeccino/src/layout/sidebar.rs`.
+
+Approach: an inset accent outline on the handle (negative offset).
+
+Verification: the compiled CSS contains the inset class; manual keyboard
+check at phone width.
+
+Scheduling: Task 6, before merge.
+
+**Done (2026-11-29).** `HANDLE_FOCUS_RING` draws the accent outline at
+`-outline-offset-2`, inside the handle; unit test plus compiled-CSS check. Manual check
+at phone width is part of the 6.4 sign-off.
+Follow-up from review: a source-scan test fails if the handle stops using the inset ring.
+
+#### 6.C18 — `cargo xtask serve` loses its Tailwind watcher without stdin
+
+Surface point: PR review (CodeRabbit) of 6.1. Tailwind 4.3.5 with bare
+`--watch` exits when stdin closes (confirmed with `</dev/null`: exit 0
+immediately, while `--watch=always` keeps running); `tailwindcss --help`
+documents `--watch[=always]`.
+
+Impact: `cargo xtask serve </dev/null` (or from a non-interactive launcher)
+serves without recompiling the stylesheet.
+
+Scope of fix: `xtask/src/main.rs`.
+
+Approach: `--watch=always` for the watcher `serve` manages and kills itself;
+`cargo xtask css --watch` keeps bare `--watch`, because it is run directly
+by a person and Tailwind's exit-on-EOF stops an orphaned watcher when its
+parent goes away.
+
+Verification: unit test of the watcher arguments.
+
+Scheduling: Task 6, before merge.
+
+**Done (2026-11-29).** Revised after review: `--watch=always` let the watcher outlive an
+xtask killed on its own, so `serve` instead spawns Tailwind (bare `--watch`) with a stdin
+pipe xtask owns: it survives `</dev/null` and exits on EOF when xtask dies. `cargo xtask
+css --watch` is unchanged. Pipe behaviour checked in the dev shell (exits on close,
+keeps running while open).
 
 ---
 

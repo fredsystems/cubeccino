@@ -15,19 +15,11 @@
 //! `cubeccino-stats` and persistence in `cubeccino-store` (see the
 //! `cubeccino-architecture` skill).
 
-use dioxus::prelude::*;
+mod app;
+mod layout;
+mod storage;
+mod theme;
 
 fn main() {
-    dioxus::launch(App);
-}
-
-/// The root component.
-#[component]
-fn App() -> Element {
-    rsx! {
-        main {
-            h1 { "Cubeccino" }
-            p { "Scaffold only; the timer arrives with v0.1.0." }
-        }
-    }
+    dioxus::launch(app::App);
 }

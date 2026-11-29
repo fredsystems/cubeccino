@@ -1,0 +1,681 @@
+// Copyright (C) 2026 Fred Clausen
+// Use of this source code is governed by an MIT-style
+// license that can be found in the LICENSE file or at
+// https://opensource.org/licenses/MIT.
+
+//! The root component and its context providers.
+
+use dioxus::prelude::*;
+
+use crate::layout;
+use crate::storage::{EvalStorage, LocalStore, StorageBackend};
+use crate::theme::ThemeSettings;
+use crate::theme::apply::apply_theme;
+
+/// The compiled Tailwind stylesheet.
+///
+/// `cargo xtask css` generates this file from `cubeccino/styles/`; it is a
+/// build artefact and is not committed. `asset!` fails the build when it is
+/// missing, which is why every xtask path that builds the app compiles it
+/// first.
+#[expect(
+    clippy::volatile_composites,
+    reason = "Dioxus 0.7's `asset!` (manganis) expands to a `read_volatile` of its `&[u8]` \
+              link-section data so the linker keeps the asset; the read is in third-party \
+              macro code this crate cannot change"
+)]
+const MAIN_CSS: Asset = asset!("/assets/main.css");
+
+/// The name the theme is saved under in the [`LocalStore`].
+const THEME_STORAGE_NAME: &str = "theme";
+
+/// Where the restore of the saved theme stands, and whether the user has
+/// changed the theme meanwhile.
+///
+/// Saving is held until the read finishes, so the default theme can never
+/// overwrite a stored one before it has been loaded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ThemeRestore {
+    /// The stored theme is still being read and the user has not changed the
+    /// theme.
+    Restoring,
+    /// The stored theme is still being read and the user has changed the
+    /// theme: their choice must win over whatever the read returns.
+    UserEdited,
+    /// The read has finished. Holds the baseline: the theme last read from or
+    /// written to the store, or the default when nothing was read and the user
+    /// has not edited the theme. A theme equal to the baseline needs no save.
+    ///
+    /// `None` means the store's contents are unknown (the read found nothing
+    /// or failed) after the user edited the theme, so their choice is saved
+    /// whatever it is, even the default.
+    Restored(Option<ThemeSettings>),
+}
+
+/// Whether the current theme should be written to the store.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ThemeSave {
+    /// Leave the store as it is.
+    Skip,
+    /// Write the current theme.
+    Save,
+}
+
+/// The restore phase after the theme became `settings`.
+///
+/// While the phase is `Restoring` nothing but the user writes the theme, and
+/// the first edit necessarily moves it off the default. A theme other than
+/// the default therefore means the user has edited it, and the phase stays
+/// `UserEdited` even if they later pick the default again.
+///
+/// This relies on the save effect observing each edit: every user event is its
+/// own turn, so effects run between clicks, whereas two writes within one turn
+/// merge into a single observation. Clicking the already-selected default
+/// while `Restoring` changes nothing, so the stored theme still wins.
+fn phase_after_change(phase: ThemeRestore, settings: ThemeSettings) -> ThemeRestore {
+    match phase {
+        ThemeRestore::Restoring if settings != ThemeSettings::default() => ThemeRestore::UserEdited,
+        ThemeRestore::Restoring | ThemeRestore::UserEdited | ThemeRestore::Restored(_) => phase,
+    }
+}
+
+/// The theme to show once the stored theme has been read.
+///
+/// The stored theme wins only while the user has not edited the theme
+/// (`Restoring`) and one was stored. Otherwise `current` is kept; a `Restored`
+/// phase does not occur here, and keeps `current` too.
+const fn restored_theme(
+    phase: ThemeRestore,
+    current: ThemeSettings,
+    saved: Option<ThemeSettings>,
+) -> ThemeSettings {
+    match (phase, saved) {
+        (ThemeRestore::Restoring, Some(saved)) => saved,
+        _ => current,
+    }
+}
+
+/// The baseline to record once the read has finished with `saved`.
+///
+/// A stored theme is the baseline. When nothing was read, an untouched
+/// default (`Restoring`) is the baseline, so it is never persisted; after a
+/// user edit (`UserEdited`) there is no baseline, so the user's choice is
+/// saved even when it equals the default. A `Restored` phase does not occur
+/// here and keeps its baseline.
+fn baseline_after_read(phase: ThemeRestore, saved: Option<ThemeSettings>) -> Option<ThemeSettings> {
+    match (phase, saved) {
+        (_, Some(saved)) => Some(saved),
+        (ThemeRestore::Restoring, None) => Some(ThemeSettings::default()),
+        (ThemeRestore::UserEdited, None) => None,
+        (ThemeRestore::Restored(baseline), None) => baseline,
+    }
+}
+
+/// Decides whether `settings` must be written to the store.
+///
+/// Nothing is saved before the restore has finished, so the default cannot
+/// overwrite a stored theme. Afterwards a theme equal to the baseline is not
+/// written: that skips writing a restored theme straight back and keeps an
+/// untouched default out of the store. Without a baseline the theme is saved.
+fn should_save(restore: ThemeRestore, settings: ThemeSettings) -> ThemeSave {
+    match restore {
+        ThemeRestore::Restoring | ThemeRestore::UserEdited => ThemeSave::Skip,
+        ThemeRestore::Restored(Some(baseline)) if baseline == settings => ThemeSave::Skip,
+        ThemeRestore::Restored(Some(_) | None) => ThemeSave::Save,
+    }
+}
+
+/// The root component.
+///
+/// Provides the [`ThemeSettings`] signal and the [`LocalStore`] to the tree,
+/// restores the saved theme, saves each change to it, and keeps the document
+/// root's `data-flavor` / `data-accent` attributes in step with it.
+#[component]
+pub fn App() -> Element {
+    let theme = use_context_provider(|| Signal::new(ThemeSettings::default()));
+    use_context_provider(|| LocalStore::new(EvalStorage));
+
+    use_persisted_theme::<EvalStorage>(theme);
+
+    // Reading the signal inside the effect subscribes it, so the attributes
+    // are rewritten on every change as well as on first render.
+    use_effect(move || apply_theme(theme()));
+
+    rsx! {
+        document::Stylesheet { href: MAIN_CSS }
+        layout::Layout {}
+    }
+}
+
+/// Restores the saved theme into `theme` once, then saves every later change.
+///
+/// The [`LocalStore`] over backend `B` is read from context.
+fn use_persisted_theme<B: StorageBackend + Clone + 'static>(mut theme: Signal<ThemeSettings>) {
+    let store = use_context::<LocalStore<B>>();
+    let mut restore = use_signal(|| ThemeRestore::Restoring);
+
+    let restore_store = store.clone();
+    use_hook(move || {
+        spawn(async move {
+            let saved = restore_store
+                .load::<ThemeSettings>(THEME_STORAGE_NAME)
+                .await;
+            // `peek` reads without subscribing: the task must not rerun. The
+            // phase is brought up to date first because the effect below may
+            // not have observed the user's latest edit yet.
+            let current = *theme.peek();
+            let phase = phase_after_change(*restore.peek(), current);
+            let restored = restored_theme(phase, current, saved);
+            if restored != current {
+                theme.set(restored);
+            }
+            restore.set(ThemeRestore::Restored(baseline_after_read(phase, saved)));
+        })
+    });
+
+    // Both signals are read on every run so the effect stays subscribed to
+    // both while the restore is pending.
+    use_effect(move || {
+        let settings = theme();
+        let before = restore();
+        let phase = phase_after_change(before, settings);
+        if phase != before {
+            restore.set(phase);
+        }
+        match should_save(phase, settings) {
+            ThemeSave::Skip => {}
+            ThemeSave::Save => {
+                store.save(THEME_STORAGE_NAME, &settings);
+                // The store now holds `settings`; moving the baseline lets a
+                // later change back to the old baseline be saved too.
+                restore.set(ThemeRestore::Restored(Some(settings)));
+            }
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+    use std::collections::HashMap;
+    use std::future::Future;
+    use std::rc::Rc;
+    use std::sync::{Arc, Mutex};
+    use std::task::{Poll, Waker};
+
+    use super::*;
+    use crate::storage::StorageError;
+    use crate::theme::{Accent, Flavor};
+
+    fn latte() -> ThemeSettings {
+        ThemeSettings {
+            flavor: Flavor::Latte,
+            accent: Accent::Teal,
+        }
+    }
+
+    fn frappe() -> ThemeSettings {
+        ThemeSettings {
+            flavor: Flavor::Frappe,
+            accent: Accent::Red,
+        }
+    }
+
+    #[test]
+    fn restore_without_a_saved_theme_keeps_the_current_theme() {
+        assert_eq!(
+            restored_theme(ThemeRestore::Restoring, ThemeSettings::default(), None),
+            ThemeSettings::default()
+        );
+        assert_eq!(
+            restored_theme(ThemeRestore::Restoring, frappe(), None),
+            frappe()
+        );
+    }
+
+    #[test]
+    fn restore_applies_the_saved_theme_when_the_user_has_not_edited() {
+        assert_eq!(
+            restored_theme(
+                ThemeRestore::Restoring,
+                ThemeSettings::default(),
+                Some(latte())
+            ),
+            latte()
+        );
+    }
+
+    #[test]
+    fn restore_keeps_the_current_theme_once_the_user_has_edited() {
+        assert_eq!(
+            restored_theme(ThemeRestore::UserEdited, frappe(), Some(latte())),
+            frappe()
+        );
+        assert_eq!(
+            restored_theme(
+                ThemeRestore::UserEdited,
+                ThemeSettings::default(),
+                Some(latte())
+            ),
+            ThemeSettings::default()
+        );
+    }
+
+    #[test]
+    fn restore_keeps_the_current_theme_when_already_restored() {
+        assert_eq!(
+            restored_theme(
+                ThemeRestore::Restored(Some(latte())),
+                frappe(),
+                Some(latte())
+            ),
+            frappe()
+        );
+    }
+
+    #[test]
+    fn a_theme_off_the_default_while_restoring_marks_the_phase_user_edited() {
+        assert_eq!(
+            phase_after_change(ThemeRestore::Restoring, frappe()),
+            ThemeRestore::UserEdited
+        );
+    }
+
+    #[test]
+    fn the_default_while_restoring_leaves_the_phase_restoring() {
+        assert_eq!(
+            phase_after_change(ThemeRestore::Restoring, ThemeSettings::default()),
+            ThemeRestore::Restoring
+        );
+    }
+
+    #[test]
+    fn user_edited_stays_user_edited_even_back_on_the_default() {
+        for settings in [frappe(), ThemeSettings::default()] {
+            assert_eq!(
+                phase_after_change(ThemeRestore::UserEdited, settings),
+                ThemeRestore::UserEdited
+            );
+        }
+    }
+
+    #[test]
+    fn a_restored_phase_is_unchanged_by_later_themes() {
+        let phase = ThemeRestore::Restored(Some(latte()));
+        for settings in [frappe(), ThemeSettings::default(), latte()] {
+            assert_eq!(phase_after_change(phase, settings), phase);
+        }
+    }
+
+    #[test]
+    fn nothing_is_saved_while_the_restore_is_pending() {
+        for phase in [ThemeRestore::Restoring, ThemeRestore::UserEdited] {
+            assert_eq!(
+                should_save(phase, ThemeSettings::default()),
+                ThemeSave::Skip
+            );
+            assert_eq!(should_save(phase, latte()), ThemeSave::Skip);
+        }
+    }
+
+    #[test]
+    fn a_stored_theme_is_the_baseline_whatever_the_phase() {
+        for phase in [ThemeRestore::Restoring, ThemeRestore::UserEdited] {
+            assert_eq!(baseline_after_read(phase, Some(latte())), Some(latte()));
+        }
+    }
+
+    #[test]
+    fn an_empty_read_leaves_an_untouched_default_as_the_baseline() {
+        assert_eq!(
+            baseline_after_read(ThemeRestore::Restoring, None),
+            Some(ThemeSettings::default())
+        );
+    }
+
+    #[test]
+    fn an_empty_read_after_a_user_edit_leaves_no_baseline() {
+        assert_eq!(baseline_after_read(ThemeRestore::UserEdited, None), None);
+    }
+
+    #[test]
+    fn a_restored_phase_keeps_its_baseline_through_an_empty_read() {
+        assert_eq!(
+            baseline_after_read(ThemeRestore::Restored(Some(latte())), None),
+            Some(latte())
+        );
+        assert_eq!(
+            baseline_after_read(ThemeRestore::Restored(None), None),
+            None
+        );
+    }
+
+    #[test]
+    fn without_a_baseline_every_theme_is_saved_including_the_default() {
+        for settings in [ThemeSettings::default(), latte(), frappe()] {
+            assert_eq!(
+                should_save(ThemeRestore::Restored(None), settings),
+                ThemeSave::Save
+            );
+        }
+    }
+
+    #[test]
+    fn an_untouched_default_is_not_saved_after_the_restore() {
+        let restore = ThemeRestore::Restored(Some(ThemeSettings::default()));
+        assert_eq!(
+            should_save(restore, ThemeSettings::default()),
+            ThemeSave::Skip
+        );
+    }
+
+    #[test]
+    fn a_restored_non_default_theme_is_not_written_straight_back() {
+        let restore = ThemeRestore::Restored(Some(latte()));
+        assert_eq!(should_save(restore, latte()), ThemeSave::Skip);
+    }
+
+    #[test]
+    fn a_theme_that_differs_from_the_baseline_is_saved() {
+        assert_eq!(
+            should_save(
+                ThemeRestore::Restored(Some(ThemeSettings::default())),
+                latte()
+            ),
+            ThemeSave::Save
+        );
+        assert_eq!(
+            should_save(
+                ThemeRestore::Restored(Some(latte())),
+                ThemeSettings::default()
+            ),
+            ThemeSave::Save
+        );
+        assert_eq!(
+            should_save(ThemeRestore::Restored(Some(latte())), frappe()),
+            ThemeSave::Save
+        );
+    }
+
+    /// Whether reads from [`SharedMemory`] complete.
+    enum ReadGate {
+        /// Reads complete on their first poll.
+        Open,
+        /// Reads stay pending; holds the waker of the read to wake on opening.
+        Closed(Option<Waker>),
+    }
+
+    /// What a [`SharedMemory`] read returns once it completes.
+    #[derive(Clone, Copy)]
+    enum ReadOutcome {
+        /// The stored text, or `None` when absent.
+        Succeed,
+        /// A backend error, as with disabled storage.
+        Fail,
+    }
+
+    /// An in-memory backend whose clones share one set of entries and one
+    /// read gate.
+    ///
+    /// The shared state is `Arc<Mutex<..>>`, not `Rc<RefCell<..>>`, only so
+    /// the future returned by `get` is `Send` and `clippy::future_not_send`
+    /// stays quiet without a suppression.
+    #[derive(Clone)]
+    struct SharedMemory {
+        entries: Arc<Mutex<HashMap<String, String>>>,
+        gate: Arc<Mutex<ReadGate>>,
+        outcome: ReadOutcome,
+    }
+
+    impl Default for SharedMemory {
+        fn default() -> Self {
+            Self {
+                entries: Arc::default(),
+                gate: Arc::new(Mutex::new(ReadGate::Open)),
+                outcome: ReadOutcome::Succeed,
+            }
+        }
+    }
+
+    impl SharedMemory {
+        /// A backend whose reads stay pending until [`Self::open_reads`].
+        fn with_closed_reads() -> Self {
+            let storage = Self::default();
+            *storage.gate.lock().unwrap() = ReadGate::Closed(None);
+            storage
+        }
+
+        /// Makes every read fail once it completes.
+        fn with_failing_reads(mut self) -> Self {
+            self.outcome = ReadOutcome::Fail;
+            self
+        }
+
+        /// Lets pending and future reads complete.
+        fn open_reads(&self) {
+            let previous = std::mem::replace(&mut *self.gate.lock().unwrap(), ReadGate::Open);
+            if let ReadGate::Closed(Some(waker)) = previous {
+                waker.wake();
+            }
+        }
+
+        fn stored(&self, name: &str) -> Option<String> {
+            self.entries
+                .lock()
+                .unwrap()
+                .get(&format!("cubeccino.v1.{name}"))
+                .cloned()
+        }
+    }
+
+    impl StorageBackend for SharedMemory {
+        fn get(&self, key: &str) -> impl Future<Output = Result<Option<String>, StorageError>> {
+            let entries = Arc::clone(&self.entries);
+            let gate = Arc::clone(&self.gate);
+            let key = key.to_owned();
+            let outcome = self.outcome;
+            std::future::poll_fn(move |context| match &mut *gate.lock().unwrap() {
+                ReadGate::Open => Poll::Ready(match outcome {
+                    ReadOutcome::Succeed => Ok(entries.lock().unwrap().get(&key).cloned()),
+                    ReadOutcome::Fail => Err(StorageError::Script("storage disabled".to_owned())),
+                }),
+                ReadGate::Closed(waker) => {
+                    *waker = Some(context.waker().clone());
+                    Poll::Pending
+                }
+            })
+        }
+
+        fn set(&self, key: &str, value: String) {
+            self.entries.lock().unwrap().insert(key.to_owned(), value);
+        }
+    }
+
+    /// Hands the theme signal created inside the test component to the test.
+    #[derive(Clone, Default)]
+    struct ThemeProbe(Rc<Cell<Option<Signal<ThemeSettings>>>>);
+
+    /// A root component that runs only the persistence hook.
+    #[component]
+    fn PersistenceHarness() -> Element {
+        let theme = use_signal(ThemeSettings::default);
+        use_context::<ThemeProbe>().0.set(Some(theme));
+        use_persisted_theme::<SharedMemory>(theme);
+        rsx! {}
+    }
+
+    /// Builds the harness over `storage` and runs it to quiescence.
+    fn start(storage: &SharedMemory) -> (VirtualDom, Signal<ThemeSettings>) {
+        let probe = ThemeProbe::default();
+        let mut dom = VirtualDom::new(PersistenceHarness)
+            .with_root_context(LocalStore::new(storage.clone()))
+            .with_root_context(probe.clone());
+        dom.rebuild_in_place();
+        let theme = probe.0.get().expect("the harness stores its theme signal");
+        (dom, theme)
+    }
+
+    /// Renders a fixed number of times, enough for the restore task, the
+    /// effects it triggers and the save that follows to all run.
+    ///
+    /// `VirtualDom` exposes no synchronous way to ask whether work is still
+    /// pending, so this does not detect quiescence: a chain longer than the
+    /// count would be cut short.
+    fn settle(dom: &mut VirtualDom) {
+        for _ in 0..8 {
+            dom.render_immediate_to_vec();
+        }
+    }
+
+    fn set_theme(dom: &VirtualDom, mut theme: Signal<ThemeSettings>, settings: ThemeSettings) {
+        dom.in_runtime(|| theme.set(settings));
+    }
+
+    #[test]
+    fn a_stored_theme_is_applied_and_not_overwritten_by_the_default() {
+        let storage = SharedMemory::default();
+        let stored = r#"{"flavor":"latte","accent":"teal"}"#;
+        storage.set("cubeccino.v1.theme", stored.to_owned());
+
+        let (mut dom, theme) = start(&storage);
+        settle(&mut dom);
+
+        assert_eq!(dom.in_runtime(|| *theme.peek()), latte());
+        assert_eq!(storage.stored("theme").as_deref(), Some(stored));
+    }
+
+    #[test]
+    fn an_untouched_default_is_never_written_to_the_store() {
+        let storage = SharedMemory::default();
+        let (mut dom, theme) = start(&storage);
+        settle(&mut dom);
+
+        assert_eq!(dom.in_runtime(|| *theme.peek()), ThemeSettings::default());
+        assert_eq!(storage.stored("theme"), None);
+    }
+
+    #[test]
+    fn a_change_after_the_restore_is_written_to_the_store() {
+        let storage = SharedMemory::default();
+        let (mut dom, theme) = start(&storage);
+        settle(&mut dom);
+
+        set_theme(&dom, theme, frappe());
+        settle(&mut dom);
+
+        assert_eq!(
+            storage.stored("theme").as_deref(),
+            Some(r#"{"flavor":"frappe","accent":"red"}"#)
+        );
+    }
+
+    #[test]
+    fn changing_back_to_the_default_after_a_save_is_written_too() {
+        let storage = SharedMemory::default();
+        let (mut dom, theme) = start(&storage);
+        settle(&mut dom);
+
+        set_theme(&dom, theme, frappe());
+        settle(&mut dom);
+        set_theme(&dom, theme, ThemeSettings::default());
+        settle(&mut dom);
+
+        assert_eq!(
+            storage.stored("theme").as_deref(),
+            Some(r#"{"flavor":"mocha","accent":"mauve"}"#)
+        );
+    }
+
+    #[test]
+    fn a_theme_picked_while_the_read_is_pending_wins_and_is_saved() {
+        let storage = SharedMemory::default();
+        let stored = r#"{"flavor":"latte","accent":"teal"}"#;
+        storage.set("cubeccino.v1.theme", stored.to_owned());
+
+        let (mut dom, theme) = start(&storage);
+        // The restore task has not run yet: the first poll comes in `settle`.
+        // Were it to have run, the theme would already be the stored one.
+        assert_eq!(dom.in_runtime(|| *theme.peek()), ThemeSettings::default());
+        assert_eq!(storage.stored("theme").as_deref(), Some(stored));
+        set_theme(&dom, theme, frappe());
+        settle(&mut dom);
+
+        assert_eq!(dom.in_runtime(|| *theme.peek()), frappe());
+        assert_eq!(
+            storage.stored("theme").as_deref(),
+            Some(r#"{"flavor":"frappe","accent":"red"}"#)
+        );
+    }
+
+    #[test]
+    fn a_pick_and_return_to_the_default_while_the_read_is_pending_is_kept_and_saved() {
+        let storage = SharedMemory::with_closed_reads();
+        let stored = r#"{"flavor":"latte","accent":"teal"}"#;
+        storage.set("cubeccino.v1.theme", stored.to_owned());
+
+        let (mut dom, theme) = start(&storage);
+        // The first render starts the restore task, which stays pending on
+        // the closed read, and runs the effect on the default theme.
+        settle(&mut dom);
+        assert_eq!(dom.in_runtime(|| *theme.peek()), ThemeSettings::default());
+        assert_eq!(storage.stored("theme").as_deref(), Some(stored));
+
+        // The effect must render between the two edits to observe the first:
+        // written back to back, they coalesce into one effect run that sees
+        // only the default and cannot tell it from an untouched theme.
+        let picked = ThemeSettings {
+            accent: Accent::Red,
+            ..ThemeSettings::default()
+        };
+        set_theme(&dom, theme, picked);
+        settle(&mut dom);
+        set_theme(&dom, theme, ThemeSettings::default());
+        settle(&mut dom);
+
+        storage.open_reads();
+        settle(&mut dom);
+
+        assert_eq!(dom.in_runtime(|| *theme.peek()), ThemeSettings::default());
+        assert_eq!(
+            storage.stored("theme").as_deref(),
+            Some(r#"{"flavor":"mocha","accent":"mauve"}"#)
+        );
+    }
+
+    #[test]
+    fn a_failed_read_after_a_pick_and_return_to_the_default_still_saves_the_default() {
+        let storage = SharedMemory::with_closed_reads().with_failing_reads();
+        let (mut dom, theme) = start(&storage);
+        settle(&mut dom);
+
+        // Rendering between the edits lets the effect observe the first.
+        let picked = ThemeSettings {
+            accent: Accent::Red,
+            ..ThemeSettings::default()
+        };
+        set_theme(&dom, theme, picked);
+        settle(&mut dom);
+        set_theme(&dom, theme, ThemeSettings::default());
+        settle(&mut dom);
+        assert_eq!(storage.stored("theme"), None);
+
+        storage.open_reads();
+        settle(&mut dom);
+
+        assert_eq!(dom.in_runtime(|| *theme.peek()), ThemeSettings::default());
+        assert_eq!(
+            storage.stored("theme").as_deref(),
+            Some(r#"{"flavor":"mocha","accent":"mauve"}"#)
+        );
+    }
+
+    #[test]
+    fn a_failed_read_with_no_user_edit_saves_nothing() {
+        let storage = SharedMemory::default().with_failing_reads();
+        let (mut dom, theme) = start(&storage);
+        settle(&mut dom);
+
+        assert_eq!(dom.in_runtime(|| *theme.peek()), ThemeSettings::default());
+        assert_eq!(storage.stored("theme"), None);
+    }
+}

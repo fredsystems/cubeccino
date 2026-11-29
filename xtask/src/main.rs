@@ -12,11 +12,15 @@
 //!
 //! This crate is **not** production code. `color-eyre` is acceptable here.
 
-use std::{io, process::Output};
+use std::{
+    io,
+    path::{Path, PathBuf},
+    process::{Output, Stdio},
+};
 
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use clap_verbosity_flag::{InfoLevel, Verbosity};
-use color_eyre::Result;
+use color_eyre::{Result, eyre::eyre};
 use duct::cmd;
 use tracing::level_filters::LevelFilter;
 use tracing_log::AsTrace;
@@ -79,10 +83,11 @@ enum Command {
     #[command(visible_alias = "c")]
     Check,
 
-    /// Clippy (warnings denied) over the app crate for every renderer
+    /// A wasm32 library check, then clippy (warnings denied) over the app crate for every renderer
     ///
-    /// Runs once per renderer feature (`web` on wasm32, `desktop` on the
-    /// host) plus once with no features. Needs the Nix dev shell.
+    /// First compile-checks the library crates for wasm32, then runs clippy
+    /// once per renderer feature (`web` on wasm32, `desktop` on the host)
+    /// plus once with no features. Needs the Nix dev shell.
     #[command(visible_alias = "ca")]
     CheckApp,
 
@@ -107,6 +112,17 @@ enum Command {
         /// Minify the output (release builds).
         #[arg(long)]
         minify: bool,
+    },
+
+    /// Serve the app with hot reload, recompiling the stylesheet on change
+    ///
+    /// Runs Tailwind in watch mode alongside `dx serve` and stops Tailwind
+    /// when `dx` exits.
+    #[command(visible_alias = "s")]
+    Serve {
+        /// The renderer to serve.
+        #[arg(long, value_enum, default_value_t = ServePlatform::Web)]
+        platform: ServePlatform,
     },
 
     /// Check dependency licences, advisories, bans and sources with `cargo-deny`
@@ -183,6 +199,7 @@ impl Command {
             Self::Css { watch, minify } => {
                 css(CssMode::from_flag(watch), CssOutput::from_flag(minify))
             }
+            Self::Serve { platform } => serve(platform),
             Self::Deny => deny(),
             Self::Machete => machete(),
             Self::Lint => lint(),
@@ -234,13 +251,56 @@ const APP_TARGETS: [AppTarget; 3] = [
     },
     AppTarget {
         feature: Some("web"),
-        target: Some("wasm32-unknown-unknown"),
+        target: Some(WASM_TARGET),
     },
     AppTarget {
         feature: Some("desktop"),
         target: None,
     },
 ];
+
+/// The library crates that must build for wasm32 with no features.
+///
+/// [`check_app`] checks them directly and without features, so their own
+/// wasm32 build is covered regardless of which crates and features the app
+/// pulls in. Every `cubeccino-*` crate other than the app is either here or
+/// in `WASM_EXCLUDED`.
+const WASM_LIBRARIES: [&str; 5] = [
+    "cubeccino-core",
+    "cubeccino-scramble",
+    "cubeccino-stackmat",
+    "cubeccino-stats",
+    "cubeccino-timer",
+];
+
+/// The library crates that are deliberately not built for wasm32.
+///
+/// `cubeccino-store` is reachable only through the app's `server` feature, so
+/// it never ships in a browser bundle.
+///
+/// Only a test reads this list, to keep every crate classified one way or the
+/// other, so it is compiled for tests alone.
+#[cfg(test)]
+const WASM_EXCLUDED: [&str; 1] = ["cubeccino-store"];
+
+/// The wasm32 target the browser renderer is built for.
+const WASM_TARGET: &str = "wasm32-unknown-unknown";
+
+/// The `cargo check` arguments building every [`WASM_LIBRARIES`] crate for
+/// wasm32 in one invocation.
+///
+/// Default target selection and no features: test and bench targets pull
+/// host-only dev-dependencies that do not build for wasm32. This is a compile
+/// check only; code that compiles for wasm32 but panics at run time, such as
+/// reading a clock, is not caught.
+fn wasm_library_check_args() -> Vec<&'static str> {
+    let mut args = vec!["check"];
+    for library in WASM_LIBRARIES {
+        args.extend(["-p", library]);
+    }
+    args.extend(["--target", WASM_TARGET]);
+    args
+}
 
 /// The `cargo clippy` arguments for one [`AppTarget`].
 ///
@@ -264,7 +324,13 @@ fn app_clippy_args(app: AppTarget) -> Vec<&'static str> {
 /// Whether [`css`] keeps running and recompiles on change.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CssMode {
+    /// Compile once and exit.
     Once,
+    /// Recompile on change until stdin closes.
+    ///
+    /// Tailwind exits on stdin EOF, which stops a watcher orphaned by its
+    /// parent going away. `cargo xtask css --watch` hands it the terminal's
+    /// stdin; [`serve`] hands it a pipe it owns.
     Watch,
 }
 
@@ -302,10 +368,82 @@ fn css_args(mode: CssMode, output: CssOutput) -> Vec<&'static str> {
     if output == CssOutput::Minified {
         args.push("--minify");
     }
-    if mode == CssMode::Watch {
-        args.push("--watch");
+    match mode {
+        CssMode::Once => {}
+        CssMode::Watch => args.push("--watch"),
     }
     args
+}
+
+/// The `dx serve` platform selected by `cargo xtask serve`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum ServePlatform {
+    /// The browser renderer.
+    Web,
+    /// The native desktop renderer.
+    Desktop,
+}
+
+/// The `tailwindcss` arguments for the stylesheet watcher [`serve`] runs.
+///
+/// Bare `--watch`: Tailwind exits when its stdin closes. [`serve`] owns the
+/// watcher's stdin pipe, so it neither exits early when xtask's own stdin is
+/// closed, e.g. under `</dev/null`, nor outlives an xtask that dies.
+fn serve_watcher_args() -> Vec<&'static str> {
+    css_args(CssMode::Watch, CssOutput::Readable)
+}
+
+/// The `dx` arguments serving the app on one [`ServePlatform`].
+fn serve_args(platform: ServePlatform) -> Vec<&'static str> {
+    let platform = match platform {
+        ServePlatform::Web => "web",
+        ServePlatform::Desktop => "desktop",
+    };
+    vec!["serve", "--package", APP_PACKAGE, "--platform", platform]
+}
+
+/// The workspace root, where every path in this file is relative to.
+///
+/// `cargo xtask` keeps the caller's working directory, so a bare relative
+/// path only works from the root. The xtask crate sits directly below the
+/// root, which makes its manifest directory's parent the root regardless of
+/// where the command is run from.
+///
+/// The manifest directory is read from the environment at run time: `cargo
+/// run` sets it to the checkout actually being built. The compile-time value
+/// is only a fallback, because a build directory shared between worktrees can
+/// hold a binary compiled for another checkout.
+fn workspace_root() -> Result<PathBuf> {
+    let manifest_dir = std::env::var_os("CARGO_MANIFEST_DIR")
+        .map_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")), PathBuf::from);
+    root_from_manifest_dir(&manifest_dir)
+}
+
+/// The workspace root for the xtask crate's manifest directory `dir`.
+fn root_from_manifest_dir(dir: &Path) -> Result<PathBuf> {
+    dir.parent().map(Path::to_path_buf).ok_or_else(|| {
+        eyre!(
+            "the xtask manifest directory {} has no parent",
+            dir.display()
+        )
+    })
+}
+
+/// Whether the compiled stylesheet at `output` still has to be generated.
+fn css_is_missing(output: &Path) -> bool {
+    !output.exists()
+}
+
+/// Compile the stylesheet once if it has not been generated yet.
+///
+/// The app embeds it with `asset!`, which fails the build when the file is
+/// absent, so every path that compiles the app calls this first.
+fn ensure_css() -> Result<()> {
+    if css_is_missing(&workspace_root()?.join(CSS_OUTPUT)) {
+        tracing::info!("compiling the missing stylesheet {CSS_OUTPUT}");
+        css(CssMode::Once, CssOutput::Readable)?;
+    }
+    Ok(())
 }
 
 /// Run the full CI pipeline.
@@ -343,8 +481,13 @@ fn check() -> Result<()> {
     run_cargo(args)
 }
 
-/// Clippy with warnings denied over the app crate, once per [`APP_TARGETS`].
+/// A wasm32 compile check of the [`WASM_LIBRARIES`], then clippy with warnings
+/// denied over the app crate, once per [`APP_TARGETS`].
+///
+/// The library check runs first because it is the cheapest gate.
 fn check_app() -> Result<()> {
+    ensure_css()?;
+    run_cargo(wasm_library_check_args())?;
     for app in APP_TARGETS {
         run_cargo(app_clippy_args(app))?;
     }
@@ -373,6 +516,7 @@ fn check_docs() -> Result<()> {
     args.extend(LIB_SCOPE);
     args.push("--all-features");
     cmd("cargo", args)
+        .dir(workspace_root()?)
         .env("RUSTDOCFLAGS", "-D warnings")
         .run_with_trace()?;
     Ok(())
@@ -380,6 +524,7 @@ fn check_docs() -> Result<()> {
 
 /// Generate an lcov coverage report under cargo-nextest.
 fn coverage() -> Result<()> {
+    ensure_css()?;
     run_cargo(vec![
         "llvm-cov",
         "nextest",
@@ -392,7 +537,44 @@ fn coverage() -> Result<()> {
 
 /// Compile the Tailwind stylesheet.
 fn css(mode: CssMode, output: CssOutput) -> Result<()> {
-    cmd("tailwindcss", css_args(mode, output)).run_with_trace()?;
+    cmd("tailwindcss", css_args(mode, output))
+        .dir(workspace_root()?)
+        .run_with_trace()?;
+    Ok(())
+}
+
+/// Serve the app on `platform` with the stylesheet recompiling on change.
+///
+/// Tailwind runs in the background for as long as `dx` does; it is stopped
+/// whether `dx` succeeds or fails, and `dx`'s result is returned.
+///
+/// The watcher's stdin is a pipe owned by this process rather than xtask's own
+/// stdin. Tailwind exits when its stdin closes, so the watcher neither exits
+/// early when xtask's stdin is closed (for example under `</dev/null`) nor
+/// outlives an xtask that dies without cleaning up: the operating system
+/// closes the pipe and Tailwind exits.
+fn serve(platform: ServePlatform) -> Result<()> {
+    ensure_css()?;
+    let root = workspace_root()?;
+    let mut tailwind = std::process::Command::new("tailwindcss");
+    tailwind
+        .args(serve_watcher_args())
+        .current_dir(&root)
+        .stdin(Stdio::piped());
+    tracing::info!("running command: {:?}", tailwind);
+    let mut watcher = tailwind.spawn()?;
+    let dx = cmd("dx", serve_args(platform)).dir(&root).run_with_trace();
+    // Tailwind is useless without `dx`; a failure to stop it must not hide
+    // the result of the serve itself. Closing its stdin first lets it exit on
+    // its own; the kill covers a watcher that is slow to notice.
+    drop(watcher.stdin.take());
+    if let Err(err) = watcher.kill() {
+        tracing::warn!("failed to stop tailwindcss: {err}");
+    }
+    if let Err(err) = watcher.wait() {
+        tracing::warn!("failed to reap tailwindcss: {err}");
+    }
+    dx?;
     Ok(())
 }
 
@@ -403,7 +585,9 @@ fn deny() -> Result<()> {
 
 /// Check for unused dependencies.
 fn machete() -> Result<()> {
-    cmd!("cargo-machete").run_with_trace()?;
+    cmd!("cargo-machete")
+        .dir(workspace_root()?)
+        .run_with_trace()?;
     Ok(())
 }
 
@@ -462,19 +646,22 @@ fn lint_markdown() -> Result<()> {
         "!**/.direnv",
         "!**/node_modules"
     )
+    .dir(workspace_root()?)
     .run_with_trace()?;
     Ok(())
 }
 
 /// Check for typos.
 fn lint_typos() -> Result<()> {
-    cmd!("typos").run_with_trace()?;
+    cmd!("typos").dir(workspace_root()?).run_with_trace()?;
     Ok(())
 }
 
 /// Fix typos.
 fn fix_typos() -> Result<()> {
-    cmd!("typos", "-w").run_with_trace()?;
+    cmd!("typos", "-w")
+        .dir(workspace_root()?)
+        .run_with_trace()?;
     Ok(())
 }
 
@@ -490,7 +677,8 @@ fn test_docs() -> Result<()> {
     libs.extend(LIB_SCOPE);
     libs.extend(["--doc", "--all-features"]);
     run_cargo(libs)?;
-    if package_has_lib_target(APP_PACKAGE) {
+    if package_has_lib_target(APP_PACKAGE)? {
+        ensure_css()?;
         run_cargo(vec!["test", "-p", APP_PACKAGE, "--doc"])?;
     }
     Ok(())
@@ -498,11 +686,12 @@ fn test_docs() -> Result<()> {
 
 /// Whether the app crate currently has a library target (doctests only run
 /// on library targets, and `cargo test --doc` errors without one).
-fn package_has_lib_target(package: &str) -> bool {
-    std::path::Path::new(package)
+fn package_has_lib_target(package: &str) -> Result<bool> {
+    Ok(workspace_root()?
+        .join(package)
         .join("src")
         .join("lib.rs")
-        .exists()
+        .exists())
 }
 
 /// Run unit and integration tests under cargo-nextest.
@@ -519,6 +708,7 @@ fn test_libs() -> Result<()> {
 
     // Default target selection for the app: it may not have a library target,
     // and cargo's defaults already leave benchmarks out.
+    ensure_css()?;
     run_cargo(vec![
         "nextest",
         "run",
@@ -546,9 +736,13 @@ fn precommit() -> Result<()> {
     machete()
 }
 
-/// Run a cargo subcommand.
+/// Run a cargo subcommand in the workspace root.
+///
+/// Package selection, `deny.toml` discovery and relative output paths such as
+/// the coverage report all depend on the working directory, so no cargo
+/// invocation inherits the caller's.
 fn run_cargo(args: Vec<&str>) -> Result<()> {
-    cmd("cargo", args).run_with_trace()?;
+    cmd("cargo", args).dir(workspace_root()?).run_with_trace()?;
     Ok(())
 }
 
@@ -572,9 +766,13 @@ impl ExpressionExt for duct::Expression {
 #[cfg(test)]
 mod tests {
     use super::{
-        APP_TARGETS, AppTarget, Args, Command, CssMode, CssOutput, app_clippy_args, css_args,
+        APP_TARGETS, AppTarget, Args, CSS_INPUT, Command, CssMode, CssOutput, ServePlatform,
+        WASM_EXCLUDED, WASM_LIBRARIES, app_clippy_args, css_args, css_is_missing,
+        root_from_manifest_dir, serve_args, serve_watcher_args, wasm_library_check_args,
+        workspace_root,
     };
     use clap::{CommandFactory, Parser};
+    use std::path::Path;
 
     #[test]
     fn cli_definition_is_consistent() {
@@ -629,6 +827,61 @@ mod tests {
     }
 
     #[test]
+    fn wasm_libraries_are_checked_in_one_featureless_invocation() {
+        assert_eq!(
+            wasm_library_check_args(),
+            [
+                "check",
+                "-p",
+                "cubeccino-core",
+                "-p",
+                "cubeccino-scramble",
+                "-p",
+                "cubeccino-stackmat",
+                "-p",
+                "cubeccino-stats",
+                "-p",
+                "cubeccino-timer",
+                "--target",
+                "wasm32-unknown-unknown"
+            ]
+        );
+    }
+
+    #[test]
+    fn every_library_crate_is_wasm_checked_or_explicitly_excluded() {
+        let root = workspace_root().unwrap();
+        let mut crates = Vec::new();
+        for entry in std::fs::read_dir(&root).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            if name.starts_with("cubeccino-") && path.join("Cargo.toml").exists() {
+                crates.push(name);
+            }
+        }
+        assert!(!crates.is_empty(), "found no cubeccino-* crates");
+        for name in &crates {
+            assert!(
+                WASM_LIBRARIES.contains(&name.as_str()) || WASM_EXCLUDED.contains(&name.as_str()),
+                "{name} is neither wasm32-checked nor listed in WASM_EXCLUDED"
+            );
+        }
+        for library in WASM_LIBRARIES {
+            assert!(
+                crates.iter().any(|name| name == library),
+                "{library} has no manifest in the workspace"
+            );
+        }
+    }
+
+    #[test]
+    fn no_crate_is_both_wasm_checked_and_excluded() {
+        for library in WASM_LIBRARIES {
+            assert!(!WASM_EXCLUDED.contains(&library), "{library} is in both");
+        }
+    }
+
+    #[test]
     fn css_once_readable_has_no_flags() {
         assert_eq!(
             css_args(CssMode::Once, CssOutput::Readable),
@@ -657,6 +910,26 @@ mod tests {
     }
 
     #[test]
+    fn serve_watcher_uses_bare_watch() {
+        assert_eq!(
+            serve_watcher_args(),
+            [
+                "-i",
+                "cubeccino/styles/main.css",
+                "-o",
+                "cubeccino/assets/main.css",
+                "--watch"
+            ]
+        );
+    }
+
+    #[test]
+    fn the_css_watch_flag_selects_the_stdin_bound_watcher() {
+        assert_eq!(CssMode::from_flag(true), CssMode::Watch);
+        assert_eq!(CssMode::from_flag(false), CssMode::Once);
+    }
+
+    #[test]
     fn css_flags_parse() {
         let args = Args::try_parse_from(["cargo xtask", "css", "--watch"]).unwrap();
         let Command::Css { watch, minify } = args.command else {
@@ -664,5 +937,69 @@ mod tests {
         };
         assert!(watch);
         assert!(!minify);
+    }
+
+    #[test]
+    fn existing_stylesheet_is_not_missing() {
+        let existing = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+        assert!(!css_is_missing(&existing));
+    }
+
+    #[test]
+    fn absent_stylesheet_is_missing() {
+        let absent = Path::new(env!("CARGO_MANIFEST_DIR")).join("no-such-stylesheet.css");
+        assert!(css_is_missing(&absent));
+    }
+
+    #[test]
+    fn serving_web_selects_the_web_platform() {
+        assert_eq!(
+            serve_args(ServePlatform::Web),
+            ["serve", "--package", "cubeccino", "--platform", "web"]
+        );
+    }
+
+    #[test]
+    fn serving_desktop_selects_the_desktop_platform() {
+        assert_eq!(
+            serve_args(ServePlatform::Desktop),
+            ["serve", "--package", "cubeccino", "--platform", "desktop"]
+        );
+    }
+
+    #[test]
+    fn serve_defaults_to_the_web_platform() {
+        let args = Args::try_parse_from(["cargo xtask", "serve"]).unwrap();
+        let Command::Serve { platform } = args.command else {
+            panic!("expected the serve subcommand");
+        };
+        assert_eq!(platform, ServePlatform::Web);
+    }
+
+    #[test]
+    fn serve_accepts_the_desktop_platform() {
+        let args = Args::try_parse_from(["cargo xtask", "serve", "--platform", "desktop"]).unwrap();
+        let Command::Serve { platform } = args.command else {
+            panic!("expected the serve subcommand");
+        };
+        assert_eq!(platform, ServePlatform::Desktop);
+    }
+
+    #[test]
+    fn workspace_root_holds_the_manifest_and_the_stylesheet_source() {
+        let root = workspace_root().unwrap();
+        assert!(root.join("Cargo.toml").exists());
+        assert!(root.join(CSS_INPUT).exists());
+    }
+
+    #[test]
+    fn root_is_the_parent_of_the_manifest_directory() {
+        let root = root_from_manifest_dir(Path::new("/work/cubeccino/xtask")).unwrap();
+        assert_eq!(root, Path::new("/work/cubeccino"));
+    }
+
+    #[test]
+    fn manifest_directory_without_a_parent_is_an_error() {
+        assert!(root_from_manifest_dir(Path::new("/")).is_err());
     }
 }
