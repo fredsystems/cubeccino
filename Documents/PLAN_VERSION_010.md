@@ -889,6 +889,10 @@ Deliverable: unit tests for key namespacing and the corrupt-value path (the
 eval boundary is wrapped behind a small trait so tests use an in-memory
 implementation).
 
+**Done (2026-11-29).** `LocalStore` over a `StorageBackend` trait (`EvalStorage` in
+production); `load` is `async` because `document::eval` is. The theme is restored once
+(`ThemeRestore`) before changes are saved under `cubeccino.v1.theme`. See 6.C2.
+
 #### 6.4 — Layout skeleton
 
 Scope: `cubeccino/src/app.rs`, `cubeccino/src/layout/mod.rs`,
@@ -925,6 +929,25 @@ Verification: CI `build-and-check` passes on the Task 6 PR from a clean checkout
 
 Scheduling: Task 6, before merge; needs the orchestrator to grant the
 `ci.yml` scope or choose the alternative.
+
+#### 6.C2 — Spurious theme warning on the web renderer
+
+Surface point: 6.2, found during 6.3. The web evaluator in `dioxus-web` 0.7.10
+(`document.rs`) reports a script whose result stringifies to `undefined` as
+`EvalError::Communication`. `theme_script` returns nothing, so `apply_theme`
+logs "could not apply the theme" on every change in the browser although the
+attributes are set.
+
+Impact: a misleading warning in the browser console on every theme change.
+
+Scope of fix: `cubeccino/src/theme/apply.rs`.
+
+Approach: end `theme_script` with `return null;` (as `set_script` in
+`storage.rs` already does) and assert it in the script test.
+
+Verification: the updated unit test; `cargo xtask test`, `lint-clippy`.
+
+Scheduling: Task 6, immediately after 6.3 (before 6.4).
 
 ---
 

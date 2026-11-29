@@ -7,6 +7,7 @@
 
 use dioxus::prelude::*;
 
+use crate::storage::{EvalStorage, LocalStore};
 use crate::theme::apply::apply_theme;
 use crate::theme::{Accent, Flavor, ThemeSettings};
 
@@ -28,13 +29,32 @@ const MAIN_CSS: Asset = asset!("/assets/main.css");
 const SELECT_CLASS: &str = "bg-surface0 text-text border border-overlay0 rounded px-2 py-1 \
                             focus-visible:outline-2 focus-visible:outline-accent";
 
+/// The name the theme is saved under in the [`LocalStore`].
+const THEME_STORAGE_NAME: &str = "theme";
+
+/// Whether the saved theme has been read back yet.
+///
+/// Saving is held until the read finishes, so the default theme can never
+/// overwrite a stored one before it has been loaded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ThemeRestore {
+    /// The stored theme is still being read.
+    Pending,
+    /// The stored theme, if any, has been applied; changes are now saved.
+    Restored,
+}
+
 /// The root component.
 ///
-/// Provides the [`ThemeSettings`] signal to the tree and keeps the document
+/// Provides the [`ThemeSettings`] signal and the [`LocalStore`] to the tree,
+/// restores the saved theme, saves each change to it, and keeps the document
 /// root's `data-flavor` / `data-accent` attributes in step with it.
 #[component]
 pub fn App() -> Element {
     let theme = use_context_provider(|| Signal::new(ThemeSettings::default()));
+    let store = use_context_provider(|| LocalStore::new(EvalStorage));
+
+    use_persisted_theme(theme, store);
 
     // Reading the signal inside the effect subscribes it, so the attributes
     // are rewritten on every change as well as on first render.
@@ -48,6 +68,30 @@ pub fn App() -> Element {
             ThemePicker {}
         }
     }
+}
+
+/// Restores the saved theme into `theme` once, then saves every later change.
+fn use_persisted_theme(mut theme: Signal<ThemeSettings>, store: LocalStore) {
+    let mut restore = use_signal(|| ThemeRestore::Pending);
+
+    use_hook(move || {
+        spawn(async move {
+            if let Some(saved) = store.load::<ThemeSettings>(THEME_STORAGE_NAME).await {
+                theme.set(saved);
+            }
+            restore.set(ThemeRestore::Restored);
+        })
+    });
+
+    // Both signals are read on every run so the effect stays subscribed to
+    // both while the restore is pending.
+    use_effect(move || {
+        let settings = theme();
+        match restore() {
+            ThemeRestore::Pending => {}
+            ThemeRestore::Restored => store.save(THEME_STORAGE_NAME, &settings),
+        }
+    });
 }
 
 /// A minimal flavour and accent switcher.
