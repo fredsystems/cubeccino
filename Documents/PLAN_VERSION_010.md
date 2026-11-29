@@ -71,6 +71,10 @@ green and the repository settings freminal uses.
 public). Enable the merge queue and branch protection on `main` requiring
 the `CI Success` check.
 
+**Done (2026-11-29).** Public repository `fredsystems/cubeccino`; ruleset "Main" mirrors
+freminal (merge queue, `CI Success` required, deletion blocked, admin bypass); private
+vulnerability reporting and Dependabot alerts enabled.
+
 #### 1.2 — Secrets and apps (MAINTAINER)
 
 Add `CODECOV_TOKEN`, `GH_ACCESS_TOKEN` (merge-queue skipper) and `PAT`
