@@ -338,8 +338,11 @@ snake_case serde, because Task 7 persists the user's choice.
   for `cubeccino-core`, `cubeccino-timer`, `cubeccino-scramble` and
   `cubeccino-stats` to `check-app`, or to a new step that `ci` runs.
 - Verification: the step runs in `cargo xtask ci` and fails on a deliberate
-  `std::time::Instant::now()` in a library crate (checked locally, then
-  reverted).
+  wasm32-only compile error in a library crate, for example
+  `#[cfg(target_arch = "wasm32")] compile_error!("probe");` (checked locally,
+  then reverted). A compile check cannot catch code that compiles for wasm32
+  but panics at run time, such as `std::time::Instant::now()`; that stays the
+  job of the crates' "no clocks" rule and review.
 - Scheduling: Task 6, alongside 6.1, which already edits `xtask/src/main.rs`.
 
 ##### 2.C3 — `BoundedText` accepts control and invisible characters
