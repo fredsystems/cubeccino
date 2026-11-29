@@ -831,8 +831,20 @@ What: `SessionSummary { count, dnf_count, best_single, mean, current:
 for window sizes `[3 (mean), 5, 12, 50, 100]`, computed by
 `summarize(results)`. Window sizes are a `const SUMMARY_WINDOWS`.
 
+Decided (orchestrator, 2026-11-29, for v0.1.0; may be revisited): `mean` is
+the mean of the non-DNF results (csTimer's "mean (n/m)"), and `None` when
+there are none. It is documented as a community convention, not a WCA rule,
+in contrast to mo3 (Regulations 9f10 and 9f11), where any DNF makes the mean
+a DNF. The UI should label it with the counted solves, for example
+"mean (118/120)", built from `count` and `dnf_count`.
+
 Deliverable: a test on a fixed 120-result fixture comparing every field to
 hand-computed values.
+
+**Done.** `summarize` maps `SUMMARY_WINDOWS` (a `[Window; 5]`) through
+`current_average` and `best_average`. `mean` follows the decision above.
+The fixture test compares the whole struct and, separately, every exact sum
+and count, so a wrong count with an equal value fails.
 
 ---
 

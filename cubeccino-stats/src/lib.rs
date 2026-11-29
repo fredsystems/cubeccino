@@ -55,12 +55,23 @@
 //! equal average does not replace a personal best. [`best_average`] and
 //! [`rolling_averages`] share one sliding pass over an order-statistics
 //! structure, so a series of `N` results costs `O(N log N)`.
+//!
+//! # Session summary
+//!
+//! [`summarize`] computes a [`SessionSummary`]: the result and DNF counts, the
+//! best single, the current and best average for each window in
+//! [`SUMMARY_WINDOWS`] (mo3, ao5, ao12, ao50, ao100), and the session mean.
+//! The session mean is the mean of the finished solves, DNFs excluded (what
+//! csTimer shows as "mean (n/m)"). That is a community convention, not a WCA
+//! rule: the WCA mean of 3 is a DNF when any solve is a DNF.
 
 mod average;
 mod basic;
 mod order_statistics;
 mod rolling;
+mod summary;
 
 pub use average::{AverageResult, average_of, mean_of, trim_count};
 pub use basic::{best_single, worst_single};
 pub use rolling::{Window, best_average, current_average, rolling_averages};
+pub use summary::{SUMMARY_WINDOWS, SessionSummary, summarize};
