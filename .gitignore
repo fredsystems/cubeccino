@@ -451,8 +451,6 @@ env/
 ENV/
 fabric.properties
 
-# ignore files with the format freminal.log.dddd-mm-yy
-freminal.log.[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]
 
 # Unit test / coverage reports
 htmlcov/
@@ -541,48 +539,22 @@ web_modules/
 wheels/
 yarn-debug.log*
 yarn-error.log*
-freminal_snapshot*.zip
-*.patch
-output.txt
-snapshots/*
-dump.txt
-doc/
-!freminal.bin
-vttest-20251205
-config.toml
 
+# Profiler output
 flamegraph.svg
 perf.data
 perf.data.old*
-profile_export*.xml
-
-*.frec
-*.frec2
 
 # Cargo workspaces have exactly one Cargo.lock at the root. A lockfile inside a
-# member crate is invalid and breaks tooling (e.g. Dependabot's resolver). Guard
-# against re-committing a stray nested lockfile.
+# member crate is invalid and breaks tooling; guard against committing one.
 */Cargo.lock
-
-# Oversized local scrollback-memory test fixture (~5 MB). Regenerate locally
-# with speed_tests/random_crap.py; too large to track in git.
-speed_tests/100000_lines.txt
-
-# cargo-fuzz: build output, working corpora, crash artifacts and
-# coverage output are local. The curated `fuzz/seeds/` and `fuzz/regressions/`
-# trees are tracked. `fuzz/Cargo.lock` is deliberately tracked (the fuzz crate
-# is its own workspace root), so it is re-included against the `*/Cargo.lock`
-# guard above.
-fuzz/target/
-fuzz/corpus/
-fuzz/artifacts/
-fuzz/coverage/
-!fuzz/Cargo.lock
 
 ### cubeccino ###
 # Dioxus CLI build output
 /dist/
 /cubeccino/dist/
+# Compiled stylesheet (`cargo xtask css`)
+/cubeccino/assets/main.css
 # Local SQLite databases and environment overrides (never commit secrets)
 *.db
 *.db-shm
@@ -590,4 +562,3 @@ fuzz/coverage/
 .env
 # Local StackMat captures; curated fixtures live in cubeccino-stackmat/tests/fixtures/
 /captures/
-/cubeccino/assets/main.css
