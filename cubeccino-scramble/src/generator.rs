@@ -20,8 +20,8 @@ pub enum ScrambleKind {
     /// A random sequence of moves, constrained so consecutive moves do not
     /// cancel or merge.
     RandomMove,
-    /// A uniformly random reachable state, reached by a short solution. Not
-    /// implemented yet: asking for it fails with
+    /// A uniformly random reachable state, scrambled by the inverse of a short
+    /// solution of that state. Not implemented yet: asking for it fails with
     /// [`ScrambleError::Unsupported`].
     RandomState,
 }
@@ -62,9 +62,7 @@ pub fn generate<R: Rng + ?Sized>(
 /// with every move applied.
 #[must_use]
 pub fn preview(scramble: &Scramble) -> CubeState {
-    let mut state = CubeState::for_puzzle(scramble.puzzle());
-    state.apply_scramble(scramble);
-    state
+    CubeState::scrambled(scramble)
 }
 
 #[cfg(test)]

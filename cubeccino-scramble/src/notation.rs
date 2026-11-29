@@ -5,25 +5,40 @@
 
 //! Move notation: faces, turn amounts, moves and algorithms.
 //!
-//! Text follows the WCA notation for the cube puzzles (WCA Regulations,
-//! Article 12 and its scrambling notation): `R`, `R'`, `R2` turn the outer
-//! layer, `Rw` turns the two outermost layers and `3Rw` the three outermost.
-//! Parsing is exact and case-sensitive, and [`Display`](fmt::Display) emits
-//! the one canonical spelling, so `parse(display(m)) == m`.
+//! Text follows the WCA notation for `NxNxN` cubes (WCA Regulations, Article
+//! 12a). Face moves `R`, `R'`, `R2` turn the outer layer (Regulation 12a1).
+//! Outer block moves `nRw`, `nRw'`, `nRw2` turn the `n` outermost layers
+//! (Regulation 12a2 and its clarification 12a2+), and `Rw` means `2Rw`; `1Rw`
+//! is not valid notation. Rotations (`x`, `y`, `z`, Regulation 12a4) and any
+//! other notation are deliberately not accepted, because scrambles do not use
+//! them.
+//!
+//! The depth limit that [`Move::validate_for`] enforces, `layers / 2`, is a
+//! scramble rule and is stricter than the notation: Regulation 12a2+ allows
+//! `3Rw` on a 4x4.
+//!
+//! Parsing is exact and case-sensitive. [`Display`](fmt::Display) emits the
+//! one canonical spelling (`Rw`, never `2Rw`), so `parse(display(m)) == m`
+//! although `display(parse(s))` can differ from `s`.
 
 use std::fmt;
 use std::slice;
 use std::str::FromStr;
 
+use cubeccino_core::Puzzle;
+
 use crate::error::ScrambleError;
 
-/// The smallest and largest layer counts a depth can be checked against.
-const MIN_LAYERS: u8 = 2;
-const MAX_LAYERS: u8 = 7;
+/// The smallest layer count a depth can be checked against: the smallest
+/// puzzle.
+pub const MIN_LAYERS: u8 = Puzzle::Cube2x2.layers();
+/// The largest layer count a depth can be checked against: the largest puzzle.
+pub const MAX_LAYERS: u8 = Puzzle::Cube7x7.layers();
 
-/// The smallest depth that is written with a numeric prefix; depths 1 and 2
-/// are written `R` and `Rw`.
-const MIN_PREFIXED_DEPTH: u8 = 3;
+/// The smallest depth that may carry a numeric prefix: `2Rw` is valid for the
+/// same move as `Rw`, while `1Rw` is not valid notation. Only depths of 3 and
+/// more are written with a prefix by [`Display`](fmt::Display).
+const MIN_PREFIXED_DEPTH: u8 = 2;
 
 /// A face of the cube.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -226,13 +241,12 @@ impl FromStr for Move {
     type Err = ScrambleError;
 
     fn from_str(token: &str) -> Result<Self, Self::Err> {
-        parse_move(token).ok_or_else(|| ScrambleError::InvalidMove {
-            token: token.to_owned(),
-        })
+        parse_move(token).ok_or_else(|| ScrambleError::invalid_move(token))
     }
 }
 
-/// Parses one token, or returns `None` if it is not canonical WCA notation.
+/// Parses one token, or returns `None` if it is not WCA notation for a face
+/// move or an outer block move.
 fn parse_move(token: &str) -> Option<Move> {
     let (body, amount) = token.strip_suffix('\'').map_or_else(
         || {
@@ -263,7 +277,8 @@ fn single_face(text: &str) -> Option<Face> {
     Face::from_symbol(symbol)
 }
 
-/// Parses `<n><face>` where `<n>` is a decimal depth of at least 3.
+/// Parses `<n><face>` where `<n>` is a decimal depth of at least 2 with no
+/// leading zero.
 fn parse_prefixed_wide(text: &str) -> Option<(Face, u8)> {
     let (face_start, symbol) = text.char_indices().next_back()?;
     let face = Face::from_symbol(symbol)?;
@@ -510,6 +525,32 @@ mod tests {
     }
 
     #[test]
+    fn numeric_prefix_of_two_parses_as_depth_two_and_displays_as_rw() {
+        for (token, canonical) in [
+            ("2Rw", "Rw"),
+            ("2Rw'", "Rw'"),
+            ("2Rw2", "Rw2"),
+            ("2Uw", "Uw"),
+            ("2Bw'", "Bw'"),
+        ] {
+            let parsed = mv(token);
+            assert_eq!(parsed.depth(), 2, "{token}");
+            assert_eq!(parsed.to_string(), canonical, "{token}");
+            assert_eq!(parsed, mv(canonical), "{token}");
+        }
+    }
+
+    #[test]
+    fn invalid_move_error_truncates_a_long_token() {
+        let long = format!("{}Rw", "9".repeat(5_000));
+        let Err(ScrambleError::InvalidMove { token }) = long.parse::<Move>() else {
+            panic!("an oversized depth should be rejected");
+        };
+        assert_eq!(token, long.chars().take(32).collect::<String>());
+        assert_eq!("R3".parse::<Move>(), Err(invalid("R3")));
+    }
+
+    #[test]
     fn move_rejects_malformed_tokens() {
         let tokens = [
             "",
@@ -524,7 +565,7 @@ mod tests {
             "3R'",
             "0Rw",
             "1Rw",
-            "2Rw",
+            "02Rw",
             "03Rw",
             "003Rw",
             "256Rw",

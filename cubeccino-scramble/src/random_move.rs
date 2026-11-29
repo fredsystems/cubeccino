@@ -97,7 +97,7 @@ fn draw_move<R: Rng + ?Sized>(candidates: &[(Face, u8)], rng: &mut R) -> Option<
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashSet;
+    use std::collections::{HashMap, HashSet};
 
     use rand::SeedableRng;
     use rand_chacha::ChaCha8Rng;
@@ -109,6 +109,11 @@ mod tests {
 
     fn rng(seed: u64) -> ChaCha8Rng {
         ChaCha8Rng::seed_from_u64(seed)
+    }
+
+    /// A count as a float, for the frequency checks.
+    fn as_f64(count: usize) -> f64 {
+        f64::from(u32::try_from(count).expect("test counts fit in u32"))
     }
 
     fn expected_length(puzzle: Puzzle) -> usize {
@@ -123,7 +128,7 @@ mod tests {
     }
 
     #[test]
-    fn scramble_length_matches_the_puzzle() {
+    fn scramble_lengths_follow_the_specified_table() {
         for puzzle in Puzzle::ALL {
             assert_eq!(scramble_length(puzzle), expected_length(puzzle));
         }
@@ -221,6 +226,9 @@ mod tests {
             let mut depths_seen = HashSet::new();
             let mut amount_counts = [0_usize; 3];
             let mut total_moves = 0_usize;
+            // The first move of a scramble has no same-axis run before it, so
+            // its (face, depth) pair must be uniform over every pair.
+            let mut first_move_counts: HashMap<(Face, u8), usize> = HashMap::new();
 
             for _ in 0..SAMPLE {
                 let scramble = random_move_scramble(puzzle, &mut generator);
@@ -246,6 +254,11 @@ mod tests {
                     Ok(scramble.clone())
                 );
                 assert!(moves.iter().all(|mv| mv.depth() <= max_depth));
+                if let Some(first) = moves.first() {
+                    *first_move_counts
+                        .entry((first.face(), first.depth()))
+                        .or_default() += 1;
+                }
 
                 for mv in moves {
                     faces_seen.insert(mv.face());
@@ -265,13 +278,35 @@ mod tests {
                 (1..=max_depth).collect::<HashSet<_>>(),
                 "{puzzle:?}"
             );
-            // Each amount's share must be within 2 percentage points of 1/3:
-            // |count / total - 1/3| <= 0.02, i.e. 100 * |3 * count - total| <= 6 * total.
+            // Each amount's share must be within 0.5 percentage points of
+            // 1/3: |count / total - 1/3| <= 0.005, that is
+            // 1000 * |3 * count - total| <= 15 * total.
             for count in amount_counts {
                 assert!(
-                    100 * (3 * count).abs_diff(total_moves) <= 6 * total_moves,
+                    1000 * (3 * count).abs_diff(total_moves) <= 15 * total_moves,
                     "{puzzle:?}: amount counts {amount_counts:?} of {total_moves}"
                 );
+            }
+
+            // Each (face, depth) pair opens a scramble with probability
+            // p = 1 / (6 * max_depth). Over N scrambles the observed share has
+            // standard deviation sqrt(p (1 - p) / N); allow 5 of them, which a
+            // uniform generator passes by a wide margin but a generator that
+            // never draws one candidate (share 0, at least 24 deviations
+            // away on every puzzle) does not.
+            let pairs = as_f64(6 * usize::from(max_depth));
+            let sample = as_f64(SAMPLE);
+            let expected_share = 1.0 / pairs;
+            let allowed = 5.0 * (expected_share * (1.0 - expected_share) / sample).sqrt();
+            for face in Face::ALL {
+                for depth in 1..=max_depth {
+                    let count = first_move_counts.get(&(face, depth)).copied().unwrap_or(0);
+                    let share = as_f64(count) / sample;
+                    assert!(
+                        (share - expected_share).abs() <= allowed,
+                        "{puzzle:?} {face:?}{depth}: first-move share {share} vs {expected_share} (allowed {allowed})"
+                    );
+                }
             }
         }
     }

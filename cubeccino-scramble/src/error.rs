@@ -9,6 +9,11 @@ use cubeccino_core::{CoreError, Puzzle};
 use thiserror::Error;
 
 use crate::generator::ScrambleKind;
+use crate::notation::{MAX_LAYERS, MIN_LAYERS};
+
+/// The most characters of a rejected token that [`ScrambleError::InvalidMove`]
+/// keeps, so an oversized imported token is not copied into the error.
+const MAX_INVALID_TOKEN_CHARS: usize = 32;
 
 /// Notation was malformed, a scramble does not fit its puzzle, or a kind of
 /// scramble is not available.
@@ -17,14 +22,14 @@ pub enum ScrambleError {
     /// A token is not a move in WCA notation.
     #[error("invalid move {token:?}")]
     InvalidMove {
-        /// The rejected token, verbatim.
+        /// The rejected token, truncated to its first 32 characters.
         token: String,
     },
     /// A move named a layer depth of zero; depth counts from 1 at the outer layer.
     #[error("move depth must be at least 1")]
     ZeroDepth,
-    /// A layer count is outside the supported range of 2 to 7.
-    #[error("unsupported layer count {layers}: expected 2 to 7")]
+    /// A layer count is outside the supported range of 2 to 7 layers.
+    #[error("unsupported layer count {layers}: expected {MIN_LAYERS} to {MAX_LAYERS}")]
     LayersOutOfRange {
         /// The rejected layer count.
         layers: u8,
@@ -49,7 +54,17 @@ pub enum ScrambleError {
     },
     /// A scramble's text was rejected as a [`ScrambleText`](cubeccino_core::ScrambleText).
     #[error("scramble text is invalid: {0}")]
-    Text(#[from] CoreError),
+    Text(CoreError),
+}
+
+impl ScrambleError {
+    /// An [`InvalidMove`](Self::InvalidMove) for `token`, keeping only its
+    /// first 32 characters.
+    pub(crate) fn invalid_move(token: &str) -> Self {
+        Self::InvalidMove {
+            token: token.chars().take(MAX_INVALID_TOKEN_CHARS).collect(),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -62,6 +77,42 @@ mod tests {
             token: "R3".to_owned(),
         };
         assert_eq!(error.to_string(), "invalid move \"R3\"");
+    }
+
+    #[test]
+    fn invalid_move_keeps_a_short_token_verbatim() {
+        assert_eq!(
+            ScrambleError::invalid_move("R3"),
+            ScrambleError::InvalidMove {
+                token: "R3".to_owned()
+            }
+        );
+        let at_the_limit = "x".repeat(MAX_INVALID_TOKEN_CHARS);
+        assert_eq!(
+            ScrambleError::invalid_move(&at_the_limit),
+            ScrambleError::InvalidMove {
+                token: at_the_limit
+            }
+        );
+    }
+
+    #[test]
+    fn invalid_move_truncates_a_long_token_to_its_first_32_characters() {
+        let long = "x".repeat(10_000);
+        assert_eq!(
+            ScrambleError::invalid_move(&long),
+            ScrambleError::InvalidMove {
+                token: "x".repeat(32)
+            }
+        );
+        // Truncation counts characters, never splitting a multi-byte one.
+        let wide = "\u{FF32}".repeat(40);
+        assert_eq!(
+            ScrambleError::invalid_move(&wide),
+            ScrambleError::InvalidMove {
+                token: "\u{FF32}".repeat(32)
+            }
+        );
     }
 
     #[test]
@@ -95,7 +146,7 @@ mod tests {
 
     #[test]
     fn text_message_wraps_the_underlying_error() {
-        let error = ScrambleError::from(CoreError::EmptyText);
+        let error = ScrambleError::Text(CoreError::EmptyText);
         assert_eq!(
             error.to_string(),
             "scramble text is invalid: text is empty after trimming whitespace"

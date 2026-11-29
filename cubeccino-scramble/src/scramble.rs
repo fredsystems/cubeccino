@@ -61,7 +61,7 @@ impl Scramble {
     /// Returns [`ScrambleError::Text`] if the text is empty (a scramble with
     /// no moves) or longer than [`ScrambleText`] allows.
     pub fn to_text(&self) -> Result<ScrambleText, ScrambleError> {
-        Ok(ScrambleText::new(&self.algorithm.to_string())?)
+        ScrambleText::new(&self.algorithm.to_string()).map_err(ScrambleError::Text)
     }
 }
 

@@ -171,15 +171,17 @@ impl CubeState {
         Ok(())
     }
 
-    /// Makes every move of a scramble in order, without checking depths.
+    /// The cube a scramble leaves behind: a solved cube of the scramble's
+    /// puzzle with every move applied.
     ///
-    /// A [`Scramble`] already guarantees that its moves fit its puzzle, so the
-    /// cube must have that puzzle's layer count; the preview builds the cube
-    /// from the scramble's puzzle to ensure it.
-    pub(crate) fn apply_scramble(&mut self, scramble: &Scramble) {
+    /// A [`Scramble`] already guarantees that its moves fit its puzzle, so no
+    /// depth needs checking here.
+    pub(crate) fn scrambled(scramble: &Scramble) -> Self {
+        let mut state = Self::for_puzzle(scramble.puzzle());
         for &mv in scramble.algorithm() {
-            self.turn(mv);
+            state.turn(mv);
         }
+        state
     }
 
     /// Turns the layers of a move already checked against this cube.
@@ -188,32 +190,31 @@ impl CubeState {
         let extent = 2 * layers;
         let face = mv.face();
         let axis = face.axis();
-        let positive_side = is_positive_side(face);
+        let end = axis_end(face);
         // A layer is turned when its distance from the move's face is below
         // the depth, measured in doubled units.
         let turned_span = 2 * usize::from(mv.depth());
         let is_turned = |point: Point| {
             let along = point.along(axis);
-            if positive_side {
-                along + turned_span > extent
-            } else {
-                along < turned_span
+            match end {
+                AxisEnd::Positive => along + turned_span > extent,
+                AxisEnd::Negative => along < turned_span,
             }
         };
 
-        // Rotation is counted in quarter turns about the positive axis. A
-        // clockwise turn seen from outside the face is a quarter turn about
-        // the outward axis, which is the negative direction on a positive-side
-        // face (three positive quarter turns).
+        // Rotation is counted in quarter turns about the positive axis.
+        // Clockwise seen from outside the face is a negative quarter turn
+        // about the outward normal. On U, R and F the outward normal is the
+        // positive axis, so that is three positive quarter turns; on D, L and
+        // B it is the negative axis, so that is one positive quarter turn.
         let clockwise_quarters: u8 = match mv.amount() {
             Amount::Clockwise => 1,
             Amount::Double => 2,
             Amount::CounterClockwise => 3,
         };
-        let forward = if positive_side {
-            3 * clockwise_quarters % 4
-        } else {
-            clockwise_quarters
+        let forward = match end {
+            AxisEnd::Positive => 3 * clockwise_quarters % 4,
+            AxisEnd::Negative => clockwise_quarters,
         };
         // Each position takes the sticker that the opposite rotation would
         // bring to it, so gather from the source by turning backwards.
@@ -241,10 +242,22 @@ impl CubeState {
     }
 }
 
-/// Whether a face lies on the positive side of its axis in the coordinates
-/// used by [`Point`]: `x` towards `R`, `y` towards `U`, `z` towards `F`.
-const fn is_positive_side(face: Face) -> bool {
-    matches!(face, Face::U | Face::R | Face::F)
+/// Which end of its axis a face lies on, in the coordinates used by
+/// [`Point`]: `x` towards `R`, `y` towards `U`, `z` towards `F`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AxisEnd {
+    /// The face is at the high end of its axis: `U`, `R` or `F`.
+    Positive,
+    /// The face is at the low end of its axis: `D`, `L` or `B`.
+    Negative,
+}
+
+/// The end of its axis that a face lies on.
+const fn axis_end(face: Face) -> AxisEnd {
+    match face {
+        Face::U | Face::R | Face::F => AxisEnd::Positive,
+        Face::D | Face::L | Face::B => AxisEnd::Negative,
+    }
 }
 
 /// Where a face's stickers start in the facelet list, following
@@ -507,6 +520,31 @@ mod tests {
     }
 
     #[test]
+    fn axis_end_puts_u_r_and_f_at_the_positive_end() {
+        for face in Face::ALL {
+            let expected = if matches!(face, Face::U | Face::R | Face::F) {
+                AxisEnd::Positive
+            } else {
+                AxisEnd::Negative
+            };
+            assert_eq!(axis_end(face), expected, "{face:?}");
+        }
+    }
+
+    #[test]
+    fn scrambled_matches_solved_plus_apply_all() {
+        for puzzle in Puzzle::ALL {
+            let scramble =
+                Scramble::new(puzzle, alg("R U2 F' D B2 L'")).expect("fits every puzzle");
+            let mut expected = cube(puzzle.layers());
+            expected
+                .apply_all(scramble.algorithm())
+                .expect("moves fit the cube");
+            assert_eq!(CubeState::scrambled(&scramble), expected, "{puzzle:?}");
+        }
+    }
+
+    #[test]
     fn face_offsets_follow_face_all_order() {
         for (index, face) in Face::ALL.into_iter().enumerate() {
             assert_eq!(face_offset(face), index);
@@ -565,12 +603,12 @@ mod tests {
     }
 
     #[test]
-    fn sexy_move_has_order_six_on_cubes_from_3x3_to_7x7() {
-        let sexy = alg("R U R' U'");
+    fn r_u_r_prime_u_prime_has_order_six_on_cubes_from_3x3_to_7x7() {
+        let commutator = alg("R U R' U'");
         for layers in 3..=7 {
             let mut state = cube(layers);
             for repeat in 1..=6 {
-                state.apply_all(&sexy).expect("moves fit the cube");
+                state.apply_all(&commutator).expect("moves fit the cube");
                 if repeat < 6 {
                     assert!(!state.is_solved(), "layers {layers} repeat {repeat}");
                 }
