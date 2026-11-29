@@ -14,3 +14,9 @@
 //! - Randomness is injected: every generator takes a seedable RNG, so tests
 //!   are reproducible and golden scrambles can be pinned.
 //! - Produces data, not markup: preview rendering lives in the app crate.
+
+mod error;
+mod notation;
+
+pub use error::ScrambleError;
+pub use notation::{Algorithm, Amount, Axis, Face, Move};
