@@ -237,6 +237,141 @@ corresponding regulation (cite it). Load `cubeccino-wca-rules`.
 Deliverable: boundary tests (59.999 s, 60.000 s, 9:59.99, truncation of
 x.xx9, average rounding at .xx5).
 
+**Blocked (2026-11-29): open design decisions.** The current WCA Regulations
+(version April 1, 2026) leave questions this contract does not settle:
+
+1. Regulation 9f1 truncates single results *under 10 minutes* to hundredths
+   and rounds averages and means *under 10 minutes* to the nearest
+   hundredth. Regulation 9f2 truncates results *of 10 minutes or more* to
+   whole seconds and rounds averages *over 10 minutes* to the nearest second
+   (X.49 becomes X, X.50 becomes X+1). The contract applies hundredth
+   precision at every length. Decide whether display follows 9f2 at and
+   above 10 minutes (6x6 and 7x7 solves, and slower solvers on any puzzle,
+   cross it).
+2. An average of exactly 10:00.000 is neither "under" (9f1) nor "over"
+   (9f2) 10 minutes. Decide which rule applies.
+3. `format_average(millis: u64, ..)` takes whole milliseconds, but a mean
+   of integer-millisecond times is generally fractional. If the stats engine
+   rounds or truncates to milliseconds first, rounding to hundredths becomes
+   a double rounding and can be wrong. For example, the mean of 12.344,
+   12.345 and 12.345 is 12.34467 s, which correctly rounds to 12.34, but
+   rounded to 12.345 first it becomes 12.35. Decide the input: an exact
+   rational (sum and count), or a rule that callers pass an unrounded value.
+4. `Precision::Thousandths` has no WCA basis. Decide what it means for
+   averages, given that regulation rounds averages to hundredths, and
+   whether it also applies above 10 minutes.
+5. The contract does not define a format at or above one hour (`SolveTime`
+   allows up to 24 h). Decide between `H:MM:SS.ss` and unbounded minutes.
+
+#### Cleanup entries (Task 2)
+
+##### 2.C1 — `+2` overflow makes every `Solve::result` fallible
+
+- Surface point: final review of 2.1–2.4 (commit 2833732).
+- Impact: `raw_time` may be as large as `SolveTime::MAX`, so `MAX` with
+  `PlusTwo` is representable (the fields are public and deserialisable).
+  `SolveResult::from_raw` and `Solve::result` therefore return `Result` for
+  every solve. Every consumer (the timer in Task 3, statistics in Task 5, the
+  solve list in Task 7) must decide what `PenaltyOverflow` means, so that
+  rule ends up scattered across the consumers.
+- Scope of fix: `cubeccino-core/src/time.rs`, `solve.rs`, `error.rs`.
+- Approach (a design decision for the orchestrator or maintainer):
+  - (a) Bound raw times at `MAX - 2 s` with a separate raw-time constant, so
+    `from_raw` becomes infallible.
+  - (b) Allow `SolveResult::Time` up to `MAX + 2 s`.
+  - (c) Keep it fallible and document the single rule consumers apply
+    (for example, treat overflow as DNF).
+- Verification: boundary tests at the new bound; `cargo xtask test`.
+- Scheduling: Task 2, executed once the decision is made and before 2.5
+  resumes, so Tasks 3–5 build on the final API.
+
+##### 2.C2 — No CI gate builds the pure library crates for wasm32
+
+- Surface point: final review of 2.1–2.4.
+- Impact: `cargo xtask check-app` is the only wasm32 build, and the app does
+  not yet depend on `cubeccino-core`, `-timer`, `-scramble` or `-stats`. A
+  change that breaks wasm32 in those crates would pass CI until Task 7 wires
+  them into the app.
+- Scope of fix: `xtask/src/main.rs`.
+- Approach: add `cargo check --target wasm32-unknown-unknown` (no features)
+  for `cubeccino-core`, `cubeccino-timer`, `cubeccino-scramble` and
+  `cubeccino-stats` to `check-app`, or to a new step that `ci` runs.
+- Verification: the step runs in `cargo xtask ci` and fails on a deliberate
+  `std::time::Instant::now()` in a library crate (checked locally, then
+  reverted).
+- Scheduling: Task 6, alongside 6.1, which already edits `xtask/src/main.rs`.
+
+##### 2.C3 — `BoundedText` accepts control and invisible characters
+
+- Surface point: final review of 2.1–2.4.
+- Impact: `str::trim` strips only Unicode white space, so a name made of
+  `U+200B` or `U+0000` is accepted although nothing is visible. Single-line
+  names (`CubeName`, `SessionName`) can contain line breaks.
+- Scope of fix: `cubeccino-core/src/text.rs`, `error.rs`.
+- Approach: reject `char::is_control` characters, with line breaks allowed
+  only in multi-line fields (`Comment`), and reject text made only of
+  invisible format characters. Add a single-line / multi-line marker to the
+  type if needed.
+- Verification: tests for NUL, zero-width-only, and a newline in a name
+  (rejected) versus a newline in a comment (accepted).
+- Scheduling: Task 8. Cube management is the first UI that takes typed names
+  and notes, so the rule must be in core before then.
+
+##### 2.C4 — `id-generation` could enable `uuid/js` itself
+
+- Surface point: final review of 2.1–2.4.
+- Impact: uuid's `js` dependencies are target-gated, so the feature could be
+  `["uuid/v7", "uuid/js"]` and work on every target. As it stands, the app
+  must remember to enable `uuid/js` for wasm32, as the Task 2 design states.
+- Scope of fix: `cubeccino-core/Cargo.toml`, the crate docs, and this
+  plan's Task 2 design note.
+- Approach: this changes a decided design, so the orchestrator or maintainer
+  decides. If approved, change the feature and add a wasm32
+  `cargo check --features id-generation` to verification.
+- Verification: `cargo check -p cubeccino-core --target
+  wasm32-unknown-unknown --features id-generation` succeeds.
+- Scheduling: Task 2, together with 2.C1. If declined, the decision is
+  recorded here and the entry is closed.
+
+##### 2.C5 — `Cube` has no creation timestamp
+
+- Surface point: final review of 2.1–2.4.
+- Impact: `Session` has `created_at`, but `Cube` has no timestamp.
+- Scope of fix: `cubeccino-core/src/cube.rs` and the cube table.
+- Approach: add the field together with the sync-ready columns
+  (`cubeccino-database`). Follow the stored-records rule in the crate docs:
+  the new field is `Option` or `#[serde(default)]`.
+- Verification: v0.1 cube JSON without the field still deserialises.
+- Scheduling: Task 14, where the sync columns are decided for every synced
+  table.
+
+##### 2.C6 — Converting the timer's elapsed time into `SolveTime`
+
+- Surface point: final review of 2.1–2.4.
+- Impact: Task 3 computes the raw time as a `u64` difference of
+  `MonotonicMillis` and must turn it into a `SolveTime`, including a solve
+  longer than `SolveTime::MAX`.
+- Scope of fix: `cubeccino-timer`.
+- Approach: `u32::try_from` followed by `SolveTime::from_millis` inside the
+  timer. Task 3 decides how it handles an over-long solve. A new core
+  constructor is requested from the orchestrator only if call sites repeat.
+- Verification: a timer test for a solve longer than 24 h.
+- Scheduling: Task 3 (3.1).
+
+##### 2.C7 — Text errors do not name the field
+
+- Surface point: final review of 2.1–2.4.
+- Impact: `EmptyText` and `TextTooLong` carry no field name. A failed
+  deserialisation of a whole `Solve` reports only serde's position.
+- Scope of fix: `cubeccino-core/src/error.rs` or the import layer.
+- Approach: the importer attaches the field name and record index when it
+  reports errors, and core stays field-agnostic unless that proves
+  insufficient.
+- Verification: an import test with a bad name reports the field and the
+  record.
+- Scheduling: Task 20 (import and export), the first place where a user
+  needs per-field error reports.
+
 ---
 
 ## Task 3 — Timer state machine
