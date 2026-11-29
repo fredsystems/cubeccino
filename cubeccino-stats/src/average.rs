@@ -24,9 +24,11 @@ use cubeccino_core::{Precision, SolveResult, format_average, format_result};
 /// [`AverageResult::format`], which rounds the exact quotient once.
 ///
 /// Values are ordered best to worst by exact value, and a DNF is greater than
-/// every mean (a DNF is the worst possible result, WCA Regulation 9f7). Two
-/// means are compared by cross-multiplying (`sum_a * count_b` against
-/// `sum_b * count_a` in `u128`), so rounded values never decide a comparison.
+/// every mean: an average that counts a DNF is itself a DNF (WCA Regulations
+/// 9f9 and 9f11), and rankings go by the smaller recorded result (Regulation
+/// 9f13), so a DNF average is the worst. Two means are compared by
+/// cross-multiplying (`sum_a * count_b` against `sum_b * count_a` in `u128`),
+/// so rounded values never decide a comparison.
 /// Equality agrees with that order: `Mean { 30, 3 }` equals `Mean { 20, 2 }`.
 ///
 /// `Hash` is deliberately not implemented. Structurally different values can
@@ -206,10 +208,10 @@ pub fn mean_of(results: &[SolveResult]) -> Option<AverageResult> {
 /// to form an average (see [`trim_count`]).
 ///
 /// With `t = trim_count(results.len())`, the `t` best and `t` worst results
-/// are removed and the exact mean of the rest is kept. A DNF is the worst
-/// possible result (WCA Regulation 9f7), so DNFs are removed as worst results
-/// first. If there are more than `t` DNFs, a DNF would be counted and the
-/// average is a DNF.
+/// are removed and the exact mean of the rest is kept. A DNF may count as the
+/// competitor's worst result (WCA Regulation 9f9), so DNFs are removed as
+/// worst results first. If there are more than `t` DNFs, a DNF would be
+/// counted and the average is a DNF.
 ///
 /// For an average of 5 this is the WCA average: the best and worst results are
 /// removed and the mean of the remaining three is taken (Regulation 9f8); one
@@ -390,7 +392,7 @@ mod tests {
     }
 
     #[test]
-    fn mean_of_the_maximum_time_does_not_overflow() {
+    fn mean_of_the_maximum_time_keeps_the_exact_sum() {
         assert_eq!(
             mean_of(&times(&[86_400_000, 86_400_000])),
             Some(mean(172_800_000, 2))
@@ -506,7 +508,7 @@ mod tests {
     #[cfg(target_pointer_width = "64")]
     #[test]
     fn exact_mean_of_a_count_beyond_u32_is_none() {
-        assert_eq!(exact_mean(0, u32::MAX as usize + 1), None);
+        assert_eq!(exact_mean(0, usize::try_from(u32::MAX).unwrap() + 1), None);
     }
 
     // AverageResult

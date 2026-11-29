@@ -63,21 +63,32 @@ impl RankedMultiset {
     }
 
     /// Adds one occurrence of `value`, or `None` if `value` is not in the set
-    /// this multiset was built for (or a sum would overflow `u64`).
+    /// this multiset was built for. A refusal leaves the multiset unchanged.
+    ///
+    /// Updating the tree cannot fail part way in practice: counts are bounded
+    /// by the number of values inserted and sums by that number times
+    /// 86 400 000, far below `u64::MAX`. If it did, the multiset would be
+    /// unspecified.
     pub fn insert(&mut self, value: u32) -> Option<()> {
         let rank = self.rank_of(value)?;
-        let slot = self.multiplicity.get_mut(rank)?;
-        *slot = slot.checked_add(1)?;
-        self.update(rank, value, Change::Add)
+        let multiplicity = self.multiplicity.get(rank)?.checked_add(1)?;
+        self.update(rank, value, Change::Add)?;
+        *self.multiplicity.get_mut(rank)? = multiplicity;
+        Some(())
     }
 
     /// Removes one occurrence of `value`, or `None` if there is none to
-    /// remove.
+    /// remove. A refusal leaves the multiset unchanged.
+    ///
+    /// As for [`RankedMultiset::insert`], a failure part way through updating
+    /// the tree is impossible in practice and would leave the multiset
+    /// unspecified.
     pub fn remove(&mut self, value: u32) -> Option<()> {
         let rank = self.rank_of(value)?;
-        let slot = self.multiplicity.get_mut(rank)?;
-        *slot = slot.checked_sub(1)?;
-        self.update(rank, value, Change::Remove)
+        let multiplicity = self.multiplicity.get(rank)?.checked_sub(1)?;
+        self.update(rank, value, Change::Remove)?;
+        *self.multiplicity.get_mut(rank)? = multiplicity;
+        Some(())
     }
 
     /// The sum of the `k` smallest stored values, counting repeated values

@@ -42,7 +42,7 @@ pub enum Window {
     /// The trimmed average of `n` consecutive results (ao5, ao12, ...), trimmed
     /// by `trim_count(n)` (see [`trim_count`]) from each end.
     ///
-    /// For `n = 5` this is the WCA average (Regulations 9f7 to 9f9). For other
+    /// For `n = 5` this is the WCA average (Regulations 9f8 and 9f9). For other
     /// sizes the trimming is a community convention. Fewer than 5 results do
     /// not form an average, so `AverageOf(n)` with `n < 5` is not a window.
     AverageOf(usize),
@@ -305,11 +305,18 @@ impl Iterator for Slides<'_> {
         let incoming = *self.results.get(index)?;
         self.next_index = index.checked_add(1)?;
         // Updates cannot fail: every finite value was registered up front and
-        // every removal undoes an earlier addition. If one did, the entry is
-        // `None` rather than a wrong average.
+        // every removal undoes an earlier addition. If one did, the current
+        // entry is `None` and the window state would no longer be trustworthy.
         Some(self.advance(index, incoming))
     }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let remaining = self.results.len().saturating_sub(self.next_index);
+        (remaining, Some(remaining))
+    }
 }
+
+impl ExactSizeIterator for Slides<'_> {}
 
 #[cfg(test)]
 mod tests {
@@ -749,7 +756,35 @@ mod tests {
         prop_oneof![
             (0_usize..=6).prop_map(Window::MeanOf),
             (0_usize..=30).prop_map(Window::AverageOf),
+            prop::sample::select(vec![41_usize, 50, 60, 80, 100]).prop_map(Window::AverageOf),
         ]
+    }
+
+    /// Results for a large trimmed window whose last `size` results hold
+    /// exactly `trim` or `trim + 1` DNFs at random positions: the boundary at
+    /// which the average turns into a DNF.
+    fn dnf_boundary_case() -> impl Strategy<Value = (Vec<SolveResult>, Window, usize, usize)> {
+        (
+            prop::sample::select(vec![41_usize, 50, 60, 80, 100]),
+            0_usize..=20,
+            0_usize..=1,
+        )
+            .prop_flat_map(|(size, extra, over)| {
+                let trim = trim_count(size).unwrap();
+                let dnfs = trim + over;
+                let len = size + extra;
+                (
+                    prop::collection::vec(0_u32..=30, len),
+                    prop::sample::subsequence((extra..len).collect::<Vec<_>>(), dnfs),
+                )
+                    .prop_map(move |(millis, positions)| {
+                        let mut results = times(&millis);
+                        for position in positions {
+                            results[position] = DNF;
+                        }
+                        (results, Window::AverageOf(size), trim, dnfs)
+                    })
+            })
     }
 
     fn check_against_reference(results: &[SolveResult], window: Window) {
@@ -821,6 +856,19 @@ mod tests {
             window in window_strategy(),
         ) {
             check_against_reference(&results, window);
+        }
+
+        #[test]
+        fn large_averages_turn_into_a_dnf_exactly_when_the_dnfs_exceed_the_trim(
+            (results, window, trim, dnfs) in dnf_boundary_case(),
+        ) {
+            check_against_reference(&results, window);
+            let last = current_average(&results, window);
+            if dnfs > trim {
+                prop_assert_eq!(last, Some(AverageResult::Dnf));
+            } else {
+                prop_assert!(last.is_some_and(|average| average != AverageResult::Dnf));
+            }
         }
     }
 }

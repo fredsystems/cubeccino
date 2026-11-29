@@ -20,7 +20,7 @@ use crate::rolling::{Window, best_average, current_average};
 /// the averages of 5, 12, 50 and 100.
 ///
 /// The mean of 3 is the WCA mean (Regulations 9f10 and 9f11: any DNF makes it a
-/// DNF). The average of 5 is the WCA average (Regulations 9f7 to 9f9); the
+/// DNF). The average of 5 is the WCA average (Regulations 9f8 and 9f9); the
 /// larger averages follow the trimming convention of [`crate::trim_count`].
 pub const SUMMARY_WINDOWS: [Window; 5] = [
     Window::MeanOf(3),

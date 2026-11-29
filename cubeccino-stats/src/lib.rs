@@ -35,7 +35,7 @@
 //!
 //! # Trimming
 //!
-//! An average of 5 is the WCA average (Regulations 9f7 to 9f9): the best and
+//! An average of 5 is the WCA average (Regulations 9f8 and 9f9): the best and
 //! worst results are removed and a DNF counts as the worst. Larger averages
 //! use a community convention, not a WCA rule: "5% trimmed from each end,
 //! rounded up" ([`trim_count`]); sizes 6 to 11 trim one from each end like
