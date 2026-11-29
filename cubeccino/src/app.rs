@@ -7,9 +7,10 @@
 
 use dioxus::prelude::*;
 
+use crate::layout;
 use crate::storage::{EvalStorage, LocalStore};
+use crate::theme::ThemeSettings;
 use crate::theme::apply::apply_theme;
-use crate::theme::{Accent, Flavor, ThemeSettings};
 
 /// The compiled Tailwind stylesheet.
 ///
@@ -24,10 +25,6 @@ use crate::theme::{Accent, Flavor, ThemeSettings};
               macro code this crate cannot change"
 )]
 const MAIN_CSS: Asset = asset!("/assets/main.css");
-
-/// Classes shared by the theme pickers' `select` elements.
-const SELECT_CLASS: &str = "bg-surface0 text-text border border-overlay0 rounded px-2 py-1 \
-                            focus-visible:outline-2 focus-visible:outline-accent";
 
 /// The name the theme is saved under in the [`LocalStore`].
 const THEME_STORAGE_NAME: &str = "theme";
@@ -62,11 +59,7 @@ pub fn App() -> Element {
 
     rsx! {
         document::Stylesheet { href: MAIN_CSS }
-        main {
-            h1 { "Cubeccino" }
-            p { "Scaffold only; the timer arrives with v0.1.0." }
-            ThemePicker {}
-        }
+        layout::Layout {}
     }
 }
 
@@ -92,50 +85,4 @@ fn use_persisted_theme(mut theme: Signal<ThemeSettings>, store: LocalStore) {
             ThemeRestore::Restored => store.save(THEME_STORAGE_NAME, &settings),
         }
     });
-}
-
-/// A minimal flavour and accent switcher.
-#[component]
-fn ThemePicker() -> Element {
-    let mut theme = use_context::<Signal<ThemeSettings>>();
-    let current = theme();
-
-    rsx! {
-        div { class: "flex gap-4",
-            label { r#for: "theme-flavor", "Flavour" }
-            select {
-                id: "theme-flavor",
-                class: SELECT_CLASS,
-                onchange: move |event| {
-                    if let Some(flavor) = Flavor::from_attribute_value(&event.value()) {
-                        theme.write().flavor = flavor;
-                    }
-                },
-                for flavor in Flavor::ALL {
-                    option {
-                        value: flavor.attribute_value(),
-                        selected: flavor == current.flavor,
-                        "{flavor.label()}"
-                    }
-                }
-            }
-            label { r#for: "theme-accent", "Accent" }
-            select {
-                id: "theme-accent",
-                class: SELECT_CLASS,
-                onchange: move |event| {
-                    if let Some(accent) = Accent::from_attribute_value(&event.value()) {
-                        theme.write().accent = accent;
-                    }
-                },
-                for accent in Accent::ALL {
-                    option {
-                        value: accent.attribute_value(),
-                        selected: accent == current.accent,
-                        "{accent.label()}"
-                    }
-                }
-            }
-        }
-    }
 }

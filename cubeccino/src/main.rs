@@ -16,6 +16,7 @@
 //! `cubeccino-architecture` skill).
 
 mod app;
+mod layout;
 mod storage;
 mod theme;
 

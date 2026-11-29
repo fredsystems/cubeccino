@@ -54,16 +54,6 @@ impl Flavor {
             Self::Mocha => "Mocha",
         }
     }
-
-    /// Looks a variant up by its `data-flavor` attribute value.
-    ///
-    /// Matching is exact: the value is case-sensitive, like the CSS
-    /// selector it mirrors.
-    pub fn from_attribute_value(value: &str) -> Option<Self> {
-        Self::ALL
-            .into_iter()
-            .find(|candidate| candidate.attribute_value() == value)
-    }
 }
 
 /// A catppuccin accent colour, used for primary actions and focus rings.
@@ -162,16 +152,6 @@ impl Accent {
             Self::Lavender => "Lavender",
         }
     }
-
-    /// Looks a variant up by its `data-accent` attribute value.
-    ///
-    /// Matching is exact: the value is case-sensitive, like the CSS
-    /// selector it mirrors.
-    pub fn from_attribute_value(value: &str) -> Option<Self> {
-        Self::ALL
-            .into_iter()
-            .find(|candidate| candidate.attribute_value() == value)
-    }
 }
 
 /// The user's chosen theme: a flavour and an accent.
@@ -226,42 +206,6 @@ mod tests {
         for (index, accent) in Accent::ALL.iter().enumerate() {
             assert!(!Accent::ALL[..index].contains(accent), "{accent:?} repeats");
         }
-    }
-
-    #[test]
-    fn flavor_from_attribute_value_round_trips_every_variant() {
-        for flavor in Flavor::ALL {
-            assert_eq!(
-                Flavor::from_attribute_value(flavor.attribute_value()),
-                Some(flavor)
-            );
-        }
-    }
-
-    #[test]
-    fn accent_from_attribute_value_round_trips_every_variant() {
-        for accent in Accent::ALL {
-            assert_eq!(
-                Accent::from_attribute_value(accent.attribute_value()),
-                Some(accent)
-            );
-        }
-    }
-
-    #[test]
-    fn from_attribute_value_rejects_unknown_values() {
-        assert_eq!(Flavor::from_attribute_value("solarized"), None);
-        assert_eq!(Flavor::from_attribute_value(""), None);
-        assert_eq!(Accent::from_attribute_value("orange"), None);
-        assert_eq!(Accent::from_attribute_value(""), None);
-    }
-
-    #[test]
-    fn from_attribute_value_rejects_wrong_case_values() {
-        assert_eq!(Flavor::from_attribute_value("Mocha"), None);
-        assert_eq!(Flavor::from_attribute_value("Frappé"), None);
-        assert_eq!(Accent::from_attribute_value("Mauve"), None);
-        assert_eq!(Accent::from_attribute_value("MAUVE"), None);
     }
 
     #[test]

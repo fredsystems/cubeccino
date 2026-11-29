@@ -907,6 +907,11 @@ Deliverable: `dx serve` renders the layout at desktop and phone widths;
 screenshots attached to the PR for maintainer review (MAINTAINER sign-off on
 the look before Task 7).
 
+**Implemented (2026-11-29), awaiting MAINTAINER sign-off.** Header with theme menu
+(flavour buttons, accent swatches, Escape and outside-click close), timer placeholder,
+sidebar that is a bottom sheet below `md`. Screenshots and the visual sign-off are
+outstanding. See 6.C3.
+
 #### 6.C1 — CI pre-commit clippy on a clean checkout
 
 Surface point: 6.1. `asset!("/assets/main.css")` fails to compile when the
@@ -950,6 +955,26 @@ Verification: the updated unit test; `cargo xtask test`, `lint-clippy`.
 Scheduling: Task 6, immediately after 6.3 (before 6.4).
 
 **Done (2026-11-29).** `theme_script` ends in `return null;`, with a test.
+
+#### 6.C3 — Unused attribute-value lookups after the theme menu
+
+Surface point: 6.4. The header's button pickers replaced the provisional
+`select` pickers, leaving `Flavor::from_attribute_value` and
+`Accent::from_attribute_value` (added in 6.2) without callers; clippy denies
+the dead code.
+
+Impact: `cargo xtask lint-clippy` fails.
+
+Scope of fix: `cubeccino/src/theme/mod.rs` (the two functions and their tests).
+
+Approach: delete them; a later feature that parses attribute values can
+reintroduce a lookup with its caller.
+
+Verification: `cargo xtask lint-clippy`, `cargo xtask test`.
+
+Scheduling: Task 6, in the 6.4 commit (needed for that commit to be green).
+
+**Done (2026-11-29).** Removed in the 6.4 commit.
 
 ---
 
