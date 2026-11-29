@@ -5,6 +5,7 @@
 
 //! Errors raised when notation is malformed or does not fit a puzzle.
 
+use cubeccino_core::CoreError;
 use thiserror::Error;
 
 /// Move notation was malformed or does not fit the requested puzzle.
@@ -35,6 +36,9 @@ pub enum ScrambleError {
         /// The deepest move that puzzle accepts.
         max: u8,
     },
+    /// A scramble's text was rejected as a [`ScrambleText`](cubeccino_core::ScrambleText).
+    #[error("scramble text is invalid: {0}")]
+    Text(#[from] CoreError),
 }
 
 #[cfg(test)]
@@ -63,6 +67,15 @@ mod tests {
         assert_eq!(
             error.to_string(),
             "unsupported layer count 8: expected 2 to 7"
+        );
+    }
+
+    #[test]
+    fn text_message_wraps_the_underlying_error() {
+        let error = ScrambleError::from(CoreError::EmptyText);
+        assert_eq!(
+            error.to_string(),
+            "scramble text is invalid: text is empty after trimming whitespace"
         );
     }
 

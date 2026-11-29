@@ -15,4 +15,9 @@ categories.workspace = true
 workspace = true
 
 [dependencies]
+cubeccino-core = { workspace = true }
+rand = { workspace = true }
 thiserror = { workspace = true }
+
+[dev-dependencies]
+rand_chacha = { workspace = true }
