@@ -42,8 +42,8 @@ with. Android precedes iOS because it builds on the Linux dev shell.
 
 | #  | Task                                      | Version | Status      | Depends on |
 | -- | ----------------------------------------- | ------- | ----------- | ---------- |
-| 1  | Publish and CI bring-up (MAINTAINER)      | v0.1.0  | In progress | —          |
-| 2  | Core domain types                         | v0.1.0  | Planned     | 1          |
+| 1  | Publish and CI bring-up (MAINTAINER)      | v0.1.0  | Complete    | —          |
+| 2  | Core domain types                         | v0.1.0  | In progress | 1          |
 | 3  | Timer state machine                       | v0.1.0  | Planned     | 2          |
 | 4  | Scramble generation and cube model        | v0.1.0  | Planned     | 2          |
 | 5  | Statistics engine                         | v0.1.0  | Planned     | 2          |
@@ -73,13 +73,13 @@ with. Android precedes iOS because it builds on the Linux dev shell.
 
 ## Completion Tracking
 
-| # | Started    | Completed | Notes                                                   |
-| - | ---------- | --------- | ------------------------------------------------------- |
-| 1 | 2026-11-29 | —         | Repository created and pushed; ruleset mirrors freminal |
-| 2 | —          | —         |                                                         |
-| 3 | —          | —         |                                                         |
-| 4 | —          | —         |                                                         |
-| 5 | —          | —         |                                                         |
-| 6 | —          | —         |                                                         |
-| 7 | —          | —         |                                                         |
-| 8 | —          | —         |                                                         |
+| # | Started    | Completed  | Notes                                                   |
+| - | ---------- | ---------- | ------------------------------------------------------- |
+| 1 | 2026-11-29 | 2026-11-29 | Repository created and pushed; ruleset mirrors freminal |
+| 2 | 2026-11-29 | —          |                                                         |
+| 3 | —          | —          |                                                         |
+| 4 | —          | —          |                                                         |
+| 5 | —          | —          |                                                         |
+| 6 | —          | —          |                                                         |
+| 7 | —          | —          |                                                         |
+| 8 | —          | —          |                                                         |

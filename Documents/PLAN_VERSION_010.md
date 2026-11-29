@@ -81,6 +81,10 @@ Add `CODECOV_TOKEN`, `GH_ACCESS_TOKEN` (merge-queue skipper) and `PAT`
 (flake updates) as repository secrets. Install the Renovate and Codecov apps
 for the repository.
 
+**Done (2026-11-29).** `PAT` and `CODECOV_TOKEN` added and the Renovate and
+Codecov apps installed by the maintainer; `GH_ACCESS_TOKEN` is supplied by the
+organisation.
+
 #### 1.3 — First CI run
 
 Open a trivial PR (for example the README badge row) and confirm every job
@@ -88,6 +92,9 @@ in `.github/workflows/ci.yml` passes. Any failure is fixed in this task
 before Task 2 starts. In particular confirm the `build-and-check` job's
 `nix develop .#ci` shell builds WebKitGTK from the binary cache rather than
 from source.
+
+**Done (2026-11-29).** PR #2 passed every job after tracking
+`.cargo/config.toml`; WebKitGTK is copied from `cache.nixos.org`, not built.
 
 ---
 
