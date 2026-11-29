@@ -1,0 +1,16 @@
+# cargo-nextest configuration.
+#
+# Doctests are not supported by nextest; `cargo xtask test` runs them
+# separately with `cargo test --doc`.
+
+[profile.default]
+# Never retry. A test that passes on retry is a flaky test, and flaky tests are
+# bugs to root-cause, not to paper over.
+retries = 0
+
+# Flag any test running longer than 30s and kill it after 4 periods (2 min),
+# so a hung test fails the run instead of stalling it.
+slow-timeout = { period = "30s", terminate-after = 4 }
+
+# Report every failure in the run, not just the first.
+fail-fast = false

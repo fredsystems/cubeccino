@@ -1,0 +1,20 @@
+// Copyright (C) 2026 Fred Clausen
+// Use of this source code is governed by an MIT-style
+// license that can be found in the LICENSE file or at
+// https://opensource.org/licenses/MIT.
+
+//! The Cubeccino timer state machine.
+//!
+//! One state machine drives every timer input: the spacebar (web and
+//! desktop), a held finger (mobile) and a StackMat timer (web and desktop).
+//! The app translates raw input into timer events; this crate only decides
+//! what those events mean.
+//!
+//! Rules for this crate (see the `cubeccino-architecture` skill):
+//!
+//! - Pure and deterministic. The caller supplies every timestamp as a
+//!   monotonic millisecond reading; this crate never reads a clock, so every
+//!   transition is unit-testable and the same code runs on wasm32.
+//! - WCA inspection behaviour (15 s, 8 s / 12 s warnings, +2 and DNF) follows
+//!   the WCA Regulations; see the `cubeccino-wca-rules` skill.
+//! - No knowledge of audio, the DOM, or any UI framework.

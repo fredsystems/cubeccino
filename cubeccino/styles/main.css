@@ -1,0 +1,68 @@
+/*
+ * Tailwind v4 entry point. Compiled to `cubeccino/assets/main.css` by
+ * `cargo xtask css` (the output is a build artefact and is not committed).
+ *
+ * Every colour in the UI comes from the catppuccin variables below; raw hex or
+ * Tailwind's default palette (`bg-slate-800`, ...) is not used anywhere. See
+ * the `cubeccino-theming` skill.
+ */
+@import "tailwindcss";
+@import "./catppuccin.css";
+
+@source "../src";
+
+@theme {
+  /* Remove Tailwind's default palette so only catppuccin colours exist. */
+  --color-*: initial;
+
+  --color-rosewater: var(--ctp-rosewater);
+  --color-flamingo: var(--ctp-flamingo);
+  --color-pink: var(--ctp-pink);
+  --color-mauve: var(--ctp-mauve);
+  --color-red: var(--ctp-red);
+  --color-maroon: var(--ctp-maroon);
+  --color-peach: var(--ctp-peach);
+  --color-yellow: var(--ctp-yellow);
+  --color-green: var(--ctp-green);
+  --color-teal: var(--ctp-teal);
+  --color-sky: var(--ctp-sky);
+  --color-sapphire: var(--ctp-sapphire);
+  --color-blue: var(--ctp-blue);
+  --color-lavender: var(--ctp-lavender);
+  --color-text: var(--ctp-text);
+  --color-subtext1: var(--ctp-subtext1);
+  --color-subtext0: var(--ctp-subtext0);
+  --color-overlay2: var(--ctp-overlay2);
+  --color-overlay1: var(--ctp-overlay1);
+  --color-overlay0: var(--ctp-overlay0);
+  --color-surface2: var(--ctp-surface2);
+  --color-surface1: var(--ctp-surface1);
+  --color-surface0: var(--ctp-surface0);
+  --color-base: var(--ctp-base);
+  --color-mantle: var(--ctp-mantle);
+  --color-crust: var(--ctp-crust);
+
+  /* The user-selected accent (defaults to mauve). */
+  --color-accent: var(--ctp-accent);
+
+  /* Semantic timer states, so components never pick colours ad hoc. */
+  --color-timer-idle: var(--ctp-text);
+  --color-timer-holding: var(--ctp-red);
+  --color-timer-ready: var(--ctp-green);
+  --color-timer-inspecting: var(--ctp-yellow);
+  --color-timer-running: var(--ctp-text);
+
+  --font-sans: "Inter Variable", "Inter", ui-sans-serif, system-ui, sans-serif;
+  --font-mono:
+    "JetBrains Mono Variable", "JetBrains Mono", ui-monospace, monospace;
+}
+
+@layer base {
+  html {
+    @apply bg-base text-text antialiased;
+  }
+
+  body {
+    @apply min-h-dvh font-sans;
+  }
+}

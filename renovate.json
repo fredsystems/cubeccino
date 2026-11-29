@@ -1,0 +1,103 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": [
+    "config:recommended",
+    "config:best-practices",
+    "default:pinDigestsDisabled"
+  ],
+  "lockFileMaintenance": {
+    "enabled": true,
+    "automerge": true,
+    "schedule": ["* 0 1 * *"]
+  },
+  "timezone": "Etc/UTC",
+  "schedule": ["* 0 1 * *"],
+  "enabledManagers": ["nix", "github-actions", "cargo"],
+  "prConcurrentLimit": 0,
+  "prHourlyLimit": 0,
+  "prCreation": "immediate",
+  "automerge": false,
+  "platformAutomerge": true,
+  "nix": {
+    "enabled": true
+  },
+  "packageRules": [
+    {
+      "matchManagers": ["github-actions", "nix"],
+      "matchUpdateTypes": ["major", "minor", "patch", "pin"],
+      "automerge": true
+    },
+    {
+      "groupName": "dioxus",
+      "matchManagers": ["cargo"],
+      "matchPackageNames": ["dioxus", "dioxus-*", "manganis", "manganis-*"],
+      "description": "The Dioxus crates move in lockstep, and the dev shell's dioxus-cli (`dx`) must stay on the same minor line. Never auto-merge: a Dioxus bump is verified with `dx build` for web, desktop and server before merging.",
+      "automerge": false
+    },
+    {
+      "groupName": "wasm-bindgen",
+      "matchManagers": ["cargo"],
+      "matchPackageNames": [
+        "wasm-bindgen",
+        "wasm-bindgen-*",
+        "js-sys",
+        "web-sys"
+      ],
+      "description": "wasm-bindgen is exact-pinned because the dev shell's wasm-bindgen-cli must match it exactly. Require Dependency-Dashboard approval so a human bumps the `wasm-bindgen-cli_*` attribute in flake.nix in the same PR.",
+      "automerge": false,
+      "dependencyDashboardApproval": true
+    },
+    {
+      "groupName": "twsearch",
+      "matchManagers": ["cargo"],
+      "matchPackageNames": ["twsearch", "cubing"],
+      "description": "Scramble generation. A bump can change the scramble a seed produces, which breaks the scramble golden tests by design; review those diffs rather than regenerating blindly.",
+      "automerge": false
+    },
+    {
+      "groupName": "sqlx",
+      "matchManagers": ["cargo"],
+      "matchPackageNames": ["sqlx", "sqlx-*"],
+      "description": "A sqlx bump may change the offline query cache format (.sqlx/). Regenerate with `cargo sqlx prepare --workspace` in the same PR.",
+      "automerge": false
+    },
+    {
+      "groupName": "tracing",
+      "matchManagers": ["cargo"],
+      "matchPackageNames": [
+        "tracing",
+        "tracing-appender",
+        "tracing-log",
+        "tracing-subscriber",
+        "tracing-core"
+      ]
+    },
+    {
+      "groupName": "serde",
+      "matchManagers": ["cargo"],
+      "matchPackageNames": ["serde", "serde_derive", "serde_json", "serde_with"]
+    },
+    {
+      "groupName": "clap",
+      "matchManagers": ["cargo"],
+      "matchPackageNames": ["clap", "clap-cargo", "clap-verbosity-flag"]
+    },
+    {
+      "groupName": "error handling",
+      "matchManagers": ["cargo"],
+      "matchPackageNames": ["anyhow", "thiserror", "color-eyre"]
+    },
+    {
+      "groupName": "rust test tooling",
+      "matchManagers": ["cargo"],
+      "matchPackageNames": [
+        "assert_cmd",
+        "insta",
+        "predicates",
+        "proptest",
+        "test-log",
+        "tempfile"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,8 @@
+# Production code stays denied (`clippy::unwrap_used` / `clippy::expect_used`
+# in the workspace lints). This only exempts `#[test]` functions and
+# `#[cfg(test)]` code.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+# Proper nouns the `doc_markdown` lint would otherwise demand backticks for.
+# ".." keeps clippy's built-in list.
+doc-valid-idents = ["AudioWorklet", "GitHub", "SpeedStacks", "StackMat", "TNoodle", "UUIDv7", "WebAssembly", ".."]

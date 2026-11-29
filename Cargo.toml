@@ -1,0 +1,71 @@
+[workspace]
+resolver = "3"
+members = ["cubeccino", "cubeccino-core", "cubeccino-scramble", "cubeccino-stackmat", "cubeccino-stats", "cubeccino-store", "cubeccino-timer", "xtask"]
+default-members = ["cubeccino-core", "cubeccino-scramble", "cubeccino-stackmat", "cubeccino-stats", "cubeccino-store", "cubeccino-timer"]
+
+[workspace.package]
+version = "0.1.0-alpha.0"
+edition = "2024"
+rust-version = "1.96.0"
+documentation = "https://github.com/fredsystems/cubeccino/README.md"
+readme = "README.md"
+repository = "https://github.com/fredsystems/cubeccino"
+license = "MIT"
+keywords = ["cubing", "rubiks-cube", "speedcubing", "stackmat", "timer"]
+categories = ["games", "multimedia::audio", "web-programming"]
+
+# Only dependencies a member crate already uses are listed here. A task that
+# needs a new dependency adds it here (alphabetical, full semver) in the same
+# change that first uses it.
+[workspace.dependencies]
+clap = { version = "4.6.10", features = ["derive"] }
+clap-cargo = { version = "0.19.1", features = ["cargo_metadata"] }
+clap-verbosity-flag = "3.0.4"
+color-eyre = "0.6.5"
+# Dioxus and its CLI (`dx`, from the dev shell) must stay on the same minor
+# line; the dev shell's `dioxus-cli` is the version `dx` reports.
+dioxus = { version = "0.7.10", features = ["router"] }
+duct = "1.1.2"
+tracing = "0.1.44"
+tracing-log = "0.2.0"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+# Exact-pinned: the dev shell's `wasm-bindgen-cli` must match this version
+# byte for byte or `dx` fails to post-process the wasm module. Bump it only
+# together with the `wasm-bindgen-cli_*` attribute in `flake.nix`.
+wasm-bindgen = "=0.2.130"
+
+# Members opt in with `[lints] workspace = true`. Every member does.
+[workspace.lints.clippy]
+# Lint groups. Priority -1 so the individual lints below can override them.
+pedantic = { level = "deny", priority = -1 }
+nursery = { level = "deny", priority = -1 }
+cargo = { level = "deny", priority = -1 }
+all = { level = "deny", priority = -1 }
+style = { level = "deny", priority = -1 }
+correctness = { level = "deny", priority = -1 }
+suspicious = { level = "deny", priority = -1 }
+complexity = { level = "deny", priority = -1 }
+perf = { level = "deny", priority = -1 }
+
+# Panic-free production code. Test code is exempted via `clippy.toml`
+# (`allow-unwrap-in-tests` / `allow-expect-in-tests`).
+unwrap_used = "deny"
+expect_used = "deny"
+
+# Tripwires for silent truncation / sign-loss / wrap in numeric conversions.
+# Already in `clippy::pedantic`; named here so the contract survives any
+# reorganisation of that group. Numeric conversions go through `conv2` (see
+# the `cubeccino-numeric-conversions` skill).
+cast_possible_truncation = "deny"
+cast_sign_loss = "deny"
+cast_possible_wrap = "deny"
+
+# Duplicate versions are tracked by `deny.toml` (`multiple-versions = "warn"`);
+# the Dioxus / wry / web-sys stacks bring transitive duplicates we cannot pin.
+multiple_crate_versions = "allow"
+
+# Metadata is inherited from the workspace.
+cargo_common_metadata = "allow"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"

@@ -1,0 +1,15 @@
+[package]
+name = "cubeccino-stackmat"
+description = "Decode SpeedStacks StackMat timer signals from an audio input, natively or in the browser"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+documentation.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[lints]
+workspace = true

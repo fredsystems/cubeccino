@@ -1,0 +1,25 @@
+[package]
+name = "xtask"
+description = "Build and CI orchestration for the Cubeccino workspace"
+edition = "2024"
+publish = false
+version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+clap = { workspace = true, features = ["env"] }
+clap-cargo.workspace = true
+clap-verbosity-flag.workspace = true
+color-eyre.workspace = true
+duct.workspace = true
+tracing.workspace = true
+tracing-log.workspace = true
+tracing-subscriber.workspace = true
+
+[lints]
+workspace = true

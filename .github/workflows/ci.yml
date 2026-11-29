@@ -1,0 +1,245 @@
+name: CI
+
+on:
+  pull_request:
+  merge_group:
+
+permissions:
+  contents: read
+  packages: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.head_ref || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  # =====================================================================
+  # Fast-path: skip redundant merge-queue re-checks when the synthetic
+  # commit is directly against main (no other PRs queued ahead).
+  # =====================================================================
+  skip-if-clean:
+    name: Skip if merge_queue produces no diff
+    runs-on: ubuntu-latest
+    outputs:
+      skip: ${{ steps.check.outputs.skip }}
+    if: ${{ always() }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+
+      - name: Merge Queue CI Check Skipper
+        id: merge-queue-ci-skipper
+        uses: ./.github/merge-queue-ci-skipper
+        with:
+          secret: ${{ secrets.GH_ACCESS_TOKEN }}
+
+      - name: Check merge_group synthetic commit
+        id: check
+        run: |
+          # PR mode: never skip
+          if [ "${{ github.event_name }}" != "merge_group" ]; then
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if [ "${{ steps.merge-queue-ci-skipper.outputs.skip-check }}" = "true" ]; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  # Pre-commit hooks plus the per-renderer app lint, inside the flake's lean
+  # `ci` dev shell. The app's desktop renderer links WebKitGTK and the web
+  # renderer needs the pinned wasm-bindgen toolchain, both of which only the
+  # dev shell provides, so `check-app` runs here rather than in the
+  # cross-platform matrix below.
+  build-and-check:
+    runs-on: ubuntu-latest
+    needs: skip-if-clean
+    if: ${{ needs.skip-if-clean.outputs.skip != 'true' }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+
+      - name: Set up Determinate Nix
+        uses: DeterminateSystems/determinate-nix-action@4b040423529d49b1a19ba918742e0aa9aa95031a # v3
+
+      - name: Use Determinate Cache
+        uses: DeterminateSystems/magic-nix-cache-action@84c0677f58dcedf3b91f8223ce36a9ea5b3c84b7 # v15
+        with:
+          use-flakehub: false
+          use-gha-cache: false
+
+      - name: Cache cargo build output
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Run checks in devShell
+        env:
+          # Lets the lychee link check use the GitHub API for github.com links
+          # instead of being rate limited.
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          nix develop .#ci --impure --command bash -e -c '
+            set -euxo pipefail
+            pre-commit run --all-files
+            cargo xtask check-app
+            cargo xtask check-docs
+          '
+
+  coverage:
+    name: Coverage Report
+    runs-on: ubuntu-latest
+    needs: skip-if-clean
+    if: ${{ needs.skip-if-clean.outputs.skip != 'true' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Set up Determinate Nix
+        uses: DeterminateSystems/determinate-nix-action@4b040423529d49b1a19ba918742e0aa9aa95031a # v3
+
+      - name: Use Determinate Cache
+        uses: DeterminateSystems/magic-nix-cache-action@84c0677f58dcedf3b91f8223ce36a9ea5b3c84b7 # v15
+        with:
+          use-flakehub: false
+          use-gha-cache: false
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - run: nix develop .#ci --command cargo xtask coverage
+
+      - uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+        with:
+          token: ${{ secrets.CODECOV_TOKEN }}
+          fail_ci_if_error: false
+
+  # Clippy with `-D warnings` over the library crates on every target OS on
+  # stable, and `cargo check` on the MSRV. Keep the MSRV entry in sync with
+  # `rust-version` in the workspace `Cargo.toml`. Nightly is deliberately
+  # excluded: nightly clippy churns lints that suggest unstable APIs.
+  check:
+    name: Check ${{ matrix.os }} ${{ matrix.toolchain }}
+    needs: skip-if-clean
+    if: ${{ needs.skip-if-clean.outputs.skip != 'true' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest, ubuntu-26.04-arm]
+        toolchain: ["stable", "1.96.0"]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: ${{ matrix.toolchain }}
+          # dtolnay/rust-toolchain omits clippy for pinned-version
+          # toolchains; request it explicitly.
+          components: clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - if: ${{ matrix.toolchain == 'stable' }}
+        run: cargo xtask check
+      - if: ${{ matrix.toolchain != 'stable' }}
+        run: cargo xtask check-msrv
+
+  # Run the test suite natively on every target platform. Windows and macOS
+  # cannot be tested under Nix, so this matrix is their only test gate.
+  test:
+    name: Test ${{ matrix.os }}
+    needs: skip-if-clean
+    if: ${{ needs.skip-if-clean.outputs.skip != 'true' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest, ubuntu-26.04-arm]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: "1.100.0"
+      - uses: taiki-e/install-action@25f51f6b1bf4e18876107cece836f4f77ac17c8c # v2.90.7
+        with:
+          tool: cargo-nextest
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      # The library crates only: the app's renderers need the dev shell's
+      # native libraries (see `build-and-check`).
+      - run: cargo nextest run --workspace --exclude cubeccino --all-features --no-tests warn
+
+  # Dependency audit. Blocks PRs on new RustSec advisories and on cargo-deny
+  # bans, licence, or source violations. The daily `security-audit.yml`
+  # workflow catches advisories published between PRs.
+  deny:
+    name: Dependency audit (cargo-deny)
+    runs-on: ubuntu-latest
+    needs: skip-if-clean
+    if: ${{ needs.skip-if-clean.outputs.skip != 'true' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: "1.100.0"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: taiki-e/install-action@25f51f6b1bf4e18876107cece836f4f77ac17c8c # v2.90.7
+        with:
+          tool: cargo-deny
+      - run: cargo deny --locked check
+
+  ci-success:
+    name: CI Success
+    runs-on: ubuntu-latest
+    needs:
+      - skip-if-clean
+      - build-and-check
+      - coverage
+      - check
+      - test
+      - deny
+    if: always()
+    steps:
+      - name: Verify all jobs succeeded
+        run: |
+          echo "skip-if-clean:   ${{ needs.skip-if-clean.outputs.skip }}"
+          echo "build-and-check: ${{ needs.build-and-check.result }}"
+          echo "coverage:        ${{ needs.coverage.result }}"
+          echo "check:           ${{ needs.check.result }}"
+          echo "test:            ${{ needs.test.result }}"
+          echo "deny:            ${{ needs.deny.result }}"
+
+          # Fast-path: if the merge queue skipper determined no re-check
+          # is needed, all downstream jobs were skipped — that is success.
+          if [[ "${{ needs.skip-if-clean.outputs.skip }}" == "true" ]]; then
+            echo "✅ Merge queue fast-path: checks skipped (already validated on PR)"
+            exit 0
+          fi
+
+          if [[ "${{ needs.build-and-check.result }}" != "success" ]]; then
+            echo "❌ build-and-check failed"
+            exit 1
+          fi
+
+          if [[ "${{ needs.coverage.result }}" != "success" ]]; then
+            echo "❌ coverage failed"
+            exit 1
+          fi
+
+          if [[ "${{ needs.check.result }}" != "success" ]]; then
+            echo "❌ check matrix failed"
+            exit 1
+          fi
+
+          if [[ "${{ needs.test.result }}" != "success" ]]; then
+            echo "❌ test matrix failed"
+            exit 1
+          fi
+
+          if [[ "${{ needs.deny.result }}" != "success" ]]; then
+            echo "❌ deny failed"
+            exit 1
+          fi
+
+          echo "✅ All CI jobs succeeded"

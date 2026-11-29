@@ -1,0 +1,670 @@
+# PLAN_VERSION_010.md — v0.1.0 "First Solve"
+
+> **STATUS: ACTIVATED.** Tasks 1–8 carry full subtask breakdowns written
+> against the scaffold. Re-read the code before each task: if a seam named
+> here has moved, reconcile the plan first (`agents.md`, "Multi-Step Task
+> Protocol").
+
+## Goal
+
+A usable, good-looking timer in the browser and the desktop app, with no
+server yet: generate a scramble for 2x2–7x7, time a solve with the spacebar
+(or a finger), see it in a solve list with penalties, see live statistics
+(single, mo3, ao5, ao12, ao50, ao100), choose which of your cubes you are
+using, and switch catppuccin flavour and accent. Data persists locally in the
+webview's `localStorage`; accounts and server storage arrive in v0.3.0.
+
+## Tasks
+
+| #   | Task                                  | Scope  | Depends on |
+| --- | ------------------------------------- | ------ | ---------- |
+| 1   | Publish and CI bring-up (MAINTAINER)  | Small  | none       |
+| 2   | Core domain types                     | Medium | 1          |
+| 3   | Timer state machine                   | Medium | 2          |
+| 4   | Scramble generation and cube model    | Large  | 2          |
+| 5   | Statistics engine                     | Medium | 2          |
+| 6   | App shell, theming and asset pipeline | Medium | 1          |
+| 7   | Timer screen                          | Large  | 3, 4, 5, 6 |
+| 8   | Cube management                       | Medium | 7          |
+
+## Execution model
+
+- Task 1 is done by the maintainer (it needs GitHub credentials).
+- Task 2 is the foundation: it lands alone, first, because Tasks 3–5 all
+  consume its types.
+- Tasks 3, 4, 5 and 6 are **parallel-safe**: each owns a disjoint crate
+  (`cubeccino-timer`, `cubeccino-scramble`, `cubeccino-stats`, and the app's
+  shell files). The only shared files are the workspace `Cargo.toml` and
+  `Cargo.lock` when a task adds a dependency; the orchestrator resolves
+  those trivially at merge (`parallel-work-isolation`).
+- Task 7 starts when 3–6 have merged. Task 8 follows 7.
+
+## Branches
+
+One branch per task, `task-NN/short-name`, each merged to `main` through a
+PR. Parallel tasks use worktrees at `/home/fred/GitHub/cubeccino-NN`.
+
+## Verification (every implementation subtask)
+
+```bash
+cargo xtask test
+cargo xtask lint-clippy
+```
+
+plus any subtask-specific command. Every subtask's prohibitions include: do
+not touch files outside scope, do not commit, do not update plan documents,
+do not proceed to the next subtask. Every subtask stops by reporting files
+changed and verification results.
+
+---
+
+## Task 1 — Publish and CI bring-up (MAINTAINER)
+
+**Goal.** The scaffold lives at `github.com/fredsystems/cubeccino` with CI
+green and the repository settings freminal uses.
+
+### Subtasks (Task 1)
+
+#### 1.1 — Create the repository and push (MAINTAINER)
+
+`gh repo create fredsystems/cubeccino --private --source . --push` (or
+public). Enable the merge queue and branch protection on `main` requiring
+the `CI Success` check.
+
+#### 1.2 — Secrets and apps (MAINTAINER)
+
+Add `CODECOV_TOKEN`, `GH_ACCESS_TOKEN` (merge-queue skipper) and `PAT`
+(flake updates) as repository secrets. Install the Renovate and Codecov apps
+for the repository.
+
+#### 1.3 — First CI run
+
+Open a trivial PR (for example the README badge row) and confirm every job
+in `.github/workflows/ci.yml` passes. Any failure is fixed in this task
+before Task 2 starts. In particular confirm the `build-and-check` job's
+`nix develop .#ci` shell builds WebKitGTK from the binary cache rather than
+from source.
+
+---
+
+## Task 2 — Core domain types
+
+**Goal.** `cubeccino-core` defines every type v0.1.0 needs, with invariants
+enforced at construction and serde support.
+
+**Design (decided).**
+
+- Module per concept: `time.rs`, `penalty.rs`, `puzzle.rs`, `id.rs`,
+  `timestamp.rs`, `cube.rs`, `session.rs`, `solve.rs`, `text.rs`,
+  `display.rs`. `lib.rs` re-exports the public types.
+- Dependencies: `serde` (derive), `thiserror`, `uuid` (with `serde`).
+  The `id-generation` feature enables `uuid/v7` and the `generate()`
+  constructors; library crates never enable it, the app does. On wasm32 the
+  app enables `uuid/js` for randomness.
+- Errors: one `CoreError` enum in `error.rs` with a variant per invariant.
+
+### Subtasks (Task 2)
+
+#### 2.1 — Solve time and penalty
+
+Scope: `cubeccino-core/Cargo.toml`, `cubeccino-core/src/lib.rs`,
+`cubeccino-core/src/time.rs`, `cubeccino-core/src/penalty.rs`,
+`cubeccino-core/src/error.rs`, workspace `Cargo.toml` (adding `serde`,
+`thiserror`, `uuid`).
+
+What:
+
+- `SolveTime` -- `#[serde(transparent)]` newtype over `u32` milliseconds.
+  `SolveTime::from_millis(u32) -> Result<Self, CoreError>` rejects values
+  above `SolveTime::MAX` (24 hours); `millis(self) -> u32`;
+  `checked_add(self, other) -> Option<Self>`. `Ord`, `Copy`, `Debug`.
+- `Penalty` -- `enum { None, PlusTwo, Dnf }`, default `None`, serde
+  `rename_all = "snake_case"`.
+- `SolveResult` -- `enum { Time(SolveTime), Dnf }`. `Ord` is implemented by
+  hand so that `Dnf` is greater than every `Time` (the worst result).
+- `SolveResult::from_raw(raw: SolveTime, penalty: Penalty) -> Result<Self,
+  CoreError>`: `PlusTwo` adds 2000 ms (overflow is `CoreError`), `Dnf` yields
+  `Dnf`.
+
+Deliverable: the types plus unit tests: ordering puts `Dnf` last; `+2`
+adds exactly 2000 ms; `MAX` boundary accepted and `MAX + 1` rejected; serde
+round-trip of each variant.
+
+Prohibitions: no floats anywhere; no `Display` yet (2.5).
+
+#### 2.2 — Puzzle
+
+Scope: `cubeccino-core/src/puzzle.rs`, `cubeccino-core/src/lib.rs`.
+
+What: `Puzzle` -- `enum { Cube2x2, Cube3x3, Cube4x4, Cube5x5, Cube6x6,
+Cube7x7 }`. `Puzzle::ALL: [Puzzle; 6]`; `layers(self) -> u8` (2..=7);
+`wca_event_id(self) -> &'static str` (`"222"` … `"777"`); serde uses the
+WCA event id as the string form; `FromStr` accepts the same ids;
+`display_name(self) -> &'static str` (`"3x3"`).
+
+Deliverable: tests for the id round-trip of every variant, `layers`, and an
+unknown id rejected with `CoreError::UnknownPuzzle`.
+
+#### 2.3 — Identifiers and timestamps
+
+Scope: `cubeccino-core/Cargo.toml`, `cubeccino-core/src/id.rs`,
+`cubeccino-core/src/timestamp.rs`, `cubeccino-core/src/lib.rs`.
+
+What:
+
+- `SolveId`, `CubeId`, `SessionId`, `UserId`: `#[serde(transparent)]`
+  newtypes over `uuid::Uuid`, generated by one private macro so they cannot
+  drift. Each has `from_uuid`, `as_uuid`, `Display` (hyphenated), `FromStr`.
+  Under the `id-generation` feature each also has `generate() -> Self` using
+  `Uuid::now_v7()`.
+- `UtcMillis` -- `#[serde(transparent)]` newtype over `i64` milliseconds
+  since the Unix epoch. `from_millis`, `millis`. No clock access: callers
+  supply the value.
+
+Deliverable: tests for Display/FromStr round-trip, a distinct type per id
+(a compile-fail is not needed; a doc comment states it), and under
+`--features id-generation` that two generated ids are distinct and ordered
+by creation.
+
+#### 2.4 — Validated text, cube, session and solve
+
+Scope: `cubeccino-core/src/text.rs`, `cubeccino-core/src/cube.rs`,
+`cubeccino-core/src/session.rs`, `cubeccino-core/src/solve.rs`,
+`cubeccino-core/src/lib.rs`, `cubeccino-core/src/error.rs`.
+
+What:
+
+- `text.rs`: `BoundedText<const MAX: usize>` -- trimmed, non-empty, at most
+  `MAX` characters (`chars().count()`), with `new(&str) -> Result<Self,
+  CoreError>` and `as_str`. Aliases: `CubeName = BoundedText<64>`,
+  `SessionName = BoundedText<64>`, `Comment = BoundedText<500>`,
+  `ScrambleText = BoundedText<2000>`.
+- `cube.rs`: `Cube { id: CubeId, puzzle: Puzzle, name: CubeName, brand:
+  Option<CubeName>, notes: Option<Comment>, status: CubeStatus }` with
+  `CubeStatus { Active, Retired }`.
+- `session.rs`: `Session { id: SessionId, puzzle: Puzzle, name:
+  SessionName, created_at: UtcMillis }`.
+- `solve.rs`: `TimingSource { Keyboard, Touch, Stackmat }`;
+  `Solve { id, session_id, puzzle, cube_id: Option<CubeId>, scramble:
+  ScrambleText, raw_time: SolveTime, penalty: Penalty, timing_source,
+  recorded_at: UtcMillis, comment: Option<Comment> }` with
+  `result(&self) -> Result<SolveResult, CoreError>`.
+
+All derive `Clone`, `Debug`, `PartialEq`, `Serialize`, `Deserialize`.
+Deserialising a `BoundedText` re-validates (serde `try_from = "String"`).
+
+Deliverable: tests for trimming, empty and over-length rejection (including
+a multi-byte character count), deserialisation rejecting invalid text, and
+`Solve::result` with each penalty.
+
+#### 2.5 — Time display
+
+Scope: `cubeccino-core/src/display.rs`, `cubeccino-core/src/lib.rs`.
+
+What: `Precision { Hundredths, Thousandths }`;
+`format_result(result: SolveResult, precision: Precision) -> String`.
+Formats `DNF`, `S.ss`, `M:SS.ss` (and `.sss`), truncating -- not rounding --
+to the precision, citing the WCA Regulation on truncating single results
+(look up and cite the current number). `format_average(millis: u64,
+precision) -> String` rounds to the nearest hundredth for averages per the
+corresponding regulation (cite it). Load `cubeccino-wca-rules`.
+
+Deliverable: boundary tests (59.999 s, 60.000 s, 9:59.99, truncation of
+x.xx9, average rounding at .xx5).
+
+---
+
+## Task 3 — Timer state machine
+
+**Goal.** `cubeccino-timer` implements the hold/release/tap model with
+optional WCA inspection, deterministic and fully unit-tested. Load
+`cubeccino-timer-input` and `cubeccino-wca-rules`.
+
+**Design (decided).**
+
+- `Instant`-free: inputs carry `MonotonicMillis(u64)`, a newtype defined in
+  this crate.
+- `TimerConfig { hold_threshold_ms: u32 (default 300), inspection:
+  InspectionMode }` with `InspectionMode { Off, Wca }`.
+- `TimerInput { Press, Release, Cancel }` -- `Cancel` is Escape.
+- `TimerPhase` (public, for display): `Idle`, `Inspecting`, `Holding`,
+  `Ready`, `Running`, `Stopped`.
+- `Timer::new(config)`, `Timer::handle(&mut self, input: TimerInput, at:
+  MonotonicMillis) -> Option<TimerEvent>`, `Timer::view(&self, now:
+  MonotonicMillis) -> TimerView`.
+- `TimerEvent { InspectionStarted, SolveStarted, SolveFinished { raw_time:
+  SolveTime, penalty: Penalty }, Discarded }`.
+- `TimerView { phase: TimerPhase, elapsed: Option<SolveTime>,
+  inspection: Option<InspectionView> }`,
+  `InspectionView { remaining_ms: i64, warning: InspectionWarning,
+  pending_penalty: Penalty }`,
+  `InspectionWarning { None, EightSeconds, TwelveSeconds }`.
+
+### Subtasks (Task 3)
+
+#### 3.1 — Types and the no-inspection flow
+
+Scope: `cubeccino-timer/Cargo.toml`, `cubeccino-timer/src/lib.rs`,
+`cubeccino-timer/src/config.rs`, `cubeccino-timer/src/input.rs`,
+`cubeccino-timer/src/machine.rs`, `cubeccino-timer/src/view.rs`.
+
+What: all types above; the `InspectionMode::Off` flow: Press in `Idle` ->
+`Holding`; Release before the threshold -> `Idle` (no event); `view` reports
+`Ready` once `now - press >= threshold` while held; Release when ready ->
+`Running` + `SolveStarted`; Press while running -> `Stopped` +
+`SolveFinished` (raw time = press time - start time); Release in `Stopped`
+-> `Idle`; Cancel while running -> `Idle` + `Discarded`.
+
+Deliverable: unit tests for every transition, including release at exactly
+the threshold (ready), 1 ms before (idle), and that the stop is measured at
+press, not release.
+
+#### 3.2 — WCA inspection
+
+Scope: `cubeccino-timer/src/machine.rs`, `cubeccino-timer/src/inspection.rs`,
+`cubeccino-timer/src/view.rs`.
+
+What: with `InspectionMode::Wca`, Press+Release in `Idle` ->
+`Inspecting` + `InspectionStarted`; the hold/ready/release sequence happens
+during inspection; the penalty is decided at solve start from the time
+since inspection started: none up to the +2 threshold, `PlusTwo` up to the
+DNF threshold, `Dnf` beyond. The thresholds (15 s and 17 s) and warnings (8 s,
+12 s) are cited from the current WCA Regulations in doc comments.
+`SolveFinished.penalty` carries the inspection penalty; a DNF inspection still
+records the raw time.
+
+Deliverable: boundary tests at 8 000, 12 000, 15 000, 15 001, 17 000 and
+17 001 ms (exact boundary semantics per the regulation text), and a test
+that `Cancel` during inspection returns to `Idle`.
+
+#### 3.3 — Property tests
+
+Scope: `cubeccino-timer/Cargo.toml`, `cubeccino-timer/tests/properties.rs`,
+workspace `Cargo.toml` (adding `proptest`).
+
+What: proptest over random input sequences with non-decreasing timestamps:
+the machine never panics; `SolveFinished` is emitted only after
+`SolveStarted`; every `raw_time` equals the stop press minus the start
+release.
+
+---
+
+## Task 4 — Scramble generation and cube model
+
+**Goal.** `cubeccino-scramble` generates scrambles for 2x2–7x7 and simulates
+the cube so the UI can draw the scrambled state.
+
+**Design (decided).**
+
+- `notation.rs`: `Face { U, D, L, R, F, B }`, `Amount { Clockwise, Double,
+  CounterClockwise }`, `Move { face: Face, depth: u8 /* 1 = outer layer */,
+  amount: Amount }`, `Algorithm(Vec<Move>)`. Parsing and `Display` use WCA
+  notation: `R`, `R'`, `R2`, `Rw` (depth 2), `3Rw` (depth 3).
+- `cube.rs`: `CubeState { layers: u8, facelets: Vec<Color> }` with
+  `Color { White, Yellow, Green, Blue, Red, Orange }` in standard orientation
+  (white U, green F). `CubeState::solved(layers)`, `apply(&mut self, &Move)`,
+  `apply_all`, `is_solved`, `face(Face) -> &[Color]` row-major as seen from
+  outside.
+- `random_move.rs`: random-move generator taking `&mut impl rand::Rng`.
+- Generated scrambles are returned as `Scramble { puzzle: Puzzle,
+  algorithm: Algorithm }` with `to_text() -> ScrambleText`.
+
+### Subtasks (Task 4)
+
+#### 4.1 — Spike: twsearch on wasm32 (READ-ONLY)
+
+Scope: a throwaway crate under `/tmp/opencode/` (nothing in the repository).
+
+Deliverable, a report answering: does `twsearch` 0.10 compile for
+`wasm32-unknown-unknown` (and with which features); the release wasm size
+added by `random_scramble_for_event` for 2x2, 3x3 and 4x4; first-call and
+steady-state generation time for each in a browser and natively; whether it
+exposes seeded generation (`derive_scramble_for_event_seeded`) usable for
+golden tests. The orchestrator decides from this report whether 4.6 goes
+ahead and records the decision here.
+
+#### 4.2 — Notation
+
+Scope: `cubeccino-scramble/Cargo.toml`, `cubeccino-scramble/src/lib.rs`,
+`cubeccino-scramble/src/notation.rs`, `cubeccino-scramble/src/error.rs`.
+
+What: the notation types; `FromStr` for `Move` and `Algorithm`
+(whitespace-separated); `Display`; `Move::inverse`; `Algorithm::inverse`.
+Depth above the puzzle's half-size is rejected by a separate
+`Algorithm::validate_for(layers: u8)`.
+
+Deliverable: round-trip tests for every face, amount and depth form;
+rejection tests (`R3`, `Rw'2`, empty tokens); inverse-of-inverse identity.
+
+#### 4.3 — Facelet model
+
+Scope: `cubeccino-scramble/src/cube.rs`, `cubeccino-scramble/src/lib.rs`.
+
+What: `CubeState` as designed; layer turns implemented generically for any
+`layers` in 2..=7 (outer-face rotation plus the strip cycle for each turned
+layer).
+
+Deliverable: for every size, every move applied four times is the identity;
+`(R U R' U')` six times is the identity on 3x3–7x7; a scramble followed by
+its inverse is solved; one golden test per size comparing the U face after a
+fixed algorithm to hand-verified colours.
+
+#### 4.4 — Random-move generator
+
+Scope: `cubeccino-scramble/Cargo.toml`, `cubeccino-scramble/src/random_move.rs`,
+`cubeccino-scramble/src/lib.rs`, workspace `Cargo.toml` (adding `rand` with
+`default-features = false` and `rand_chacha` as a dev-dependency).
+
+What: `random_move_scramble(puzzle, rng) -> Scramble`. Lengths: 2x2 11,
+3x3 25, 4x4 40, 5x5 60, 6x6 80, 7x7 100. Allowed depths: 1 on 2x2/3x3,
+1–2 on 4x4/5x5, 1–3 on 6x6/7x7. Constraint: within a run of consecutive
+moves on the same axis, no (face, depth) pair repeats -- this removes
+cancellations and redundant commuting sequences. Amounts uniform.
+
+Deliverable: tests with a seeded `ChaCha8Rng`: exact length per puzzle;
+no axis-run repeats over 10 000 generated scrambles; every move passes
+`validate_for`; a golden scramble per puzzle for a fixed seed.
+
+#### 4.5 — Puzzle-level API
+
+Scope: `cubeccino-scramble/src/lib.rs`, `cubeccino-scramble/src/generator.rs`.
+
+What: `ScrambleKind { RandomMove, RandomState }`;
+`generate(puzzle, kind, rng) -> Result<Scramble, ScrambleError>` where
+`RandomState` returns `ScrambleError::Unsupported` until 4.6 lands;
+`preview(&Scramble) -> CubeState` (solved state with the scramble applied).
+
+Deliverable: tests for dispatch and `preview` of a known scramble.
+
+#### 4.6 — Random-state 2x2/3x3/4x4 via twsearch (conditional on 4.1)
+
+Withdrawn or rewritten by the orchestrator from the 4.1 findings. If it goes
+ahead: `RandomState` for 2x2, 3x3 and 4x4 delegates to twsearch behind a
+`random-state` cargo feature (default on), with the deny.toml MPL-2.0 entry
+comment updated. If it does not, it is rescheduled to v0.4.0 with the reason
+recorded here.
+
+#### 4.7 — Benchmark
+
+Scope: `cubeccino-scramble/Cargo.toml`, `cubeccino-scramble/benches/generate.rs`,
+workspace `Cargo.toml` (adding `criterion`).
+
+What: Criterion benchmarks for `generate` per puzzle and kind, and `preview`
+for 7x7. Record the baseline numbers in this plan section (the
+`performance-benchmarks` procedure).
+
+---
+
+## Task 5 — Statistics engine
+
+**Goal.** `cubeccino-stats` computes every statistic the timer screen shows,
+exactly. Load `cubeccino-wca-rules`.
+
+**Design (decided).**
+
+- Functions take `&[SolveResult]` in chronological order (oldest first), so
+  the crate does not depend on how solves are stored.
+- `Average` results are `AverageResult { Millis(u64), Dnf }`, kept in exact
+  integer milliseconds (sum / count with the remainder carried for
+  rounding at display through `cubeccino-core::format_average`).
+- Trimming: `trim_count(n) = ceil(n * 5 / 100)` per side for `n >= 12`; for
+  `n = 5` it is 1; `n < 5` is not an average (means only). Documented as the
+  community convention, not a WCA rule, except ao5 (cite the regulation).
+
+### Subtasks (Task 5)
+
+#### 5.1 — Single, mean and average
+
+Scope: `cubeccino-stats/Cargo.toml`, `cubeccino-stats/src/lib.rs`,
+`cubeccino-stats/src/basic.rs`, `cubeccino-stats/src/average.rs`.
+
+What: `best_single`, `worst_single`, `mean_of(results)` (any DNF -> DNF),
+`average_of(results)` with trimming and DNF rules (DNFs beyond the trimmed
+worst count make the average DNF), `trim_count(n)`.
+
+Deliverable: tests: ao5 with zero, one and two DNFs; ao12 with one and two
+DNFs; mo3 with a DNF; trim counts for 5, 12, 50, 100, 1000; ties.
+
+#### 5.2 — Rolling statistics
+
+Scope: `cubeccino-stats/src/rolling.rs`, `cubeccino-stats/src/lib.rs`.
+
+What: `current_average(results, n)` (the last `n`), `best_average(results,
+n)` (minimum over every window, returning the window's end index), and
+`rolling_averages(results, n) -> Vec<Option<AverageResult>>` for charts.
+Best-average uses a sliding window with an order-statistics structure, not a
+re-sort per window.
+
+Deliverable: tests against a brute-force reference implementation in the
+test module (proptest over random result lists), and a Criterion benchmark
+for `best_average(10_000 results, 100)` with the baseline recorded here.
+
+#### 5.3 — Session summary
+
+Scope: `cubeccino-stats/src/summary.rs`, `cubeccino-stats/src/lib.rs`.
+
+What: `SessionSummary { count, dnf_count, best_single, mean, current:
+[Option<AverageResult>; 5], best: [Option<(AverageResult, usize)>; 5] }`
+for window sizes `[3 (mean), 5, 12, 50, 100]`, computed by
+`summarize(results)`. Window sizes are a `const SUMMARY_WINDOWS`.
+
+Deliverable: a test on a fixed 120-result fixture comparing every field to
+hand-computed values.
+
+---
+
+## Task 6 — App shell, theming and asset pipeline
+
+**Goal.** The app has its final layout skeleton, compiled Tailwind, and a
+working flavour/accent switcher on web and desktop. Load
+`cubeccino-theming`.
+
+**Design (decided).**
+
+- Module layout under `cubeccino/src/`: `main.rs` (launch only), `app.rs`
+  (root component, context providers), `theme/` (`mod.rs`: `Flavor`,
+  `Accent`, `ThemeSettings`; `apply.rs`: writes `data-flavor` /
+  `data-accent` through `document::eval`), `layout/` (`mod.rs`, `header.rs`,
+  `sidebar.rs`), `storage.rs` (local persistence, 6.3).
+- `Flavor { Latte, Frappe, Macchiato, Mocha }`, `Accent` with the 14
+  catppuccin accents; default `Mocha` / `Mauve`.
+
+### Subtasks (Task 6)
+
+#### 6.1 — Stylesheet in the build
+
+Scope: `xtask/src/main.rs`, `cubeccino/src/main.rs`, `cubeccino/assets/`
+(new directory, `.gitkeep` only), `.gitignore`.
+
+What: the app loads the compiled stylesheet with
+`const MAIN_CSS: Asset = asset!("/assets/main.css")` and
+`document::Stylesheet { href: MAIN_CSS }`. Because `asset!` fails to compile
+when the file is missing, every xtask path that builds or lints the app
+(`check_app`, the app pass of `test_libs` and `test_docs`, and a new
+`serve` subcommand that runs `css --watch` alongside `dx serve`) first runs
+`css(CssMode::Once, CssOutput::Readable)` when `cubeccino/assets/main.css`
+does not exist. Add a unit test for the "needs CSS" predicate.
+
+Deliverable: `cargo xtask check-app` passes from a clean checkout; `dx
+serve --package cubeccino --platform web` shows the page styled in mocha.
+
+#### 6.2 — Theme types and switching
+
+Scope: `cubeccino/Cargo.toml`, `cubeccino/src/main.rs`, `cubeccino/src/app.rs`,
+`cubeccino/src/theme/mod.rs`, `cubeccino/src/theme/apply.rs`.
+
+What: the theme types with `serde` (lower-case names matching the
+`data-*` values) and `ALL` constants; a `ThemeSettings` signal in context;
+`apply_theme(settings)` sets both attributes on `document.documentElement`.
+
+Deliverable: unit tests that every `Flavor`/`Accent` serialises to exactly
+the attribute value present in `styles/catppuccin.css` (the test reads the
+CSS file and checks each selector exists).
+
+#### 6.3 — Local persistence
+
+Scope: `cubeccino/src/storage.rs`, `cubeccino/src/app.rs`, `cubeccino/Cargo.toml`.
+
+What: `LocalStore` with `load<T: DeserializeOwned>(key) -> Option<T>` and
+`save<T: Serialize>(key, &T)`, implemented over `localStorage` through
+`document::eval` (works in the browser and in the desktop webview). Keys are
+namespaced `cubeccino.v1.<name>`. Corrupt or unparsable values are logged
+and treated as absent, never a panic. Theme settings persist through it.
+
+Deliverable: unit tests for key namespacing and the corrupt-value path (the
+eval boundary is wrapped behind a small trait so tests use an in-memory
+implementation).
+
+#### 6.4 — Layout skeleton
+
+Scope: `cubeccino/src/app.rs`, `cubeccino/src/layout/mod.rs`,
+`cubeccino/src/layout/header.rs`, `cubeccino/src/layout/sidebar.rs`.
+
+What: a responsive layout: header (app name, puzzle selector placeholder,
+theme menu with flavour and accent pickers), main timer area, and a sidebar
+(solve list and statistics placeholders) that becomes a bottom sheet under
+the `md` breakpoint. Only catppuccin tokens.
+
+Deliverable: `dx serve` renders the layout at desktop and phone widths;
+screenshots attached to the PR for maintainer review (MAINTAINER sign-off on
+the look before Task 7).
+
+---
+
+## Task 7 — Timer screen
+
+**Goal.** The full solve loop: scramble, time, record, list, statistics.
+
+**Design (decided).**
+
+- `cubeccino/src/timer/`: `input.rs` (JS listener shim and the
+  `use_timer_input` hook), `display.rs` (big time display), `controller.rs`
+  (owns the `cubeccino_timer::Timer`, maps events to solves).
+- `cubeccino/src/scramble/`: `bar.rs` (scramble text, next/regenerate),
+  `preview.rs` (SVG net from `CubeState`).
+- `cubeccino/src/solves/`: `store.rs` (`SolveLog` signal: sessions and
+  solves, persisted through `LocalStore`), `list.rs`, `detail.rs`
+  (penalty toggle, comment, delete), `stats_panel.rs`.
+- One JS module `cubeccino/assets/timer_input.js` installs `keydown`/`keyup`
+  (Space, Escape) and `pointerdown`/`pointerup` on `[data-timer-surface]`
+  listeners, stamps `performance.now()` inside each listener, filters
+  `repeat` and focused form fields, and forwards
+  `{kind, source, t}` through `dioxus.send`.
+
+### Subtasks (Task 7)
+
+#### 7.1 — Input shim and hook
+
+Scope: `cubeccino/assets/timer_input.js`, `cubeccino/src/timer/mod.rs`,
+`cubeccino/src/timer/input.rs`.
+
+What: the shim and `use_timer_input() -> ReadSignal<Option<RawTimerInput>>`
+with `RawTimerInput { kind: TimerInput, source: TimingSource, at:
+MonotonicMillis }`. Rules from `cubeccino-timer-input`.
+
+Deliverable: unit tests for the Rust-side message parsing (unknown kinds
+rejected); a manual test checklist in the PR (spacebar in a text field does
+nothing; key repeat ignored; touch works in the browser's device emulation).
+
+#### 7.2 — Timer controller and display
+
+Scope: `cubeccino/src/timer/controller.rs`, `cubeccino/src/timer/display.rs`,
+`cubeccino/src/app.rs`.
+
+What: the controller feeds raw inputs to `Timer::handle`, drives
+`Timer::view` from a `requestAnimationFrame`-paced tick while running or
+inspecting, and on `SolveFinished` builds a `Solve` (generated `SolveId`,
+current scramble, puzzle, session, selected cube, `UtcMillis` from
+`Date.now()`) and hands it to the solve log. The display uses the semantic
+timer colours and shows a text label for holding/ready (not colour alone).
+
+Deliverable: unit tests for the event-to-solve mapping with a fake clock.
+
+#### 7.3 — Scramble bar and preview
+
+Scope: `cubeccino/src/scramble/mod.rs`, `cubeccino/src/scramble/bar.rs`,
+`cubeccino/src/scramble/preview.rs`, `cubeccino/styles/main.css` (sticker
+tokens only).
+
+What: the bar shows the current scramble for the selected puzzle (monospace,
+wrapped), regenerates after each solve and on demand; the preview draws the
+unfolded net as SVG with sticker colours from new semantic tokens
+(`--color-sticker-*`). Random-state is used when available for the puzzle,
+random-move otherwise.
+
+Deliverable: a unit test that the SVG for a solved 3x3 contains 54 stickers
+with the six expected token classes.
+
+#### 7.4 — Solve log, list and detail
+
+Scope: `cubeccino/src/solves/mod.rs`, `cubeccino/src/solves/store.rs`,
+`cubeccino/src/solves/list.rs`, `cubeccino/src/solves/detail.rs`.
+
+What: `SolveLog` holds sessions (one default session per puzzle, created on
+demand) and their solves, persisted under `cubeccino.v1.solves`; newest-first
+list with index, time (penalty applied, `+2` / `DNF` badges) and per-row
+ao5/ao12; a detail dialog to set the penalty, edit the comment, copy the
+scramble, and delete (with undo toast).
+
+Deliverable: unit tests for `SolveLog` mutations and persistence round-trip.
+
+#### 7.5 — Statistics panel and puzzle selector
+
+Scope: `cubeccino/src/solves/stats_panel.rs`, `cubeccino/src/layout/header.rs`.
+
+What: the panel shows `SessionSummary` (current and best for each window,
+count, mean); clicking a statistic highlights its solves in the list. The
+header's puzzle selector switches the active puzzle (and therefore session,
+scramble and stats).
+
+Deliverable: the panel matches a hand-checked session in a manual test
+recorded in the PR.
+
+#### 7.6 — Settings: inspection and hold threshold
+
+Scope: `cubeccino/src/settings.rs`, `cubeccino/src/layout/header.rs`,
+`cubeccino/src/timer/controller.rs`.
+
+What: a settings dialog for inspection (off / WCA), hold threshold
+(0–1000 ms, step 50) and time precision; persisted through `LocalStore` and
+applied to the controller's `TimerConfig`.
+
+---
+
+## Task 8 — Cube management
+
+**Goal.** Users record which physical cube they are using; every solve
+carries its cube.
+
+### Subtasks (Task 8)
+
+#### 8.1 — Cube store
+
+Scope: `cubeccino/src/cubes/mod.rs`, `cubeccino/src/cubes/store.rs`.
+
+What: `CubeStore` signal persisted under `cubeccino.v1.cubes`, with add,
+edit, retire/reactivate, and "selected cube per puzzle".
+
+Deliverable: unit tests for mutations, per-puzzle selection, and that
+retiring the selected cube clears the selection.
+
+#### 8.2 — Cube management page and picker
+
+Scope: `cubeccino/src/cubes/page.rs`, `cubeccino/src/cubes/picker.rs`,
+`cubeccino/src/app.rs` (route), `cubeccino/src/layout/header.rs`.
+
+What: a `/cubes` route listing cubes grouped by puzzle, with a form (name,
+brand, notes); a cube picker next to the puzzle selector on the timer screen;
+the controller stamps the selected cube onto each new solve; the solve
+detail dialog can change a solve's cube.
+
+Deliverable: manual test checklist in the PR.
+
+#### 8.3 — Per-cube statistics in the panel
+
+Scope: `cubeccino/src/solves/stats_panel.rs`.
+
+What: a filter in the statistics panel: all cubes, or one cube; the summary
+is computed over the filtered results.
+
+Deliverable: unit test for the filtering function.

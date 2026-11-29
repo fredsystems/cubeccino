@@ -1,0 +1,6 @@
+# Auto detect text files and perform LF normalization
+* text=auto
+
+# StackMat audio captures are exact sample streams -- never normalise them.
+*.wav binary
+cubeccino-stackmat/tests/fixtures/** binary

@@ -1,0 +1,9 @@
+[application]
+name = "cubeccino"
+
+[web.app]
+title = "Cubeccino"
+
+[bundle]
+identifier = "io.github.fredsystems.cubeccino"
+publisher = "Fred Clausen"
