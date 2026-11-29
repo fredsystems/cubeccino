@@ -98,14 +98,17 @@ pub fn Sidebar() -> Element {
                 class: "flex flex-col gap-6 p-4 {state().content_visibility_class()}",
                 section {
                     h2 { class: "mb-2 text-lg font-semibold", "Solves" }
-                    p { class: "text-subtext0", "No solves yet." }
+                    p { class: "text-subtext1", "No solves yet." }
                 }
                 section {
                     h2 { class: "mb-2 text-lg font-semibold", "Statistics" }
                     dl { class: "grid grid-cols-2 gap-x-4 gap-y-1",
                         for label in STATISTIC_LABELS {
                             dt { key: "{label}", class: "text-subtext1", "{label}" }
-                            dd { class: "text-right font-mono tabular-nums text-text", "-" }
+                            dd { class: "text-right font-mono tabular-nums text-text",
+                                span { aria_hidden: "true", "—" }
+                                span { class: "sr-only", "no value" }
+                            }
                         }
                     }
                 }

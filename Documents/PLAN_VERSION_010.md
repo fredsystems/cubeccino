@@ -1002,6 +1002,9 @@ Verification: the contrast test; `cargo xtask test`, `lint-clippy`.
 
 Scheduling: Task 6, after the final review, before the report.
 
+**Done (2026-11-29).** AA-passing pairs guarded by a four-flavour contrast test; native
+radio inputs with a check glyph; no shadow; puzzle select focus ring; spoken "no value".
+
 #### 6.C5 — xtask paths relative to the current directory
 
 Surface point: final Task 6 review of 6.1. `ensure_css`, `css` and `serve`

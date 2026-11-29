@@ -210,10 +210,29 @@ mod tests {
 
     #[test]
     fn labels_are_the_display_names() {
-        assert_eq!(Flavor::Frappe.label(), "Frappé");
-        assert_eq!(Flavor::Latte.label(), "Latte");
-        assert_eq!(Accent::Rosewater.label(), "Rosewater");
-        assert_eq!(Accent::Lavender.label(), "Lavender");
+        assert_eq!(
+            Flavor::ALL.map(Flavor::label),
+            ["Latte", "Frappé", "Macchiato", "Mocha"]
+        );
+        assert_eq!(
+            Accent::ALL.map(Accent::label),
+            [
+                "Rosewater",
+                "Flamingo",
+                "Pink",
+                "Mauve",
+                "Red",
+                "Maroon",
+                "Peach",
+                "Yellow",
+                "Green",
+                "Teal",
+                "Sky",
+                "Sapphire",
+                "Blue",
+                "Lavender",
+            ]
+        );
     }
 
     #[test]

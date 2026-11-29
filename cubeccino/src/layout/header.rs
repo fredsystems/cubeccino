@@ -20,16 +20,31 @@ const THEME_PANEL_ID: &str = "theme-menu-panel";
 /// Classes for the theme menu's panel, positioned below its toggle button.
 ///
 /// `z-30` puts it above the dismiss layer (`z-20`) and the bottom sheet
-/// (`z-10`).
-const THEME_PANEL_CLASS: &str = "absolute right-0 top-full z-30 mt-2 flex w-72 flex-col gap-3 \
-                                 rounded border border-overlay0 bg-surface0 p-3 shadow";
+/// (`z-10`). The display class comes from
+/// [`ThemeMenuState::panel_visibility_class`], so it is not set here.
+const THEME_PANEL_CLASS: &str = "absolute right-0 top-full z-30 mt-2 w-72 flex-col gap-3 \
+                                 rounded border border-overlay0 bg-surface0 p-3";
 
 /// Classes for the transparent layer behind the open panel that closes it
 /// when the user clicks anywhere outside it. It carries no colour.
 const DISMISS_LAYER_CLASS: &str = "fixed inset-0 z-20";
 
+/// The shared `name` of the flavour radio inputs, which makes them one group.
+const FLAVOR_RADIO_NAME: &str = "theme-flavor";
+
+/// The shared `name` of the accent radio inputs, which makes them one group.
+const ACCENT_RADIO_NAME: &str = "theme-accent";
+
 /// Classes for the legend naming a group of theme controls.
-const LEGEND_CLASS: &str = "mb-1 text-sm text-subtext1";
+const LEGEND_CLASS: &str = "mb-1 text-sm text-text";
+
+/// The keyboard focus ring for a label whose visually hidden radio input
+/// holds the focus.
+///
+/// It is [`FOCUS_RING`] expressed with `has-focus-visible:` so the ring is
+/// drawn on the visible label when its input is focused from the keyboard.
+/// The literal classes live here so Tailwind's source scanner emits them.
+const FOCUS_RING_WITHIN: &str = "has-focus-visible:outline-2 has-focus-visible:outline-offset-2 has-focus-visible:outline-accent";
 
 /// Whether the theme menu's panel is showing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -98,12 +113,12 @@ const fn accent_swatch_class(accent: Accent) -> &'static str {
 pub fn Header() -> Element {
     rsx! {
         header { class: "flex items-center gap-4 border-b border-surface0 bg-mantle px-4 py-2",
-            h1 { class: "text-lg font-semibold text-accent", "Cubeccino" }
+            h1 { class: "border-b-2 border-accent text-lg font-semibold text-text", "Cubeccino" }
             // Only 3x3x3 exists until puzzle switching is built.
             select {
                 aria_label: "Puzzle",
                 disabled: true,
-                class: "rounded border border-overlay0 bg-surface0 px-2 py-1 text-subtext1 disabled:cursor-not-allowed",
+                class: "rounded border border-overlay0 bg-mantle px-2 py-1 text-subtext1 disabled:cursor-not-allowed {FOCUS_RING}",
                 option { value: "3x3x3", "3x3x3" }
             }
             ThemeMenu {}
@@ -132,7 +147,7 @@ fn ThemeMenu() -> Element {
             },
             button {
                 r#type: "button",
-                class: "rounded bg-surface0 px-3 py-1 text-text hover:bg-surface1 {FOCUS_RING}",
+                class: "rounded border border-overlay0 bg-base px-3 py-1 text-text hover:bg-crust {FOCUS_RING}",
                 aria_expanded: state().aria_expanded(),
                 aria_controls: THEME_PANEL_ID,
                 onmounted: move |event| toggle_button.set(Some(event.data())),
@@ -149,7 +164,7 @@ fn ThemeMenu() -> Element {
             div {
                 id: THEME_PANEL_ID,
                 class: "{THEME_PANEL_CLASS} {state().panel_visibility_class()}",
-                FlavourPicker {}
+                FlavorPicker {}
                 AccentPicker {}
             }
         }
@@ -171,9 +186,16 @@ fn focus_element(element: Option<Rc<MountedData>>) {
     });
 }
 
-/// The group of buttons that picks the flavour.
+/// The group of radio inputs that picks the flavour.
+///
+/// Native radio inputs give arrow-key navigation and a single tab stop. Each
+/// input is visually hidden inside a label that is styled from the input's
+/// state. The selected flavour is marked with a check glyph as well as the
+/// accent border, so it is not conveyed by colour alone. The glyph is always
+/// rendered, and only hidden when unselected, so selecting never reflows the
+/// row.
 #[component]
-fn FlavourPicker() -> Element {
+fn FlavorPicker() -> Element {
     let mut theme = use_context::<Signal<ThemeSettings>>();
     let current = theme().flavor;
 
@@ -182,16 +204,18 @@ fn FlavourPicker() -> Element {
             legend { class: LEGEND_CLASS, "Flavour" }
             div { class: "flex flex-wrap gap-2",
                 for flavor in Flavor::ALL {
-                    button {
+                    label {
                         key: "{flavor.attribute_value()}",
-                        r#type: "button",
-                        aria_pressed: if flavor == current { "true" } else { "false" },
-                        class: if flavor == current {
-                            "rounded bg-accent px-2 py-1 text-sm text-base {FOCUS_RING}"
-                        } else {
-                            "rounded bg-surface1 px-2 py-1 text-sm text-text hover:bg-surface2 {FOCUS_RING}"
-                        },
-                        onclick: move |_| theme.write().flavor = flavor,
+                        class: "relative inline-flex cursor-pointer items-center gap-1 rounded border border-overlay0 bg-base px-2 py-1 text-sm text-text hover:bg-mantle has-checked:border-accent has-checked:ring-2 has-checked:ring-accent {FOCUS_RING_WITHIN}",
+                        input {
+                            r#type: "radio",
+                            name: FLAVOR_RADIO_NAME,
+                            value: flavor.attribute_value(),
+                            checked: flavor == current,
+                            class: "peer sr-only",
+                            onchange: move |_| theme.write().flavor = flavor,
+                        }
+                        span { aria_hidden: "true", class: "invisible peer-checked:visible", "✓" }
                         "{flavor.label()}"
                     }
                 }
@@ -200,7 +224,10 @@ fn FlavourPicker() -> Element {
     }
 }
 
-/// The grid of swatches that picks the accent.
+/// The group of swatch radio inputs that picks the accent.
+///
+/// As with the flavour picker, each swatch is a label around a visually
+/// hidden native radio input, which is named by its `aria-label`.
 #[component]
 fn AccentPicker() -> Element {
     let mut theme = use_context::<Signal<ThemeSettings>>();
@@ -211,18 +238,19 @@ fn AccentPicker() -> Element {
             legend { class: LEGEND_CLASS, "Accent" }
             div { class: "grid grid-cols-7 gap-2 p-1",
                 for accent in Accent::ALL {
-                    button {
+                    label {
                         key: "{accent.attribute_value()}",
-                        r#type: "button",
-                        aria_label: accent.label(),
                         title: accent.label(),
-                        aria_pressed: if accent == current { "true" } else { "false" },
-                        class: if accent == current {
-                            "size-7 rounded-full {accent_swatch_class(accent)} ring-2 ring-text ring-offset-2 ring-offset-surface0 {FOCUS_RING}"
-                        } else {
-                            "size-7 rounded-full {accent_swatch_class(accent)} {FOCUS_RING}"
-                        },
-                        onclick: move |_| theme.write().accent = accent,
+                        class: "relative size-7 cursor-pointer rounded-full {accent_swatch_class(accent)} has-checked:ring-2 has-checked:ring-text has-checked:ring-offset-2 has-checked:ring-offset-surface0 {FOCUS_RING_WITHIN}",
+                        input {
+                            r#type: "radio",
+                            name: ACCENT_RADIO_NAME,
+                            value: accent.attribute_value(),
+                            aria_label: accent.label(),
+                            checked: accent == current,
+                            class: "sr-only",
+                            onchange: move |_| theme.write().accent = accent,
+                        }
                     }
                 }
             }
