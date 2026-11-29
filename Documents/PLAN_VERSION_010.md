@@ -548,6 +548,29 @@ exposes seeded generation (`derive_scramble_for_event_seeded`) usable for
 golden tests. The orchestrator decides from this report whether 4.6 goes
 ahead and records the decision here.
 
+**Done (2026-11-29).** Findings (twsearch 0.10.0, native release build on the
+dev shell's stable toolchain):
+
+- Builds for wasm32 only with `default-features = false` (the default `simd`
+  feature needs nightly on every target) and with getrandom's `wasm_js`
+  backend forced through `--cfg getrandom_backend="wasm_js"`, which `dx` does
+  not pass by default.
+- Size: about +250 KiB of wasm after `wasm-opt -Oz` (+95 KiB gzipped) for
+  2x2, 3x3 and 4x4.
+- Speed: 2x2 well under 1 ms. 3x3 median 20 ms, but one call in 20 took 2 s.
+  4x4 first call 52 s, later calls 4.6–21 s, one still running after 100 s.
+  No browser numbers were measured.
+- `derive_scramble_for_event_seeded` is public and deterministic (seed byte 0
+  is `0x67`, byte 1 the derivation level 8), usable for golden tests.
+- Licences: twsearch and cubing are MPL-2.0; every transitive licence is in
+  `deny.toml`'s allow list. `instant` carries the unmaintained advisory
+  RUSTSEC-2024-0384.
+- The library prints search progress to stderr on every 3x3 and 4x4 call,
+  plus an unconditional `dbg!`, with no API to silence it; `clap`,
+  `indicatif` and `console` are non-optional dependencies.
+
+Decision: 4.6 does not go ahead in v0.1.0 (see 4.6).
+
 #### 4.2 — Notation
 
 Scope: `cubeccino-scramble/Cargo.toml`, `cubeccino-scramble/src/lib.rs`,
@@ -603,11 +626,14 @@ Deliverable: tests for dispatch and `preview` of a known scramble.
 
 #### 4.6 — Random-state 2x2/3x3/4x4 via twsearch (conditional on 4.1)
 
-Withdrawn or rewritten by the orchestrator from the 4.1 findings. If it goes
-ahead: `RandomState` for 2x2, 3x3 and 4x4 delegates to twsearch behind a
-`random-state` cargo feature (default on), with the deny.toml MPL-2.0 entry
-comment updated. If it does not, it is rescheduled to v0.4.0 with the reason
-recorded here.
+**Rescheduled to v0.4.0 (2026-11-29).** Reasons, from the 4.1 findings: a
+3x3 call can take seconds, so random-state needs generation off the UI thread
+(a Web Worker on web), which v0.1.0 does not design; 4x4 is unusable at
+seconds to minutes per scramble; the library writes to stderr on every call
+with no way to turn it off; and the wasm32 build needs a getrandom cfg flag
+threaded through the `dx` build. v0.1.0 uses random-move scrambles for every
+puzzle, and 4.5's `ScrambleKind::RandomState` returns
+`ScrambleError::Unsupported`. `PLAN_VERSION_040.md` carries the follow-up.
 
 #### 4.7 — Benchmark
 

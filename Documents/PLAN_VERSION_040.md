@@ -40,6 +40,15 @@ data in and out of other timers.
 - **2.C7** (Task 20): import errors name the failing field and record; see
   `PLAN_VERSION_010.md`, entry 2.C7.
 
+## Rescheduled work
+
+- **Random-state scrambles** (from v0.1.0 subtask 4.6; findings in its 4.1
+  spike): `ScrambleKind::RandomState` for 2x2 and 3x3 at least, generated off
+  the UI thread (a Web Worker on web, a background task on desktop), with the
+  twsearch stderr output silenced or the dependency replaced, and the wasm32
+  getrandom backend configured in the build. 4x4 only if upstream generation
+  time has become practical. Assign to a task at activation.
+
 ## Open questions (decide at activation)
 
 - Chart library choice (above).
