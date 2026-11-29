@@ -419,8 +419,9 @@ snake_case serde, because Task 7 persists the user's choice.
 - Scheduling: Task 3 (3.1).
 - **Done.** Fixed in 3.1. The timer uses `u32::try_from`, then
   `RawTime::from_millis`. A stop past the cap emits `TimerEvent::Discarded`
-  and invents no time. Tests cover the cap exactly, the cap + 1 ms, 90 000 000 ms
-  and more than `u32::MAX` ms. No new core constructor was needed.
+  and invents no time. Tests cover the cap exactly, the cap + 1 ms,
+  90 000 000 ms and more than `u32::MAX` ms. No new core constructor was
+  needed.
 
 ##### 2.C7 — Text errors do not name the field
 
@@ -536,6 +537,81 @@ release.
 0–1000 ms, either inspection mode) and up to 200 steps. The fourth checks that
 with inspection off there is no inspection event and no penalty. `view` is read
 after every input. `cargo deny check` passes with `proptest = "1.12.0"`.
+
+#### Cleanup entries (Task 3)
+
+##### 3.C1 — Final-review fixes in `cubeccino-timer`
+
+- Surface point: final review of 3.1–3.3 (commit 4e88227).
+- Impact:
+  - Fallible integer conversions use std `TryFrom`, but
+    `cubeccino-numeric-conversions` mandates `conv2`.
+  - The properties never reach the over-long path, large timestamps, or WCA
+    penalties.
+  - Several public docs are imprecise: `TimerView.inspection` during a hold,
+    `remaining_ms` at exactly 15 s, the stopped time being raw, `IdlePressed`
+    shown as `Idle`, and the crate doc missing 17 s.
+  - A catch-all match arm would hide new variants.
+  - `Timer::handle` is not `#[must_use]`.
+  - Two unit-test gaps: Release/Cancel in `Idle` with inspection on, and a
+    start release timestamped before inspection.
+- Scope of fix: `cubeccino-timer/` (all files), the workspace `Cargo.toml`
+  (adding `conv2 = "0.4.2"`), `Cargo.lock`.
+- Approach:
+  - Use `conv2::ValueFrom`/`ValueInto` for `u64 -> u32` and `u64 -> i64`.
+  - Add rare huge gaps and start times plus a WCA-penalty property to
+    `tests/properties.rs`.
+  - Fix the docs and list the ignored `(state, input)` pairs explicitly.
+  - Add `#[must_use]` on `handle`, and add the missing unit tests.
+- Verification: `cargo xtask test`, `cargo xtask lint-clippy`, the wasm32
+  check, `cargo machete`, `cargo deny check`.
+- Scheduling: Task 3, before the final report.
+- **Done.** Conversions use `conv2` 0.4.2. There are six properties; a
+  probe confirmed that over-long discards, more than `u32::MAX` ms, and WCA
+  `+2`/DNF are all reached. The ignored pairs are explicit,
+  `handle` is `#[must_use]`, and the docs are fixed. Two unit tests were added.
+
+##### 3.C2 — `cubeccino-core` path dependency is crate-local
+
+- Surface point: final review of 3.1–3.3.
+- Impact: `cubeccino-timer` declares
+  `cubeccino-core = { path, version = "0.1.0-alpha.0" }` itself, chosen to
+  avoid a shared-file edit while Tasks 3–5 run in parallel. Each further
+  consumer adds a copy of the version that must be bumped in step.
+- Scope of fix: the workspace `Cargo.toml` and the member `Cargo.toml` files
+  that depend on `cubeccino-core`.
+- Approach: add `cubeccino-core` to `[workspace.dependencies]` and switch
+  every member to `{ workspace = true }`.
+- Verification: `cargo xtask ci`; `Cargo.lock` unchanged apart from ordering.
+- Scheduling: Task 7, whose first subtask adds the app's dependency edges
+  after Tasks 3–5 have merged.
+
+##### 3.C3 — `TimerConfig` has no serde support
+
+- Surface point: final review of 3.1–3.3.
+- Impact: 7.6 persists the inspection mode and hold threshold. Neither
+  `TimerConfig` nor `InspectionMode` derives `Serialize`/`Deserialize`.
+- Scope of fix: `cubeccino-timer/src/config.rs` and `Cargo.toml`, or the
+  app's `settings.rs`.
+- Approach: decide in 7.6 between serde derives in `cubeccino-timer`
+  (snake_case, like `Precision`) and an app-side settings type that maps
+  onto `TimerConfig`.
+- Verification: a settings round-trip test in 7.6.
+- Scheduling: Task 7 (7.6).
+
+##### 3.C4 — The timer cannot take a StackMat's own time
+
+- Surface point: final review of 3.1–3.3.
+- Impact: `cubeccino-timer-input` says the StackMat's own time is
+  authoritative for the solve duration. `SolveFinished.raw_time` is always
+  computed from monotonic timestamps, and no input carries an external
+  duration.
+- Scope of fix: `cubeccino-timer` (an input or a finish path that carries a
+  measured `RawTime`).
+- Approach: design it together with the StackMat adapter's event mapping.
+- Verification: a timer test where the reported raw time is the supplied
+  time, not the timestamp difference.
+- Scheduling: Task 12 (StackMat app integration), the first consumer.
 
 ---
 
