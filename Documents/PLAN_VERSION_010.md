@@ -734,6 +734,14 @@ Deliverable: tests with a seeded `ChaCha8Rng`: exact length per puzzle;
 no axis-run repeats over 10 000 generated scrambles; every move passes
 `validate_for`; a golden scramble per puzzle for a fixed seed.
 
+**Done (4d51f25).** `Scramble` lives in its own `scramble.rs` with private
+fields, a validating `Scramble::new`, and `to_text` returning `Result`
+(`ScrambleError::Text` wraps `CoreError`, since `ScrambleText::new` is
+fallible). Each move is drawn uniformly from the allowed (face, depth) pairs
+minus those used in the current same-axis run, then the amount uniformly. The
+library pulls no `getrandom`. The task lead hand-checked every golden string
+against the length, depth and axis-run rules. See 4.C1.
+
 #### 4.5 — Puzzle-level API
 
 Scope: `cubeccino-scramble/src/lib.rs`, `cubeccino-scramble/src/generator.rs`.
@@ -764,6 +772,28 @@ workspace `Cargo.toml` (adding `criterion`).
 What: Criterion benchmarks for `generate` per puzzle and kind, and `preview`
 for 7x7. Record the baseline numbers in this plan section (the
 `performance-benchmarks` procedure).
+
+#### Cleanup entries (Task 4)
+
+##### 4.C1 — Rotation-equivalent half-depth moves on even cubes
+
+- Surface point: review of 4.4 (commit 4d51f25).
+- Impact: on an even cube the deepest allowed moves on opposite faces (`R`
+  and `L` on 2x2, `Rw` and `Lw` on 4x4, `3Rw` and `3Lw` on 6x6) together
+  turn the whole cube, so one equals the other plus a rotation. A run such
+  as `Lw2 Rw'` (4x4 golden) is therefore one effective move, which the axis-run
+  constraint was meant to prevent. Scrambles stay valid; they are slightly
+  weaker than their length suggests. Odd cubes are unaffected.
+- Scope of fix: `cubeccino-scramble/src/random_move.rs` and its golden tests.
+- Approach (needs an orchestrator decision, as it narrows the move set the
+  plan specifies): on even cubes, draw depth `layers / 2` only on `U`, `R`
+  and `F` (on 2x2 that means only `U`, `R`, `F`). This matches the common
+  random-move convention as remembered from csTimer; confirm against
+  csTimer's scrambler source before implementing.
+- Verification: a test that no generated even-cube scramble contains a
+  half-depth move on `D`, `L` or `B`; regenerated and re-checked goldens.
+- Scheduling: Task 4, before merge, if the orchestrator approves the
+  narrower move set; otherwise the orchestrator reschedules it.
 
 ---
 
