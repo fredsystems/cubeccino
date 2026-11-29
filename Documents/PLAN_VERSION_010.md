@@ -794,6 +794,14 @@ worst count make the average DNF), `trim_count(n)`.
 Deliverable: tests: ao5 with zero, one and two DNFs; ao12 with one and two
 DNFs; mo3 with a DNF; trim counts for 5, 12, 50, 100, 1000; ties.
 
+**Done.** `AverageResult` is `Mean { sum_millis: u64, count: NonZeroU32 } |
+Dnf`, with hand-written `Eq`/`Ord` by exact value (`u128` cross-multiplication,
+DNF last) and no `Hash`; `format(precision)` goes through `format_average`.
+`trim_count` uses the 5% formula for every `n >= 5` (6–11 trim one, like ao5).
+More than `u32::MAX` counted results give `None`: all results for
+`mean_of`, the results left after trimming for `average_of`. `conv2 =
+"0.4.2"` added to the workspace.
+
 #### 5.2 — Rolling statistics
 
 Scope: `cubeccino-stats/src/rolling.rs`, `cubeccino-stats/src/lib.rs`.
@@ -808,6 +816,21 @@ Deliverable: tests against a brute-force reference implementation in the
 test module (proptest over random result lists), and a Criterion benchmark
 for `best_average(10_000 results, 100)` with the baseline recorded here.
 
+**Done.** The window is a `Window { MeanOf(n), AverageOf(n) }` enum (the plan's
+`n`), because the summary needs a mean of 3 and "average of 3" is undefined;
+`MeanOf(0)` and `AverageOf(n < 5)` yield `None`. `best_average` returns the
+inclusive end index, and the earliest window wins ties. The order-statistics
+structure is a Fenwick tree over coordinate-compressed times in its own
+module, `order_statistics.rs`. The proptests compare against a brute-force
+`mean_of` / `average_of` per window. Workspace gained `criterion = "0.8.2"` and
+`proptest = "1.12.0"`.
+
+Criterion baseline (2026-11-29, maintainer workstation, two runs within 1%):
+
+| Benchmark                  | Baseline                      |
+| -------------------------- | ----------------------------- |
+| `best_average_10000_ao100` | 1.12 ms (1.118 ms – 1.122 ms) |
+
 #### 5.3 — Session summary
 
 Scope: `cubeccino-stats/src/summary.rs`, `cubeccino-stats/src/lib.rs`.
@@ -817,8 +840,100 @@ What: `SessionSummary { count, dnf_count, best_single, mean, current:
 for window sizes `[3 (mean), 5, 12, 50, 100]`, computed by
 `summarize(results)`. Window sizes are a `const SUMMARY_WINDOWS`.
 
+Decided (orchestrator, 2026-11-29, for v0.1.0; may be revisited): `mean` is
+the mean of the non-DNF results (csTimer's "mean (n/m)"), and `None` when
+there are none. It is documented as a community convention, not a WCA rule,
+in contrast to mo3 (Regulations 9f10 and 9f11), where any DNF makes the mean
+a DNF. The UI should label it with the counted solves, for example
+"mean (118/120)", built from `count` and `dnf_count`.
+
 Deliverable: a test on a fixed 120-result fixture comparing every field to
 hand-computed values.
+
+**Done.** `summarize` maps `SUMMARY_WINDOWS` (a `[Window; 5]`) through
+`current_average` and `best_average`. `mean` follows the decision above.
+The fixture test compares the whole struct and, separately, every exact sum
+and count, so a wrong count with an equal value fails.
+
+#### Cleanup entries (Task 5)
+
+##### 5.C1 — Averages use millisecond singles, not 9f1-truncated singles
+
+- Surface point: final review of 5.1–5.3 (commit 3f9d861).
+- Impact: WCA Regulation 9f1 truncates each single under 10 minutes to
+  hundredths, and an average is then the mean of the recorded singles,
+  rounded. `cubeccino-stats` sums the stored milliseconds. With a
+  millisecond source shown in `Precision::Hundredths` the screen can
+  disagree with itself: five singles of 10.009 s each show as `10.00`, but
+  their ao5 (30 027 / 3 ms) shows as `10.01`, where a WCA scorecard gives
+  `10.00`. A StackMat (hundredths only) is unaffected.
+- Decision (orchestrator, 2026-11-29, while the maintainer is away; may be
+  revisited): option (a), implemented at the caller. `cubeccino-stats` stays
+  precision-agnostic and averages whatever results it is given (its docs say
+  so). When the display precision is `Hundredths`, the app first maps each
+  single to its WCA-recorded value: truncated to hundredths under 10
+  minutes (Regulation 9f1) and to whole seconds from 10 minutes (Regulation
+  9f2). It then passes those to the statistics functions, so the singles
+  shown and the averages agree, as on a WCA scorecard. `Thousandths` passes
+  the raw milliseconds.
+- Scope of fix: `cubeccino-core/src/display.rs` (the truncation helper) and
+  the app's statistics wiring. `cubeccino-stats` is unchanged.
+- Approach: a `SolveResult::recorded(precision) -> SolveResult` (or an
+  equivalent free function) next to `format_result`, sharing its truncation
+  rule so the two cannot drift; the app maps the session's results through it
+  before calling `summarize` and the rolling functions.
+- Verification: a test where truncation changes the rounded hundredth: five
+  10.009 s singles give an ao5 of `10.00` in `Hundredths` (recorded singles)
+  and `10.009` in `Thousandths` (raw milliseconds).
+- Scheduling: Task 7, which owns both the core helper and the app wiring,
+  before the statistics panel displays averages.
+
+##### 5.C2 — First-party path dependency without a version or workspace entry
+
+- Surface point: final review of 5.1–5.3 (`cubeccino-stats/Cargo.toml`).
+- Impact: `cubeccino-core = { path = "../cubeccino-core" }` is the first
+  internal dependency edge. Tasks 3 and 4 add the same edge in parallel, so
+  the pattern should be one decision, not three.
+- Scope of fix: workspace `Cargo.toml` and every member `Cargo.toml` with a
+  first-party dependency.
+- Approach: declare first-party crates once in `[workspace.dependencies]`
+  (path plus `version`) and use `{ workspace = true }` in members.
+- Verification: `cargo xtask ci`; `cargo machete`.
+- Scheduling: Task 7, which merges after Tasks 3–6 and adds the app's edges
+  to every library crate.
+
+##### 5.C3 — Final review fixes
+
+- Surface point: final review of 5.1–5.3.
+- Impact and approach: 9f7 cited for average rules it does not state
+  (now 9f8, 9f9, 9f11, 9f13); proptests never reached trims of 3 to 5 (now
+  `AverageOf(41, 50, 60, 100)` and DNF count at the trim boundary); a
+  failure comment in the sliding pass overstated recovery; `RankedMultiset`
+  could be left inconsistent by a failed update; one misnamed test; no
+  `size_hint` on the sliding iterator; an `as` in a test.
+- Scope of fix: `cubeccino-stats/src/`.
+- Verification: `cargo xtask test`, `cargo xtask lint-clippy`, benchmark
+  within 15% of the 5.2 baseline.
+- Scheduling: Task 5, before the final report.
+- **Done.** `best_average_10000_ao100` after the fixes: 1.113 ms (−1.5%).
+
+##### 5.C4 — PR review fixes
+
+- Surface point: automated review of the Task 5 pull request.
+- Impact and approach: docs called the ao5 "the WCA average" although the
+  inputs are stored milliseconds, not 9f1-recorded results (now qualified, and
+  the crate docs say it is precision-agnostic; see 5.C1); the `average_of`
+  `u32::MAX` limit applies to the counted results after trimming, not the
+  input length (doc and the 5.1 note corrected); tests that promised to check
+  the exact sum and count compared by value, which would accept `{14, 1}` for
+  `{42, 3}` (now destructured in `average.rs` and the `rolling.rs` unit
+  tests). The 5.C1 decision was recorded in the same change.
+- Scope of fix: `cubeccino-stats/src/`, this section.
+- Verification: `cargo xtask test`, `cargo xtask lint-clippy`; a mutation to
+  an equal-value pair (33 345 / 3 as 11 115 / 1, and 36 000 / 3 as
+  12 000 / 1) fails the converted tests.
+- Scheduling: Task 5, before merge.
+- **Done** in 9eeb7e1.
 
 ---
 
