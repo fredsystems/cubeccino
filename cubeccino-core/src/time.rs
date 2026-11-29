@@ -86,6 +86,89 @@ impl From<SolveTime> for u32 {
     }
 }
 
+/// A measured solve time before any penalty, at most [`RawTime::MAX`].
+///
+/// The cap is [`SolveTime::MAX`] minus the two seconds a `+2` penalty adds
+/// (WCA Regulation 10e3), so every raw time plus its penalty is a valid
+/// [`SolveTime`] and applying a penalty cannot fail.
+///
+/// The wire format is a bare JSON number; `try_from` / `into` make
+/// deserialising re-validate the cap.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(try_from = "u32", into = "u32")]
+pub struct RawTime(u32);
+
+// Applying a `+2` penalty to the largest raw time must land exactly on the
+// largest solve time; `SolveResult::from_raw` relies on it to add without
+// overflow checks.
+const _: () = assert!(RawTime::MAX.0 + SolveTime::TWO_SECONDS.0 == SolveTime::MAX.0);
+
+impl RawTime {
+    /// The longest accepted raw time: [`SolveTime::MAX`] minus two seconds.
+    ///
+    /// It leaves room for a `+2` penalty (WCA Regulation 10e3), so a raw time
+    /// plus its penalty is always a valid [`SolveTime`].
+    pub const MAX: Self = Self(SolveTime::MAX.0 - SolveTime::TWO_SECONDS.0);
+
+    /// Builds a raw time from milliseconds.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::RawTimeOutOfRange`] if `millis` exceeds
+    /// [`RawTime::MAX`].
+    pub const fn from_millis(millis: u32) -> Result<Self, CoreError> {
+        if millis > Self::MAX.0 {
+            Err(CoreError::RawTimeOutOfRange {
+                millis,
+                max: Self::MAX.0,
+            })
+        } else {
+            Ok(Self(millis))
+        }
+    }
+
+    /// The duration in milliseconds.
+    #[must_use]
+    pub const fn millis(self) -> u32 {
+        self.0
+    }
+
+    /// The same duration as a [`SolveTime`]. A raw time is always a valid
+    /// solve time.
+    #[must_use]
+    pub const fn as_solve_time(self) -> SolveTime {
+        SolveTime(self.0)
+    }
+}
+
+impl TryFrom<u32> for RawTime {
+    type Error = CoreError;
+
+    fn try_from(millis: u32) -> Result<Self, Self::Error> {
+        Self::from_millis(millis)
+    }
+}
+
+impl TryFrom<SolveTime> for RawTime {
+    type Error = CoreError;
+
+    fn try_from(time: SolveTime) -> Result<Self, Self::Error> {
+        Self::from_millis(time.millis())
+    }
+}
+
+impl From<RawTime> for u32 {
+    fn from(time: RawTime) -> Self {
+        time.millis()
+    }
+}
+
+impl From<RawTime> for SolveTime {
+    fn from(time: RawTime) -> Self {
+        time.as_solve_time()
+    }
+}
+
 /// The outcome of a solve once its penalty is applied: a time, or a DNF.
 ///
 /// Results are ordered best to worst, so a DNF is greater than every time: a
@@ -97,15 +180,15 @@ impl From<SolveTime> for u32 {
 /// # Examples
 ///
 /// ```
-/// use cubeccino_core::{Penalty, SolveResult, SolveTime};
+/// use cubeccino_core::{Penalty, RawTime, SolveResult, SolveTime};
 ///
 /// # fn main() -> Result<(), cubeccino_core::CoreError> {
-/// let raw = SolveTime::from_millis(9_870)?;
+/// let raw = RawTime::from_millis(9_870)?;
 /// assert_eq!(
-///     SolveResult::from_raw(raw, Penalty::PlusTwo)?,
+///     SolveResult::from_raw(raw, Penalty::PlusTwo),
 ///     SolveResult::Time(SolveTime::from_millis(11_870)?)
 /// );
-/// assert_eq!(SolveResult::from_raw(raw, Penalty::Dnf)?, SolveResult::Dnf);
+/// assert_eq!(SolveResult::from_raw(raw, Penalty::Dnf), SolveResult::Dnf);
 /// # Ok(())
 /// # }
 /// ```
@@ -122,20 +205,17 @@ impl SolveResult {
     /// Applies a penalty to a raw measured time: `+2` adds two seconds
     /// (WCA Regulation 10e3) and a DNF discards the time (WCA Regulation 9f4).
     ///
-    /// # Errors
-    ///
-    /// Returns [`CoreError::PenaltyOverflow`] if a `+2` penalty pushes the
-    /// time past [`SolveTime::MAX`].
-    pub fn from_raw(raw: SolveTime, penalty: Penalty) -> Result<Self, CoreError> {
+    /// This cannot fail: [`RawTime::MAX`] plus two seconds is exactly
+    /// [`SolveTime::MAX`], so the sum is always a valid [`SolveTime`].
+    #[must_use]
+    pub const fn from_raw(raw: RawTime, penalty: Penalty) -> Self {
         match penalty {
-            Penalty::None => Ok(Self::Time(raw)),
-            Penalty::PlusTwo => raw
-                .checked_add(Penalty::PLUS_TWO)
-                .map(Self::Time)
-                .ok_or_else(|| CoreError::PenaltyOverflow {
-                    raw_millis: raw.millis(),
-                }),
-            Penalty::Dnf => Ok(Self::Dnf),
+            Penalty::None => Self::Time(raw.as_solve_time()),
+            // Cannot exceed `SolveTime::MAX`: the compile-time assertion above
+            // pins `RawTime::MAX + 2 s == SolveTime::MAX`, and neither operand
+            // is near `u32::MAX`.
+            Penalty::PlusTwo => Self::Time(SolveTime(raw.0 + Penalty::PLUS_TWO.0)),
+            Penalty::Dnf => Self::Dnf,
         }
     }
 }
@@ -211,45 +291,109 @@ mod tests {
         assert_eq!(SolveTime::MAX.checked_add(SolveTime::MAX), None);
     }
 
+    fn raw(millis: u32) -> RawTime {
+        RawTime::from_millis(millis).unwrap()
+    }
+
+    #[test]
+    fn raw_time_cap_is_two_seconds_below_the_solve_time_max() {
+        assert_eq!(RawTime::MAX.millis(), 86_398_000);
+        assert_eq!(RawTime::MAX.millis() + 2_000, SolveTime::MAX.millis());
+    }
+
+    #[test]
+    fn raw_time_at_the_cap_is_accepted() {
+        assert_eq!(RawTime::from_millis(86_398_000), Ok(RawTime::MAX));
+    }
+
+    #[test]
+    fn raw_time_one_millisecond_over_the_cap_is_rejected_with_the_bound() {
+        assert_eq!(
+            RawTime::from_millis(86_398_001),
+            Err(CoreError::RawTimeOutOfRange {
+                millis: 86_398_001,
+                max: 86_398_000,
+            })
+        );
+    }
+
+    #[test]
+    fn raw_time_from_a_solve_time_is_accepted_at_the_cap_and_rejected_above() {
+        assert_eq!(RawTime::try_from(time(86_398_000)), Ok(RawTime::MAX));
+        assert_eq!(
+            RawTime::try_from(time(86_398_001)),
+            Err(CoreError::RawTimeOutOfRange {
+                millis: 86_398_001,
+                max: 86_398_000,
+            })
+        );
+    }
+
+    #[test]
+    fn raw_time_try_from_u32_validates_the_cap() {
+        assert_eq!(RawTime::try_from(0_u32), Ok(raw(0)));
+        assert!(RawTime::try_from(86_398_001_u32).is_err());
+    }
+
+    #[test]
+    fn raw_time_converts_to_the_same_milliseconds_as_a_solve_time_and_u32() {
+        let value = raw(9_870);
+        assert_eq!(value.as_solve_time(), time(9_870));
+        assert_eq!(SolveTime::from(value), time(9_870));
+        assert_eq!(u32::from(value), 9_870);
+    }
+
+    #[test]
+    fn raw_time_serialises_as_a_bare_number_and_round_trips() {
+        assert_eq!(serde_json::to_string(&raw(1_234)).unwrap(), "1234");
+        assert_eq!(serde_json::from_str::<RawTime>("1234").unwrap(), raw(1_234));
+    }
+
+    #[test]
+    fn deserialising_a_raw_time_at_the_cap_succeeds() {
+        assert_eq!(
+            serde_json::from_str::<RawTime>("86398000").unwrap(),
+            RawTime::MAX
+        );
+    }
+
+    #[test]
+    fn deserialising_a_raw_time_one_millisecond_over_the_cap_fails() {
+        assert!(serde_json::from_str::<RawTime>("86398001").is_err());
+    }
+
     #[test]
     fn from_raw_with_no_penalty_keeps_the_raw_time() {
         assert_eq!(
-            SolveResult::from_raw(time(9_870), Penalty::None),
-            Ok(SolveResult::Time(time(9_870)))
+            SolveResult::from_raw(raw(9_870), Penalty::None),
+            SolveResult::Time(time(9_870))
         );
     }
 
+    /// A `+2` penalty adds two seconds (WCA Regulation 10e3).
     #[test]
     fn from_raw_plus_two_adds_exactly_two_thousand_milliseconds() {
         assert_eq!(
-            SolveResult::from_raw(time(9_870), Penalty::PlusTwo),
-            Ok(SolveResult::Time(time(11_870)))
+            SolveResult::from_raw(raw(9_870), Penalty::PlusTwo),
+            SolveResult::Time(time(11_870))
         );
     }
 
+    /// A `+2` penalty on the largest raw time reaches exactly the largest
+    /// solve time (WCA Regulation 10e3).
     #[test]
-    fn from_raw_plus_two_reaching_max_is_accepted() {
+    fn from_raw_plus_two_at_the_raw_time_cap_reaches_the_solve_time_max() {
         assert_eq!(
-            SolveResult::from_raw(time(86_400_000 - 2_000), Penalty::PlusTwo),
-            Ok(SolveResult::Time(SolveTime::MAX))
-        );
-    }
-
-    #[test]
-    fn from_raw_plus_two_past_max_is_a_penalty_overflow() {
-        assert_eq!(
-            SolveResult::from_raw(time(86_400_000 - 1_999), Penalty::PlusTwo),
-            Err(CoreError::PenaltyOverflow {
-                raw_millis: 86_400_000 - 1_999,
-            })
+            SolveResult::from_raw(RawTime::MAX, Penalty::PlusTwo),
+            SolveResult::Time(SolveTime::MAX)
         );
     }
 
     #[test]
     fn from_raw_dnf_discards_the_time() {
         assert_eq!(
-            SolveResult::from_raw(time(9_870), Penalty::Dnf),
-            Ok(SolveResult::Dnf)
+            SolveResult::from_raw(raw(9_870), Penalty::Dnf),
+            SolveResult::Dnf
         );
     }
 

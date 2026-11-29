@@ -8,8 +8,8 @@
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    Comment, CoreError, CubeId, Penalty, Puzzle, ScrambleText, SessionId, SolveId, SolveResult,
-    SolveTime, UtcMillis,
+    Comment, CubeId, Penalty, Puzzle, RawTime, ScrambleText, SessionId, SolveId, SolveResult,
+    UtcMillis,
 };
 
 /// How a solve's time was captured.
@@ -39,7 +39,7 @@ pub struct Solve {
     pub scramble: ScrambleText,
     /// The measured time before the penalty. Penalties are stored separately
     /// so they can be changed later without losing the measurement.
-    pub raw_time: SolveTime,
+    pub raw_time: RawTime,
     /// The penalty applied to the raw time.
     pub penalty: Penalty,
     /// How the time was captured.
@@ -53,11 +53,10 @@ pub struct Solve {
 impl Solve {
     /// The outcome of this solve once its penalty is applied.
     ///
-    /// # Errors
-    ///
-    /// Returns [`CoreError::PenaltyOverflow`] if a `+2` penalty pushes the raw
-    /// time past [`SolveTime::MAX`].
-    pub fn result(&self) -> Result<SolveResult, CoreError> {
+    /// This cannot fail: a [`RawTime`] is capped so that adding a `+2`
+    /// penalty always yields a valid [`SolveTime`](crate::SolveTime).
+    #[must_use]
+    pub const fn result(&self) -> SolveResult {
         SolveResult::from_raw(self.raw_time, self.penalty)
     }
 }
@@ -67,6 +66,7 @@ mod tests {
     use uuid::Uuid;
 
     use super::*;
+    use crate::SolveTime;
 
     const SOLVE_ID: &str = "018f3b3e-7c1a-7d2b-9a4e-5b6c7d8e9f03";
     const SESSION_ID: &str = "018f3b3e-7c1a-7d2b-9a4e-5b6c7d8e9f02";
@@ -83,7 +83,7 @@ mod tests {
             puzzle: Puzzle::Cube3x3,
             cube_id: Some(CubeId::from_uuid(uuid(CUBE_ID))),
             scramble: ScrambleText::new("R U R' U'").unwrap(),
-            raw_time: SolveTime::from_millis(9_870).unwrap(),
+            raw_time: RawTime::from_millis(9_870).unwrap(),
             penalty: Penalty::None,
             timing_source: TimingSource::Keyboard,
             recorded_at: UtcMillis::from_millis(1_764_374_400_000),
@@ -137,10 +137,11 @@ mod tests {
     fn result_with_no_penalty_is_the_raw_time() {
         assert_eq!(
             sample().result(),
-            Ok(SolveResult::Time(SolveTime::from_millis(9_870).unwrap()))
+            SolveResult::Time(SolveTime::from_millis(9_870).unwrap())
         );
     }
 
+    /// A `+2` penalty adds two seconds (WCA Regulation 10e3).
     #[test]
     fn result_with_plus_two_adds_two_thousand_milliseconds() {
         let solve = Solve {
@@ -149,7 +150,7 @@ mod tests {
         };
         assert_eq!(
             solve.result(),
-            Ok(SolveResult::Time(SolveTime::from_millis(11_870).unwrap()))
+            SolveResult::Time(SolveTime::from_millis(11_870).unwrap())
         );
     }
 
@@ -159,22 +160,19 @@ mod tests {
             penalty: Penalty::Dnf,
             ..sample()
         };
-        assert_eq!(solve.result(), Ok(SolveResult::Dnf));
+        assert_eq!(solve.result(), SolveResult::Dnf);
     }
 
+    /// A `+2` penalty on the largest raw time reaches exactly the largest
+    /// solve time (WCA Regulation 10e3).
     #[test]
-    fn result_with_plus_two_at_max_time_is_a_penalty_overflow() {
+    fn result_with_plus_two_at_the_raw_time_cap_reaches_the_solve_time_max() {
         let solve = Solve {
-            raw_time: SolveTime::MAX,
+            raw_time: RawTime::MAX,
             penalty: Penalty::PlusTwo,
             ..sample()
         };
-        assert_eq!(
-            solve.result(),
-            Err(CoreError::PenaltyOverflow {
-                raw_millis: SolveTime::MAX.millis(),
-            })
-        );
+        assert_eq!(solve.result(), SolveResult::Time(SolveTime::MAX));
     }
 
     #[test]
@@ -211,10 +209,19 @@ mod tests {
     }
 
     #[test]
-    fn deserialising_a_solve_with_an_out_of_range_time_fails() {
+    fn deserialising_a_solve_with_a_raw_time_at_the_cap_succeeds() {
         let json = serde_json::to_string(&sample())
             .unwrap()
-            .replace(r#""raw_time":9870"#, r#""raw_time":86400001"#);
+            .replace(r#""raw_time":9870"#, r#""raw_time":86398000"#);
+        let solve = serde_json::from_str::<Solve>(&json).unwrap();
+        assert_eq!(solve.raw_time, RawTime::MAX);
+    }
+
+    #[test]
+    fn deserialising_a_solve_with_a_raw_time_one_millisecond_over_the_cap_fails() {
+        let json = serde_json::to_string(&sample())
+            .unwrap()
+            .replace(r#""raw_time":9870"#, r#""raw_time":86398001"#);
         assert!(serde_json::from_str::<Solve>(&json).is_err());
     }
 }

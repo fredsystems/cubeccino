@@ -313,6 +313,9 @@ count.
   exactly `SolveTime::MAX`) and at cap + 1 ms (rejected, by the constructor
   and by deserialisation); `cargo xtask test`.
 - Scheduling: Task 2, before 2.5.
+- **Done.** `RawTime` in `time.rs`; `from_raw` and `Solve::result` are
+  infallible `const fn`s, and a compile-time assertion ties the cap to
+  `SolveTime::MAX`.
 
 ##### 2.C2 — No CI gate builds the pure library crates for wasm32
 

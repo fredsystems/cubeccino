@@ -18,11 +18,15 @@ pub enum CoreError {
         /// The largest accepted duration in milliseconds.
         max: u32,
     },
-    /// Adding a +2 penalty pushed a time past the maximum solve time.
-    #[error("+2 penalty on a raw time of {raw_millis} ms exceeds the maximum solve time")]
-    PenaltyOverflow {
-        /// The raw time, before the penalty, in milliseconds.
-        raw_millis: u32,
+    /// A raw time exceeded the cap that leaves room for a `+2` penalty.
+    #[error(
+        "raw time of {millis} ms exceeds the maximum of {max} ms, which leaves room for a +2 penalty"
+    )]
+    RawTimeOutOfRange {
+        /// The rejected duration in milliseconds.
+        millis: u32,
+        /// The largest accepted raw time in milliseconds.
+        max: u32,
     },
     /// A string is not the WCA event id of a supported puzzle.
     #[error("unknown puzzle id {id:?}")]

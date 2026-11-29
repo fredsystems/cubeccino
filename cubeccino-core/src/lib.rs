@@ -55,5 +55,5 @@ pub use puzzle::Puzzle;
 pub use session::Session;
 pub use solve::{Solve, TimingSource};
 pub use text::{BoundedText, Comment, CubeName, ScrambleText, SessionName};
-pub use time::{SolveResult, SolveTime};
+pub use time::{RawTime, SolveResult, SolveTime};
 pub use timestamp::UtcMillis;
