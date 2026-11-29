@@ -110,8 +110,9 @@ enforced at construction and serde support.
   `display.rs`. `lib.rs` re-exports the public types.
 - Dependencies: `serde` (derive), `thiserror`, `uuid` (with `serde`).
   The `id-generation` feature enables `uuid/v7` and the `generate()`
-  constructors; library crates never enable it, the app does. On wasm32 the
-  app enables `uuid/js` for randomness.
+  constructors; library crates never enable it, the app does. The feature
+  also enables `uuid/js`, so wasm32 builds get randomness without further
+  configuration (2.C4).
 - Errors: one `CoreError` enum in `error.rs` with a variant per invariant.
 
 ### Subtasks (Task 2)
@@ -226,42 +227,62 @@ a multi-byte character count), deserialisation rejecting invalid text, and
 
 Scope: `cubeccino-core/src/display.rs`, `cubeccino-core/src/lib.rs`.
 
-What: `Precision { Hundredths, Thousandths }`;
-`format_result(result: SolveResult, precision: Precision) -> String`.
-Formats `DNF`, `S.ss`, `M:SS.ss` (and `.sss`), truncating -- not rounding --
-to the precision, citing the WCA Regulation on truncating single results
-(look up and cite the current number). `format_average(millis: u64,
-precision) -> String` rounds to the nearest hundredth for averages per the
-corresponding regulation (cite it). Load `cubeccino-wca-rules`.
+What (rewritten 2026-11-29 with the maintainer's decisions; WCA Regulations
+version April 1, 2026):
 
-Deliverable: boundary tests (59.999 s, 60.000 s, 9:59.99, truncation of
-x.xx9, average rounding at .xx5).
+- `Precision { Hundredths, Thousandths }`.
+- `format_result(result: SolveResult, precision: Precision) -> String` for
+  single results. `SolveResult::Dnf` is `"DNF"`.
+- `format_average(sum_millis: u64, count: NonZeroU32, precision: Precision)
+  -> String` for averages and means. It rounds the exact rational
+  `sum_millis / count` **once**, with integer arithmetic only (no floats;
+  widen to `u128` so no input can overflow). A DNF average is displayed by
+  the caller as `format_result(SolveResult::Dnf, _)`.
+- `Hundredths` follows the WCA exactly, with one 10-minute threshold:
+  - Singles under 10 minutes are truncated to hundredths (Regulation 9f1).
+  - Singles of 10 minutes or more are truncated to whole seconds
+    (Regulation 9f2).
+  - Averages and means under 10 minutes are rounded to the nearest
+    hundredth, half up (Regulation 9f1).
+  - Averages and means of 10 minutes or more are rounded to the nearest
+    second, half up (Regulation 9f2: X.49 becomes X, X.50 becomes X+1).
+  - An average of exactly 10:00.000 uses 9f2. 9f1 says "under 10 minutes"
+    and 9f2 says "over 10 minutes" for averages, which leaves exactly 10
+    minutes uncovered. Our reading is one threshold, "10 minutes or more",
+    for singles and averages alike. The doc comment states this reading.
+  - The threshold is applied to the exact value, before truncating or
+    rounding. The layout is chosen from the truncated or rounded value. For
+    example, an average of 9:59.995 rounds to `10:00.00`, and an average of
+    59.996 s is shown as `1:00.00`.
+- `Thousandths` is an explicit **non-WCA** mode, documented as such. Singles
+  show the exact stored milliseconds at every length, with no 10-minute
+  rule. Averages are rounded half up to the nearest millisecond from the sum
+  and count.
+- Layout: below one minute `S.ss` (`0.50`, `59.99`); 1 to 59 minutes
+  `M:SS.ss`; one hour or more `H:MM:SS.ss`. Each form has `.sss` in
+  `Thousandths`, and no fraction where 9f2 applies (whole seconds): `10:00`,
+  `1:02:03`. In `Thousandths`, `1:02:03.456`.
 
-**Blocked (2026-11-29): open design decisions.** The current WCA Regulations
-(version April 1, 2026) leave questions this contract does not settle:
+Load `cubeccino-wca-rules`.
 
-1. Regulation 9f1 truncates single results *under 10 minutes* to hundredths
-   and rounds averages and means *under 10 minutes* to the nearest
-   hundredth. Regulation 9f2 truncates results *of 10 minutes or more* to
-   whole seconds and rounds averages *over 10 minutes* to the nearest second
-   (X.49 becomes X, X.50 becomes X+1). The contract applies hundredth
-   precision at every length. Decide whether display follows 9f2 at and
-   above 10 minutes (6x6 and 7x7 solves, and slower solvers on any puzzle,
-   cross it).
-2. An average of exactly 10:00.000 is neither "under" (9f1) nor "over"
-   (9f2) 10 minutes. Decide which rule applies.
-3. `format_average(millis: u64, ..)` takes whole milliseconds, but a mean
-   of integer-millisecond times is generally fractional. If the stats engine
-   rounds or truncates to milliseconds first, rounding to hundredths becomes
-   a double rounding and can be wrong. For example, the mean of 12.344,
-   12.345 and 12.345 is 12.34467 s, which correctly rounds to 12.34, but
-   rounded to 12.345 first it becomes 12.35. Decide the input: an exact
-   rational (sum and count), or a rule that callers pass an unrounded value.
-4. `Precision::Thousandths` has no WCA basis. Decide what it means for
-   averages, given that regulation rounds averages to hundredths, and
-   whether it also applies above 10 minutes.
-5. The contract does not define a format at or above one hour (`SolveTime`
-   allows up to 24 h). Decide between `H:MM:SS.ss` and unbounded minutes.
+Deliverable:
+
+- Boundary tests: 59.999 s (`59.99`); 60.000 s (`1:00.00`); 9:59.99 and
+  9:59.999 (`9:59.99`); 10:00.000 and 10:00.999 (`10:00`); 59:59.99
+  (`59:59`) and 1:00:00 (`1:00:00`) in `Hundredths`, with the same values
+  in `Thousandths`; truncation of x.xx9; `DNF`.
+- Average rounding: at .xx5 (half up) and .xx4; at the 9f2 half second
+  (X.499 and X.500); an exact 10:00.000 average; 9:59.995 rounding up to
+  `10:00.00`.
+- Regression: the mean of 12.344, 12.345 and 12.345 (sum 37 034 ms, count 3)
+  is `12.34`.
+- `Thousandths` average rounding half up (sum 3, count 2 is `0.002`), and a
+  `u64::MAX` sum does not panic.
+
+**Decided (2026-11-29).** The maintainer settled the five open questions
+recorded here earlier, and the contract above states the decisions. Task 5's
+design carries the matching requirement that averages keep their sum and
+count.
 
 #### Cleanup entries (Task 2)
 
@@ -274,16 +295,24 @@ x.xx9, average rounding at .xx5).
   every solve. Every consumer (the timer in Task 3, statistics in Task 5, the
   solve list in Task 7) must decide what `PenaltyOverflow` means, so that
   rule ends up scattered across the consumers.
-- Scope of fix: `cubeccino-core/src/time.rs`, `solve.rs`, `error.rs`.
-- Approach (a design decision for the orchestrator or maintainer):
-  - (a) Bound raw times at `MAX - 2 s` with a separate raw-time constant, so
-    `from_raw` becomes infallible.
-  - (b) Allow `SolveResult::Time` up to `MAX + 2 s`.
-  - (c) Keep it fallible and document the single rule consumers apply
-    (for example, treat overflow as DNF).
-- Verification: boundary tests at the new bound; `cargo xtask test`.
-- Scheduling: Task 2, executed once the decision is made and before 2.5
-  resumes, so Tasks 3–5 build on the final API.
+- Scope of fix: `cubeccino-core/src/time.rs`, `solve.rs`, `error.rs`,
+  `lib.rs`.
+- Decision (maintainer, 2026-11-29): cap the raw time at
+  `SolveTime::MAX - 2 s`. Every construction path rejects a raw time above
+  the cap, deserialisation included. `SolveResult::from_raw` and
+  `Solve::result` become infallible.
+- Approach: a `RawTime` newtype in `time.rs`, capped at
+  `RawTime::MAX = SolveTime::MAX - 2 s`, validated in `from_millis` and in
+  serde (`try_from = "u32"`), with `CoreError::RawTimeOutOfRange`.
+  `Solve::raw_time` becomes a `RawTime`, so the fields stay public and the
+  invariant lives in the field type. `from_raw(RawTime, Penalty) ->
+  SolveResult` is infallible, and `CoreError::PenaltyOverflow` is removed.
+  Consumer impact: Task 3's `TimerEvent::SolveFinished.raw_time` is a
+  `RawTime` (see 2.C6).
+- Verification: boundary tests at the cap (accepted, and `+2` reaches
+  exactly `SolveTime::MAX`) and at cap + 1 ms (rejected, by the constructor
+  and by deserialisation); `cargo xtask test`.
+- Scheduling: Task 2, before 2.5.
 
 ##### 2.C2 — No CI gate builds the pure library crates for wasm32
 
@@ -317,21 +346,32 @@ x.xx9, average rounding at .xx5).
 - Scheduling: Task 8. Cube management is the first UI that takes typed names
   and notes, so the rule must be in core before then.
 
-##### 2.C4 — `id-generation` could enable `uuid/js` itself
+##### 2.C4 — `id-generation` enables `uuid/js` itself
 
 - Surface point: final review of 2.1–2.4.
-- Impact: uuid's `js` dependencies are target-gated, so the feature could be
-  `["uuid/v7", "uuid/js"]` and work on every target. As it stands, the app
-  must remember to enable `uuid/js` for wasm32, as the Task 2 design states.
+- Impact: without the change, every crate that enables `id-generation` for
+  wasm32 must also remember `uuid/js`.
 - Scope of fix: `cubeccino-core/Cargo.toml`, the crate docs, and this
   plan's Task 2 design note.
-- Approach: this changes a decided design, so the orchestrator or maintainer
-  decides. If approved, change the feature and add a wasm32
-  `cargo check --features id-generation` to verification.
+- Decision (maintainer, 2026-11-29): approved on two conditions, both
+  verified by the task lead against uuid 1.29.3:
+  - `js` adds no dependencies or behaviour off wasm32. Its dependencies
+    (`wasm-bindgen`, `js-sys`) are under
+    `cfg(all(target_family = "wasm", any(target_os = "unknown", target_os = "none")))`,
+    and every `feature = "js"` code path in `src/rng.rs` and
+    `src/timestamp.rs` sits under the same cfg. The native `cargo tree` is
+    unchanged.
+  - A wasm32 build of `cubeccino-core` with `id-generation` plus `uuid/js`
+    compiles with no extra RUSTFLAGS. On wasm, uuid uses its vendored
+    WebCrypto source through `wasm-bindgen` (resolved to the pinned 0.2.130).
+    `getrandom` is a uuid dependency only off wasm, so getrandom's
+    `getrandom_backend` cfg is not needed.
+- Approach: `id-generation = ["uuid/v7", "uuid/js"]`. Update the Cargo.toml
+  comment, the crate `# Features` docs, and the design note above.
 - Verification: `cargo check -p cubeccino-core --target
-  wasm32-unknown-unknown --features id-generation` succeeds.
-- Scheduling: Task 2, together with 2.C1. If declined, the decision is
-  recorded here and the entry is closed.
+  wasm32-unknown-unknown --features id-generation` succeeds;
+  `cargo xtask test`.
+- Scheduling: Task 2, with 2.C1.
 
 ##### 2.C5 — `Cube` has no creation timestamp
 
@@ -345,14 +385,15 @@ x.xx9, average rounding at .xx5).
 - Scheduling: Task 14, where the sync columns are decided for every synced
   table.
 
-##### 2.C6 — Converting the timer's elapsed time into `SolveTime`
+##### 2.C6 — Converting the timer's elapsed time into `RawTime`
 
 - Surface point: final review of 2.1–2.4.
 - Impact: Task 3 computes the raw time as a `u64` difference of
-  `MonotonicMillis` and must turn it into a `SolveTime`, including a solve
-  longer than `SolveTime::MAX`.
+  `MonotonicMillis` and must turn it into a `RawTime` (2.C1), including a
+  solve longer than `RawTime::MAX`. Task 3's design names `raw_time:
+  SolveTime` in `TimerEvent::SolveFinished`; that field is a `RawTime`.
 - Scope of fix: `cubeccino-timer`.
-- Approach: `u32::try_from` followed by `SolveTime::from_millis` inside the
+- Approach: `u32::try_from` followed by `RawTime::from_millis` inside the
   timer. Task 3 decides how it handles an over-long solve. A new core
   constructor is requested from the orchestrator only if call sites repeat.
 - Verification: a timer test for a solve longer than 24 h.
@@ -567,6 +608,13 @@ exactly. Load `cubeccino-wca-rules`.
 - `Average` results are `AverageResult { Millis(u64), Dnf }`, kept in exact
   integer milliseconds (sum / count with the remainder carried for
   rounding at display through `cubeccino-core::format_average`).
+- **Requirement (maintainer decision, recorded with Task 2):**
+  `AverageResult` carries the exact sum and count of the counted results,
+  for example `Mean { sum_millis: u64, count: NonZeroU32 }`, never
+  pre-rounded milliseconds. `cubeccino-core::format_average(sum_millis,
+  count, precision)` rounds the exact rational once. Rounding to milliseconds
+  first would round twice and can display the wrong hundredth. Task 5 picks
+  the exact type; this requirement is fixed.
 - Trimming: `trim_count(n) = ceil(n * 5 / 100)` per side for `n >= 12`; for
   `n = 5` it is 1; `n < 5` is not an average (means only). Documented as the
   community convention, not a WCA rule, except ao5 (cite the regulation).
