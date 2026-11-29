@@ -24,6 +24,7 @@
 
 mod config;
 mod input;
+mod inspection;
 mod machine;
 mod view;
 

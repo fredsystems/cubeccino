@@ -513,6 +513,15 @@ Deliverable: boundary tests at 8 000, 12 000, 15 000, 15 001, 17 000 and
 17 001 ms (exact boundary semantics per the regulation text), and a test
 that `Cancel` during inspection returns to `Idle`.
 
+**Done.** The thresholds come from the Regulations of 2026-04-01: A3a1,
+A3b3/A3b4, A4d1/A4d1+ and A4d2/A4d2+. Exactly 15 000 ms is a `+2`, exactly
+17 000 ms is a DNF, and the warnings start at exactly 8 000 and 12 000 ms.
+Inspection is timed from the release that starts it. Its penalty is decided
+when the release starts the solve. An early release during inspection returns
+to `Inspecting` without resetting the countdown. A `Cancel` during inspection
+emits `Discarded`. Inspection never ends by itself. `lib.rs` gained the
+`mod inspection;` line, which the scope had not listed.
+
 #### 3.3 — Property tests
 
 Scope: `cubeccino-timer/Cargo.toml`, `cubeccino-timer/tests/properties.rs`,

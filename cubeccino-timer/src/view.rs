@@ -37,24 +37,29 @@ pub struct TimerView {
     pub inspection: Option<InspectionView>,
 }
 
-/// A snapshot of the inspection countdown.
+/// A snapshot of the inspection countdown (WCA Regulations, version April 1,
+/// 2026, article A3 and Regulation A4d).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct InspectionView {
-    /// Milliseconds of inspection left. Negative once the allowance is used.
+    /// Milliseconds left of the 15 second allowance (WCA Regulation A3a1).
+    /// Negative once the allowance is used. Inspection does not end by
+    /// itself, so it keeps decreasing until the solve starts or is cancelled.
     pub remaining_ms: i64,
-    /// Which spoken warning point has been reached.
+    /// Which warning point has been reached.
     pub warning: InspectionWarning,
-    /// The penalty the solve would receive if it started now.
+    /// The penalty the solve would receive if it started now: a `+2` from 15
+    /// seconds and a DNF from 17 seconds (WCA Regulations A4d1 and A4d2).
     pub pending_penalty: Penalty,
 }
 
-/// The inspection warning point that has been reached.
+/// The inspection warning point that has been reached (WCA Regulations,
+/// version April 1, 2026).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum InspectionWarning {
     /// No warning point reached yet.
     None,
-    /// Eight seconds of inspection have elapsed.
+    /// Eight seconds of inspection have elapsed (WCA Regulation A3b3).
     EightSeconds,
-    /// Twelve seconds of inspection have elapsed.
+    /// Twelve seconds of inspection have elapsed (WCA Regulation A3b4).
     TwelveSeconds,
 }
