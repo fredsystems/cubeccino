@@ -17,3 +17,11 @@ workspace = true
 [dependencies]
 conv2 = { workspace = true }
 cubeccino-core = { path = "../cubeccino-core" }
+
+[dev-dependencies]
+criterion = { workspace = true }
+proptest = { workspace = true }
+
+[[bench]]
+name = "best_average"
+harness = false

@@ -6,7 +6,7 @@
 //! Speedcubing statistics.
 //!
 //! Best and worst singles, means and WCA-style trimmed averages (ao5, ao12,
-//! aoN).
+//! aoN), and their rolling series over a chronological list of results.
 //!
 //! Rules for this crate (see the `cubeccino-wca-rules` skill):
 //!
@@ -20,7 +20,10 @@
 //!
 //! Functions take `&[SolveResult]`, so the crate does not depend on how solves
 //! are stored. Chronological order (oldest first) is the convention for any
-//! function where order matters; the functions here do not depend on it.
+//! function where order matters: the rolling functions ([`current_average`],
+//! [`best_average`], [`rolling_averages`]) slide a window over consecutive
+//! results, while the singles, [`mean_of`] and [`average_of`] do not depend on
+//! order.
 //!
 //! # Exact averages
 //!
@@ -38,9 +41,26 @@
 //! rounded up" ([`trim_count`]); sizes 6 to 11 trim one from each end like
 //! the average of 5. Fewer than 5 results are a mean ([`mean_of`]), not an
 //! average.
+//!
+//! # Rolling statistics
+//!
+//! A [`Window`] says what is computed over each run of consecutive results:
+//! [`Window::MeanOf`] (mo3, nothing trimmed) or [`Window::AverageOf`] (ao5,
+//! ao12, ..., trimmed by [`trim_count`]). Every window evaluates to exactly
+//! what [`mean_of`] or [`average_of`] gives for the same slice. A window that
+//! is not valid (`MeanOf(0)`, `AverageOf` below 5) never yields a value.
+//!
+//! [`best_average`] returns the best window with the index of its last
+//! result; when several windows are equally good the earliest wins, so a later
+//! equal average does not replace a personal best. [`best_average`] and
+//! [`rolling_averages`] share one sliding pass over an order-statistics
+//! structure, so a series of `N` results costs `O(N log N)`.
 
 mod average;
 mod basic;
+mod order_statistics;
+mod rolling;
 
 pub use average::{AverageResult, average_of, mean_of, trim_count};
 pub use basic::{best_single, worst_single};
+pub use rolling::{Window, best_average, current_average, rolling_averages};

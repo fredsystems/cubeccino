@@ -807,6 +807,21 @@ Deliverable: tests against a brute-force reference implementation in the
 test module (proptest over random result lists), and a Criterion benchmark
 for `best_average(10_000 results, 100)` with the baseline recorded here.
 
+**Done.** The window is a `Window { MeanOf(n), AverageOf(n) }` enum (the plan's
+`n`), because the summary needs a mean of 3 and "average of 3" is undefined;
+`MeanOf(0)` and `AverageOf(n < 5)` yield `None`. `best_average` returns the
+inclusive end index, and the earliest window wins ties. The order-statistics
+structure is a Fenwick tree over coordinate-compressed times in its own
+module, `order_statistics.rs`. The proptests compare against a brute-force
+`mean_of` / `average_of` per window. Workspace gained `criterion = "0.8.2"` and
+`proptest = "1.12.0"`.
+
+Criterion baseline (2026-11-29, maintainer workstation, two runs within 1%):
+
+| Benchmark                  | Baseline                        |
+| -------------------------- | ------------------------------- |
+| `best_average_10000_ao100` | 1.12 ms (1.118 ms – 1.122 ms)   |
+
 #### 5.3 — Session summary
 
 Scope: `cubeccino-stats/src/summary.rs`, `cubeccino-stats/src/lib.rs`.
