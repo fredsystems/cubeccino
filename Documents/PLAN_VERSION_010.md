@@ -1023,6 +1023,9 @@ from `cubeccino/`.
 
 Scheduling: Task 6, after 6.C4.
 
+**Done (2026-11-29).** `workspace_root()` anchors CSS, `serve`, markdownlint, typos and the
+lib-target probe; `serve` aliased `s` and grouped with `css`.
+
 #### 6.C6 — Storage error type and untested theme-persistence wiring
 
 Surface point: final Task 6 review of 6.3. `StorageError` hand-implements

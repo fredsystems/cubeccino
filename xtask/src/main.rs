@@ -12,11 +12,15 @@
 //!
 //! This crate is **not** production code. `color-eyre` is acceptable here.
 
-use std::{io, path::Path, process::Output};
+use std::{
+    io,
+    path::{Path, PathBuf},
+    process::Output,
+};
 
 use clap::{Parser, Subcommand, ValueEnum};
 use clap_verbosity_flag::{InfoLevel, Verbosity};
-use color_eyre::Result;
+use color_eyre::{Result, eyre::eyre};
 use duct::cmd;
 use tracing::level_filters::LevelFilter;
 use tracing_log::AsTrace;
@@ -109,19 +113,20 @@ enum Command {
         minify: bool,
     },
 
-    /// Check dependency licences, advisories, bans and sources with `cargo-deny`
-    #[command(visible_alias = "cd")]
-    Deny,
-
     /// Serve the app with hot reload, recompiling the stylesheet on change
     ///
     /// Runs Tailwind in watch mode alongside `dx serve` and stops Tailwind
     /// when `dx` exits.
+    #[command(visible_alias = "s")]
     Serve {
         /// The renderer to serve.
         #[arg(long, value_enum, default_value_t = ServePlatform::Web)]
         platform: ServePlatform,
     },
+
+    /// Check dependency licences, advisories, bans and sources with `cargo-deny`
+    #[command(visible_alias = "cd")]
+    Deny,
 
     /// Check for unused dependencies with `cargo-machete`
     #[command(visible_alias = "m")]
@@ -193,8 +198,8 @@ impl Command {
             Self::Css { watch, minify } => {
                 css(CssMode::from_flag(watch), CssOutput::from_flag(minify))
             }
-            Self::Deny => deny(),
             Self::Serve { platform } => serve(platform),
+            Self::Deny => deny(),
             Self::Machete => machete(),
             Self::Lint => lint(),
             Self::LintClippy => lint_clippy(),
@@ -337,6 +342,19 @@ fn serve_args(platform: ServePlatform) -> Vec<&'static str> {
     vec!["serve", "--package", APP_PACKAGE, "--platform", platform]
 }
 
+/// The workspace root, where every path in this file is relative to.
+///
+/// `cargo xtask` keeps the caller's working directory, so a bare relative
+/// path only works from the root. The xtask crate sits directly below the
+/// root, which makes its manifest directory's parent the root regardless of
+/// where the command is run from.
+fn workspace_root() -> Result<PathBuf> {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .map(Path::to_path_buf)
+        .ok_or_else(|| eyre!("the xtask manifest directory has no parent"))
+}
+
 /// Whether the compiled stylesheet at `output` still has to be generated.
 fn css_is_missing(output: &Path) -> bool {
     !output.exists()
@@ -347,7 +365,7 @@ fn css_is_missing(output: &Path) -> bool {
 /// The app embeds it with `asset!`, which fails the build when the file is
 /// absent, so every path that compiles the app calls this first.
 fn ensure_css() -> Result<()> {
-    if css_is_missing(Path::new(CSS_OUTPUT)) {
+    if css_is_missing(&workspace_root()?.join(CSS_OUTPUT)) {
         tracing::info!("compiling the missing stylesheet {CSS_OUTPUT}");
         css(CssMode::Once, CssOutput::Readable)?;
     }
@@ -440,7 +458,9 @@ fn coverage() -> Result<()> {
 
 /// Compile the Tailwind stylesheet.
 fn css(mode: CssMode, output: CssOutput) -> Result<()> {
-    cmd("tailwindcss", css_args(mode, output)).run_with_trace()?;
+    cmd("tailwindcss", css_args(mode, output))
+        .dir(workspace_root()?)
+        .run_with_trace()?;
     Ok(())
 }
 
@@ -450,10 +470,11 @@ fn css(mode: CssMode, output: CssOutput) -> Result<()> {
 /// whether `dx` succeeds or fails, and `dx`'s result is returned.
 fn serve(platform: ServePlatform) -> Result<()> {
     ensure_css()?;
-    let tailwind = cmd("tailwindcss", css_args(CssMode::Watch, CssOutput::Readable));
+    let root = workspace_root()?;
+    let tailwind = cmd("tailwindcss", css_args(CssMode::Watch, CssOutput::Readable)).dir(&root);
     tracing::info!("running command: {:?}", tailwind);
     let watcher = tailwind.start()?;
-    let dx = cmd("dx", serve_args(platform)).run_with_trace();
+    let dx = cmd("dx", serve_args(platform)).dir(&root).run_with_trace();
     // Tailwind is useless without `dx`; a failure to stop it must not hide
     // the result of the serve itself.
     if let Err(err) = watcher.kill() {
@@ -529,19 +550,22 @@ fn lint_markdown() -> Result<()> {
         "!**/.direnv",
         "!**/node_modules"
     )
+    .dir(workspace_root()?)
     .run_with_trace()?;
     Ok(())
 }
 
 /// Check for typos.
 fn lint_typos() -> Result<()> {
-    cmd!("typos").run_with_trace()?;
+    cmd!("typos").dir(workspace_root()?).run_with_trace()?;
     Ok(())
 }
 
 /// Fix typos.
 fn fix_typos() -> Result<()> {
-    cmd!("typos", "-w").run_with_trace()?;
+    cmd!("typos", "-w")
+        .dir(workspace_root()?)
+        .run_with_trace()?;
     Ok(())
 }
 
@@ -557,7 +581,7 @@ fn test_docs() -> Result<()> {
     libs.extend(LIB_SCOPE);
     libs.extend(["--doc", "--all-features"]);
     run_cargo(libs)?;
-    if package_has_lib_target(APP_PACKAGE) {
+    if package_has_lib_target(APP_PACKAGE)? {
         ensure_css()?;
         run_cargo(vec!["test", "-p", APP_PACKAGE, "--doc"])?;
     }
@@ -566,11 +590,12 @@ fn test_docs() -> Result<()> {
 
 /// Whether the app crate currently has a library target (doctests only run
 /// on library targets, and `cargo test --doc` errors without one).
-fn package_has_lib_target(package: &str) -> bool {
-    std::path::Path::new(package)
+fn package_has_lib_target(package: &str) -> Result<bool> {
+    Ok(workspace_root()?
+        .join(package)
         .join("src")
         .join("lib.rs")
-        .exists()
+        .exists())
 }
 
 /// Run unit and integration tests under cargo-nextest.
@@ -641,8 +666,8 @@ impl ExpressionExt for duct::Expression {
 #[cfg(test)]
 mod tests {
     use super::{
-        APP_TARGETS, AppTarget, Args, Command, CssMode, CssOutput, ServePlatform, app_clippy_args,
-        css_args, css_is_missing, serve_args,
+        APP_TARGETS, AppTarget, Args, CSS_INPUT, Command, CssMode, CssOutput, ServePlatform,
+        app_clippy_args, css_args, css_is_missing, serve_args, workspace_root,
     };
     use clap::{CommandFactory, Parser};
     use std::path::Path;
@@ -781,5 +806,12 @@ mod tests {
             panic!("expected the serve subcommand");
         };
         assert_eq!(platform, ServePlatform::Desktop);
+    }
+
+    #[test]
+    fn workspace_root_holds_the_manifest_and_the_stylesheet_source() {
+        let root = workspace_root().unwrap();
+        assert!(root.join("Cargo.toml").exists());
+        assert!(root.join(CSS_INPUT).exists());
     }
 }
