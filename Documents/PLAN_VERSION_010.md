@@ -853,6 +853,11 @@ does not exist. Add a unit test for the "needs CSS" predicate.
 Deliverable: `cargo xtask check-app` passes from a clean checkout; `dx
 serve --package cubeccino --platform web` shows the page styled in mocha.
 
+**Done (2026-11-29).** `ensure_css` runs before `check_app`, `coverage` and the app
+passes of `test_libs` / `test_docs`; `cargo xtask serve [--platform web|desktop]`
+added. `MAIN_CSS` carries a reasoned `#[expect(clippy::volatile_composites)]` for
+manganis's `read_volatile`. Visual mocha check is the maintainer's; see 6.C1.
+
 #### 6.2 — Theme types and switching
 
 Scope: `cubeccino/Cargo.toml`, `cubeccino/src/main.rs`, `cubeccino/src/app.rs`,
@@ -893,6 +898,29 @@ the `md` breakpoint. Only catppuccin tokens.
 Deliverable: `dx serve` renders the layout at desktop and phone widths;
 screenshots attached to the PR for maintainer review (MAINTAINER sign-off on
 the look before Task 7).
+
+#### 6.C1 — CI pre-commit clippy on a clean checkout
+
+Surface point: 6.1. `asset!("/assets/main.css")` fails to compile when the
+gitignored stylesheet is absent. The shared `clippy` pre-commit hook runs
+`cargo clippy --workspace --all-targets` (the app included) and, in
+`.github/workflows/ci.yml`, `pre-commit run --all-files` runs before any
+`cargo xtask` command, so on a fresh CI checkout the hook fails with "Asset at
+/assets/main.css doesn't exist" (reproduced locally by removing the file).
+
+Impact: the `build-and-check` CI job fails on the Task 6 PR; a fresh local clone
+fails the clippy hook until any xtask app path has run.
+
+Scope of fix: `.github/workflows/ci.yml` (outside every Task 6 subtask's scope).
+
+Approach: run `cargo xtask css` before `pre-commit run --all-files` in the
+`build-and-check` step. An alternative (a `build.rs` in the app generating the
+stylesheet) is a design decision for the orchestrator.
+
+Verification: CI `build-and-check` passes on the Task 6 PR from a clean checkout.
+
+Scheduling: Task 6, before merge; needs the orchestrator to grant the
+`ci.yml` scope or choose the alternative.
 
 ---
 

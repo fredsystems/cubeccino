@@ -12,9 +12,9 @@
 //!
 //! This crate is **not** production code. `color-eyre` is acceptable here.
 
-use std::{io, process::Output};
+use std::{io, path::Path, process::Output};
 
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use clap_verbosity_flag::{InfoLevel, Verbosity};
 use color_eyre::Result;
 use duct::cmd;
@@ -113,6 +113,16 @@ enum Command {
     #[command(visible_alias = "cd")]
     Deny,
 
+    /// Serve the app with hot reload, recompiling the stylesheet on change
+    ///
+    /// Runs Tailwind in watch mode alongside `dx serve` and stops Tailwind
+    /// when `dx` exits.
+    Serve {
+        /// The renderer to serve.
+        #[arg(long, value_enum, default_value_t = ServePlatform::Web)]
+        platform: ServePlatform,
+    },
+
     /// Check for unused dependencies with `cargo-machete`
     #[command(visible_alias = "m")]
     Machete,
@@ -184,6 +194,7 @@ impl Command {
                 css(CssMode::from_flag(watch), CssOutput::from_flag(minify))
             }
             Self::Deny => deny(),
+            Self::Serve { platform } => serve(platform),
             Self::Machete => machete(),
             Self::Lint => lint(),
             Self::LintClippy => lint_clippy(),
@@ -308,6 +319,41 @@ fn css_args(mode: CssMode, output: CssOutput) -> Vec<&'static str> {
     args
 }
 
+/// The `dx serve` platform selected by `cargo xtask serve`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum ServePlatform {
+    /// The browser renderer.
+    Web,
+    /// The native desktop renderer.
+    Desktop,
+}
+
+/// The `dx` arguments serving the app on one [`ServePlatform`].
+fn serve_args(platform: ServePlatform) -> Vec<&'static str> {
+    let platform = match platform {
+        ServePlatform::Web => "web",
+        ServePlatform::Desktop => "desktop",
+    };
+    vec!["serve", "--package", APP_PACKAGE, "--platform", platform]
+}
+
+/// Whether the compiled stylesheet at `output` still has to be generated.
+fn css_is_missing(output: &Path) -> bool {
+    !output.exists()
+}
+
+/// Compile the stylesheet once if it has not been generated yet.
+///
+/// The app embeds it with `asset!`, which fails the build when the file is
+/// absent, so every path that compiles the app calls this first.
+fn ensure_css() -> Result<()> {
+    if css_is_missing(Path::new(CSS_OUTPUT)) {
+        tracing::info!("compiling the missing stylesheet {CSS_OUTPUT}");
+        css(CssMode::Once, CssOutput::Readable)?;
+    }
+    Ok(())
+}
+
 /// Run the full CI pipeline.
 ///
 /// Ordered for fast feedback: lint first (cheapest), then rustdoc, the
@@ -345,6 +391,7 @@ fn check() -> Result<()> {
 
 /// Clippy with warnings denied over the app crate, once per [`APP_TARGETS`].
 fn check_app() -> Result<()> {
+    ensure_css()?;
     for app in APP_TARGETS {
         run_cargo(app_clippy_args(app))?;
     }
@@ -380,6 +427,7 @@ fn check_docs() -> Result<()> {
 
 /// Generate an lcov coverage report under cargo-nextest.
 fn coverage() -> Result<()> {
+    ensure_css()?;
     run_cargo(vec![
         "llvm-cov",
         "nextest",
@@ -393,6 +441,25 @@ fn coverage() -> Result<()> {
 /// Compile the Tailwind stylesheet.
 fn css(mode: CssMode, output: CssOutput) -> Result<()> {
     cmd("tailwindcss", css_args(mode, output)).run_with_trace()?;
+    Ok(())
+}
+
+/// Serve the app on `platform` with the stylesheet recompiling on change.
+///
+/// Tailwind runs in the background for as long as `dx` does; it is stopped
+/// whether `dx` succeeds or fails, and `dx`'s result is returned.
+fn serve(platform: ServePlatform) -> Result<()> {
+    ensure_css()?;
+    let tailwind = cmd("tailwindcss", css_args(CssMode::Watch, CssOutput::Readable));
+    tracing::info!("running command: {:?}", tailwind);
+    let watcher = tailwind.start()?;
+    let dx = cmd("dx", serve_args(platform)).run_with_trace();
+    // Tailwind is useless without `dx`; a failure to stop it must not hide
+    // the result of the serve itself.
+    if let Err(err) = watcher.kill() {
+        tracing::warn!("failed to stop tailwindcss: {err}");
+    }
+    dx?;
     Ok(())
 }
 
@@ -491,6 +558,7 @@ fn test_docs() -> Result<()> {
     libs.extend(["--doc", "--all-features"]);
     run_cargo(libs)?;
     if package_has_lib_target(APP_PACKAGE) {
+        ensure_css()?;
         run_cargo(vec!["test", "-p", APP_PACKAGE, "--doc"])?;
     }
     Ok(())
@@ -519,6 +587,7 @@ fn test_libs() -> Result<()> {
 
     // Default target selection for the app: it may not have a library target,
     // and cargo's defaults already leave benchmarks out.
+    ensure_css()?;
     run_cargo(vec![
         "nextest",
         "run",
@@ -572,9 +641,11 @@ impl ExpressionExt for duct::Expression {
 #[cfg(test)]
 mod tests {
     use super::{
-        APP_TARGETS, AppTarget, Args, Command, CssMode, CssOutput, app_clippy_args, css_args,
+        APP_TARGETS, AppTarget, Args, Command, CssMode, CssOutput, ServePlatform, app_clippy_args,
+        css_args, css_is_missing, serve_args,
     };
     use clap::{CommandFactory, Parser};
+    use std::path::Path;
 
     #[test]
     fn cli_definition_is_consistent() {
@@ -664,5 +735,51 @@ mod tests {
         };
         assert!(watch);
         assert!(!minify);
+    }
+
+    #[test]
+    fn existing_stylesheet_is_not_missing() {
+        let existing = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+        assert!(!css_is_missing(&existing));
+    }
+
+    #[test]
+    fn absent_stylesheet_is_missing() {
+        let absent = Path::new(env!("CARGO_MANIFEST_DIR")).join("no-such-stylesheet.css");
+        assert!(css_is_missing(&absent));
+    }
+
+    #[test]
+    fn serving_web_selects_the_web_platform() {
+        assert_eq!(
+            serve_args(ServePlatform::Web),
+            ["serve", "--package", "cubeccino", "--platform", "web"]
+        );
+    }
+
+    #[test]
+    fn serving_desktop_selects_the_desktop_platform() {
+        assert_eq!(
+            serve_args(ServePlatform::Desktop),
+            ["serve", "--package", "cubeccino", "--platform", "desktop"]
+        );
+    }
+
+    #[test]
+    fn serve_defaults_to_the_web_platform() {
+        let args = Args::try_parse_from(["cargo xtask", "serve"]).unwrap();
+        let Command::Serve { platform } = args.command else {
+            panic!("expected the serve subcommand");
+        };
+        assert_eq!(platform, ServePlatform::Web);
+    }
+
+    #[test]
+    fn serve_accepts_the_desktop_platform() {
+        let args = Args::try_parse_from(["cargo xtask", "serve", "--platform", "desktop"]).unwrap();
+        let Command::Serve { platform } = args.command else {
+            panic!("expected the serve subcommand");
+        };
+        assert_eq!(platform, ServePlatform::Desktop);
     }
 }
