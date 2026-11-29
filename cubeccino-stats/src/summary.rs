@@ -19,9 +19,16 @@ use crate::rolling::{Window, best_average, current_average};
 /// [`SessionSummary::current`] and [`SessionSummary::best`]: a mean of 3 and
 /// the averages of 5, 12, 50 and 100.
 ///
-/// The mean of 3 is the WCA mean (Regulations 9f10 and 9f11: any DNF makes it a
-/// DNF). The average of 5 is the WCA average (Regulations 9f8 and 9f9); the
-/// larger averages follow the trimming convention of [`crate::trim_count`].
+/// For the mean of 3 the WCA rule (Regulations 9f10 and 9f11: any DNF makes it
+/// a DNF) is applied to the results as given. For the average of 5 the WCA
+/// trimming and DNF rules (Regulations 9f8 and 9f9) are applied the same way;
+/// the larger averages follow the trimming convention of
+/// [`crate::trim_count`].
+///
+/// The results are averaged as given and are not truncated to the hundredths
+/// that Regulation 9f1 records (nor to whole seconds from 10 minutes, 9f2). A
+/// caller that wants summaries to match WCA-recorded singles maps each single
+/// to its recorded value first.
 pub const SUMMARY_WINDOWS: [Window; 5] = [
     Window::MeanOf(3),
     Window::AverageOf(5),

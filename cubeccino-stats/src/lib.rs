@@ -35,12 +35,18 @@
 //!
 //! # Trimming
 //!
-//! An average of 5 is the WCA average (Regulations 9f8 and 9f9): the best and
-//! worst results are removed and a DNF counts as the worst. Larger averages
-//! use a community convention, not a WCA rule: "5% trimmed from each end,
-//! rounded up" ([`trim_count`]); sizes 6 to 11 trim one from each end like
-//! the average of 5. Fewer than 5 results are a mean ([`mean_of`]), not an
-//! average.
+//! For an average of 5 the WCA trimming and DNF rules (Regulations 9f8 and
+//! 9f9) are applied to the results as given: the best and worst results are
+//! removed and a DNF counts as the worst. Larger averages use a community
+//! convention, not a WCA rule: "5% trimmed from each end, rounded up"
+//! ([`trim_count`]); sizes 6 to 11 trim one from each end like the average of
+//! 5. Fewer than 5 results are a mean ([`mean_of`]), not an average.
+//!
+//! The crate is precision-agnostic: it averages the results it is given and
+//! does not truncate singles. A caller that wants averages to match
+//! WCA-recorded singles (Regulation 9f1 truncates to hundredths under 10
+//! minutes, and 9f2 records whole seconds from 10 minutes) maps each single to
+//! its recorded value before calling.
 //!
 //! # Rolling statistics
 //!
@@ -63,7 +69,8 @@
 //! [`SUMMARY_WINDOWS`] (mo3, ao5, ao12, ao50, ao100), and the session mean.
 //! The session mean is the mean of the finished solves, DNFs excluded (what
 //! csTimer shows as "mean (n/m)"). That is a community convention, not a WCA
-//! rule: the WCA mean of 3 is a DNF when any solve is a DNF.
+//! rule: for the mean of 3 the WCA rule (Regulations 9f10 and 9f11) makes it a
+//! DNF when any solve is a DNF.
 
 mod average;
 mod basic;

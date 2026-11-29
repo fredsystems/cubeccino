@@ -42,9 +42,12 @@ pub enum Window {
     /// The trimmed average of `n` consecutive results (ao5, ao12, ...), trimmed
     /// by `trim_count(n)` (see [`trim_count`]) from each end.
     ///
-    /// For `n = 5` this is the WCA average (Regulations 9f8 and 9f9). For other
-    /// sizes the trimming is a community convention. Fewer than 5 results do
-    /// not form an average, so `AverageOf(n)` with `n < 5` is not a window.
+    /// For `n = 5` the WCA trimming and DNF rules (Regulations 9f8 and 9f9)
+    /// are applied to the results as given; the results are not truncated to
+    /// the hundredths that Regulation 9f1 records, so a caller that wants that
+    /// maps each single to its recorded value first. For other sizes the
+    /// trimming is a community convention. Fewer than 5 results do not form an
+    /// average, so `AverageOf(n)` with `n < 5` is not a window.
     AverageOf(usize),
 }
 
@@ -334,14 +337,62 @@ mod tests {
         millis.iter().map(|&m| t(m)).collect()
     }
 
-    fn mean(sum_millis: u64, count: u32) -> AverageResult {
-        AverageResult::Mean {
-            sum_millis,
-            count: NonZeroU32::new(count).unwrap(),
+    const DNF_AVG: Option<AverageResult> = Some(AverageResult::Dnf);
+
+    /// The exact fields of an average, so equality is structural and not only
+    /// by value: `AverageResult` equality would accept `{14, 1}` for `{42, 3}`.
+    #[derive(Debug, PartialEq, Eq)]
+    enum Parts {
+        Dnf,
+        Mean { sum_millis: u64, count: u32 },
+    }
+
+    fn parts(average: AverageResult) -> Parts {
+        match average {
+            AverageResult::Mean { sum_millis, count } => Parts::Mean {
+                sum_millis,
+                count: count.get(),
+            },
+            AverageResult::Dnf => Parts::Dnf,
         }
     }
 
-    const DNF_AVG: Option<AverageResult> = Some(AverageResult::Dnf);
+    fn all_parts(series: &[Option<AverageResult>]) -> Vec<Option<Parts>> {
+        series.iter().map(|entry| entry.map(parts)).collect()
+    }
+
+    /// The expected structure of a mean entry in a series.
+    const fn mean_parts(sum_millis: u64, count: u32) -> Parts {
+        Parts::Mean { sum_millis, count }
+    }
+
+    const DNF_PARTS: Option<Parts> = Some(Parts::Dnf);
+
+    /// Asserts that `actual` is a `Mean` with exactly this sum and count.
+    #[track_caller]
+    fn assert_mean(actual: Option<AverageResult>, sum_millis: u64, count: u32) {
+        assert_eq!(
+            actual.map(parts),
+            Some(mean_parts(sum_millis, count)),
+            "structure of {actual:?}"
+        );
+    }
+
+    /// Asserts that `actual` is a `Mean` with exactly this sum and count, ending
+    /// at exactly this index.
+    #[track_caller]
+    fn assert_best_mean(
+        actual: Option<(AverageResult, usize)>,
+        sum_millis: u64,
+        count: u32,
+        end: usize,
+    ) {
+        assert_eq!(
+            actual.map(|(average, index)| (parts(average), index)),
+            Some((Parts::Mean { sum_millis, count }, end)),
+            "structure of {actual:?}"
+        );
+    }
 
     // Window
 
@@ -384,23 +435,14 @@ mod tests {
     #[test]
     fn current_average_uses_only_the_last_results() {
         let results = times(&[500, 10_000, 11_000, 12_000]);
-        assert_eq!(
-            current_average(&results, Window::MeanOf(3)),
-            Some(mean(33_000, 3))
-        );
-        assert_eq!(
-            current_average(&results, Window::MeanOf(4)),
-            Some(mean(33_500, 4))
-        );
+        assert_mean(current_average(&results, Window::MeanOf(3)), 33_000, 3);
+        assert_mean(current_average(&results, Window::MeanOf(4)), 33_500, 4);
     }
 
     #[test]
     fn current_average_of_a_trimmed_window_removes_best_and_worst() {
         let results = times(&[1, 10_000, 11_000, 12_000, 13_000, 40_000]);
-        assert_eq!(
-            current_average(&results, Window::AverageOf(5)),
-            Some(mean(36_000, 3))
-        );
+        assert_mean(current_average(&results, Window::AverageOf(5)), 36_000, 3);
     }
 
     #[test]
@@ -441,35 +483,23 @@ mod tests {
     #[test]
     fn best_average_end_index_is_the_last_result_of_the_window() {
         let results = times(&[20_000, 20_000, 20_000, 10_000, 10_000, 10_000, 20_000]);
-        assert_eq!(
-            best_average(&results, Window::MeanOf(3)),
-            Some((mean(30_000, 3), 5))
-        );
+        assert_best_mean(best_average(&results, Window::MeanOf(3)), 30_000, 3, 5);
     }
 
     #[test]
     fn best_average_of_exactly_one_window_ends_at_its_last_result() {
         let results = times(&[3_000, 1_000, 2_000]);
-        assert_eq!(
-            best_average(&results, Window::MeanOf(3)),
-            Some((mean(6_000, 3), 2))
-        );
+        assert_best_mean(best_average(&results, Window::MeanOf(3)), 6_000, 3, 2);
     }
 
     #[test]
     fn best_average_tie_goes_to_the_earliest_window() {
         let results = times(&[10_000; 6]);
-        assert_eq!(
-            best_average(&results, Window::MeanOf(3)),
-            Some((mean(30_000, 3), 2))
-        );
+        assert_best_mean(best_average(&results, Window::MeanOf(3)), 30_000, 3, 2);
         let results = times(&[10_000, 12_000, 14_000, 12_000, 14_000, 10_000, 12_000]);
         // Windows ending at 2, 3, 4, 5 and 6 are 12.00, 12.67, 13.33, 12.00
         // and 12.00: the first of the equal bests is at index 2.
-        assert_eq!(
-            best_average(&results, Window::MeanOf(3)),
-            Some((mean(36_000, 3), 2))
-        );
+        assert_best_mean(best_average(&results, Window::MeanOf(3)), 36_000, 3, 2);
     }
 
     #[test]
@@ -488,10 +518,7 @@ mod tests {
     #[test]
     fn best_average_prefers_any_mean_to_a_dnf_window() {
         let results = [DNF, DNF, DNF, t(5_000), t(6_000), t(7_000)];
-        assert_eq!(
-            best_average(&results, Window::MeanOf(3)),
-            Some((mean(18_000, 3), 5))
-        );
+        assert_best_mean(best_average(&results, Window::MeanOf(3)), 18_000, 3, 5);
     }
 
     #[test]
@@ -500,10 +527,7 @@ mod tests {
         // to 37034 ms, one millisecond less. The tie among those is won by
         // the earliest, which ends at index 3.
         let results = times(&[12_345, 12_345, 12_345, 12_344, 12_345, 12_345]);
-        assert_eq!(
-            best_average(&results, Window::MeanOf(3)),
-            Some((mean(37_034, 3), 3))
-        );
+        assert_best_mean(best_average(&results, Window::MeanOf(3)), 37_034, 3, 3);
     }
 
     // rolling_averages
@@ -554,25 +578,19 @@ mod tests {
         let results = times(&[10_000, 11_000, 12_000, 13_000, 40_000, 20_000, 14_000]);
         let series = rolling_averages(&results, Window::AverageOf(5));
         assert_eq!(
-            series,
+            all_parts(&series),
             vec![
                 None,
                 None,
                 None,
                 None,
-                Some(mean(36_000, 3)),
-                Some(mean(45_000, 3)),
-                Some(mean(47_000, 3)),
+                Some(mean_parts(36_000, 3)),
+                Some(mean_parts(45_000, 3)),
+                Some(mean_parts(47_000, 3)),
             ]
         );
-        assert_eq!(
-            best_average(&results, Window::AverageOf(5)),
-            Some((mean(36_000, 3), 4))
-        );
-        assert_eq!(
-            current_average(&results, Window::AverageOf(5)),
-            Some(mean(47_000, 3))
-        );
+        assert_best_mean(best_average(&results, Window::AverageOf(5)), 36_000, 3, 4);
+        assert_mean(current_average(&results, Window::AverageOf(5)), 47_000, 3);
     }
 
     #[test]
@@ -587,15 +605,15 @@ mod tests {
             t(15_000),
         ];
         assert_eq!(
-            rolling_averages(&results, Window::AverageOf(5)),
+            all_parts(&rolling_averages(&results, Window::AverageOf(5))),
             vec![
                 None,
                 None,
                 None,
                 None,
-                Some(mean(36_000, 3)),
-                Some(mean(39_000, 3)),
-                Some(mean(42_000, 3)),
+                Some(mean_parts(36_000, 3)),
+                Some(mean_parts(39_000, 3)),
+                Some(mean_parts(42_000, 3)),
             ]
         );
     }
@@ -612,21 +630,18 @@ mod tests {
             t(15_000),
         ];
         assert_eq!(
-            rolling_averages(&results, Window::AverageOf(5)),
+            all_parts(&rolling_averages(&results, Window::AverageOf(5))),
             vec![
                 None,
                 None,
                 None,
                 None,
-                DNF_AVG,
-                DNF_AVG,
-                Some(mean(42_000, 3)),
+                DNF_PARTS,
+                DNF_PARTS,
+                Some(mean_parts(42_000, 3)),
             ]
         );
-        assert_eq!(
-            best_average(&results, Window::AverageOf(5)),
-            Some((mean(42_000, 3), 6))
-        );
+        assert_best_mean(best_average(&results, Window::AverageOf(5)), 42_000, 3, 6);
     }
 
     #[test]
@@ -641,21 +656,18 @@ mod tests {
             t(15_000),
         ];
         assert_eq!(
-            rolling_averages(&results, Window::MeanOf(3)),
+            all_parts(&rolling_averages(&results, Window::MeanOf(3))),
             vec![
                 None,
                 None,
-                Some(mean(33_000, 3)),
-                DNF_AVG,
-                DNF_AVG,
-                DNF_AVG,
-                Some(mean(42_000, 3)),
+                Some(mean_parts(33_000, 3)),
+                DNF_PARTS,
+                DNF_PARTS,
+                DNF_PARTS,
+                Some(mean_parts(42_000, 3)),
             ]
         );
-        assert_eq!(
-            best_average(&results, Window::MeanOf(3)),
-            Some((mean(33_000, 3), 2))
-        );
+        assert_best_mean(best_average(&results, Window::MeanOf(3)), 33_000, 3, 2);
     }
 
     #[test]
@@ -680,7 +692,7 @@ mod tests {
         }
         let results = times(&millis);
         let series = rolling_averages(&results, Window::AverageOf(100));
-        assert_eq!(series.last().copied().flatten(), Some(mean(900_000, 90)));
+        assert_mean(series.last().copied().flatten(), 900_000, 90);
         assert_eq!(series.iter().filter(|entry| entry.is_some()).count(), 1);
     }
 
@@ -721,28 +733,6 @@ mod tests {
 
     fn reference_current(results: &[SolveResult], window: Window) -> Option<AverageResult> {
         reference_rolling(results, window).last().copied().flatten()
-    }
-
-    /// The exact fields of an average, so equality is structural and not only
-    /// by value.
-    #[derive(Debug, PartialEq, Eq)]
-    enum Parts {
-        Dnf,
-        Mean { sum_millis: u64, count: u32 },
-    }
-
-    fn parts(average: AverageResult) -> Parts {
-        match average {
-            AverageResult::Mean { sum_millis, count } => Parts::Mean {
-                sum_millis,
-                count: count.get(),
-            },
-            AverageResult::Dnf => Parts::Dnf,
-        }
-    }
-
-    fn all_parts(series: &[Option<AverageResult>]) -> Vec<Option<Parts>> {
-        series.iter().map(|entry| entry.map(parts)).collect()
     }
 
     fn result_strategy(max_millis: u32) -> impl Strategy<Value = SolveResult> {

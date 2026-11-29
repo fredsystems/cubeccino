@@ -791,7 +791,9 @@ DNFs; mo3 with a DNF; trim counts for 5, 12, 50, 100, 1000; ties.
 Dnf`, with hand-written `Eq`/`Ord` by exact value (`u128` cross-multiplication,
 DNF last) and no `Hash`; `format(precision)` goes through `format_average`.
 `trim_count` uses the 5% formula for every `n >= 5` (6–11 trim one, like ao5).
-More than `u32::MAX` results give `None`. `conv2 = "0.4.2"` added to the workspace.
+More than `u32::MAX` counted results give `None`: all results for
+`mean_of`, the results left after trimming for `average_of`. `conv2 =
+"0.4.2"` added to the workspace.
 
 #### 5.2 — Rolling statistics
 
@@ -858,19 +860,26 @@ and count, so a wrong count with an equal value fails.
   disagree with itself: five singles of 10.009 s each show as `10.00`, but
   their ao5 (30 027 / 3 ms) shows as `10.01`, where a WCA scorecard gives
   `10.00`. A StackMat (hundredths only) is unaffected.
-- Scope of fix: `cubeccino-stats` (`average.rs`, `rolling.rs`,
-  `summary.rs`), possibly a truncation helper exported from
-  `cubeccino-core/src/display.rs`, and `Documents/DESIGN_DECISIONS.md`.
-- Approach (needs a maintainer decision): either (a) a precision argument to
-  the averaging functions that truncates each single with the same function
-  `format_result` uses before summing in `Hundredths`, or (b) record "averages
-  use the full resolution of the source" as a documented convention in
-  `DESIGN_DECISIONS.md`.
-- Verification: a test with five 10.009 s singles whose expected ao5 display
-  matches the chosen rule.
-- Scheduling: decision escalated to the orchestrator and maintainer at the
-  end of Task 5. Implementation in Task 7, before the statistics panel
-  displays averages; Task 7 is the first consumer that formats them.
+- Decision (orchestrator, 2026-11-29, while the maintainer is away; may be
+  revisited): option (a), implemented at the caller. `cubeccino-stats` stays
+  precision-agnostic and averages whatever results it is given (its docs say
+  so). When the display precision is `Hundredths`, the app first maps each
+  single to its WCA-recorded value: truncated to hundredths under 10
+  minutes (Regulation 9f1) and to whole seconds from 10 minutes (Regulation
+  9f2). It then passes those to the statistics functions, so the singles
+  shown and the averages agree, as on a WCA scorecard. `Thousandths` passes
+  the raw milliseconds.
+- Scope of fix: `cubeccino-core/src/display.rs` (the truncation helper) and
+  the app's statistics wiring. `cubeccino-stats` is unchanged.
+- Approach: a `SolveResult::recorded(precision) -> SolveResult` (or an
+  equivalent free function) next to `format_result`, sharing its truncation
+  rule so the two cannot drift; the app maps the session's results through it
+  before calling `summarize` and the rolling functions.
+- Verification: a test where truncation changes the rounded hundredth: five
+  10.009 s singles give an ao5 of `10.00` in `Hundredths` (recorded singles)
+  and `10.009` in `Thousandths` (raw milliseconds).
+- Scheduling: Task 7, which owns both the core helper and the app wiring,
+  before the statistics panel displays averages.
 
 ##### 5.C2 — First-party path dependency without a version or workspace entry
 

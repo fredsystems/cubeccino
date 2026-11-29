@@ -213,18 +213,26 @@ pub fn mean_of(results: &[SolveResult]) -> Option<AverageResult> {
 /// worst results first. If there are more than `t` DNFs, a DNF would be
 /// counted and the average is a DNF.
 ///
-/// For an average of 5 this is the WCA average: the best and worst results are
-/// removed and the mean of the remaining three is taken (Regulation 9f8); one
-/// DNF is allowed because it is removed as the worst, and two or more make the
-/// average a DNF (Regulation 9f9). For other sizes the trim and the DNF rule
-/// are a community convention, not a WCA rule.
+/// For an average of 5 the WCA trimming and DNF rules are applied to the
+/// results as given: the best and worst results are removed and the mean of
+/// the remaining three is taken (Regulation 9f8); one DNF is allowed because
+/// it is removed as the worst, and two or more make the average a DNF
+/// (Regulation 9f9). For other sizes the trim and the DNF rule are a community
+/// convention, not a WCA rule.
+///
+/// The results are averaged exactly as passed in: this crate does not
+/// truncate singles. A caller that wants averages to match WCA-recorded
+/// singles (Regulation 9f1 truncates to hundredths under 10 minutes, and 9f2
+/// records whole seconds from 10 minutes) maps each single to its recorded
+/// value before calling.
 ///
 /// Results are in any order; the order does not matter here. Ties are
 /// harmless: equal results are interchangeable, so removing any of them leaves
 /// the same sum.
 ///
-/// Also `None` if there are more than `u32::MAX` results, because the count
-/// cannot be represented; that is unreachable in practice.
+/// Also `None` if there are more than `u32::MAX` counted results (after
+/// trimming), because the count cannot be represented; that is unreachable in
+/// practice.
 ///
 /// # Examples
 ///
@@ -312,6 +320,23 @@ mod tests {
         }
     }
 
+    /// Asserts that `actual` is a `Mean` with exactly this sum and count.
+    /// `AverageResult` equality is by value, so comparing against `mean(..)`
+    /// would also accept `{14, 1}` for `{42, 3}`.
+    #[track_caller]
+    fn assert_mean(actual: Option<AverageResult>, sum_millis: u64, count: u32) {
+        match actual {
+            Some(AverageResult::Mean {
+                sum_millis: actual_sum,
+                count: actual_count,
+            }) => {
+                assert_eq!(actual_sum, sum_millis, "sum of {actual:?}");
+                assert_eq!(actual_count.get(), count, "count of {actual:?}");
+            }
+            other => panic!("expected Some(Mean {{ {sum_millis}, {count} }}), got {other:?}"),
+        }
+    }
+
     // trim_count
 
     #[test]
@@ -358,10 +383,7 @@ mod tests {
 
     #[test]
     fn mean_of_three_keeps_the_exact_sum_and_count() {
-        assert_eq!(
-            mean_of(&times(&[10_000, 11_000, 12_345])),
-            Some(mean(33_345, 3))
-        );
+        assert_mean(mean_of(&times(&[10_000, 11_000, 12_345])), 33_345, 3);
     }
 
     #[test]
@@ -379,24 +401,22 @@ mod tests {
 
     #[test]
     fn mean_of_one_result_is_that_result() {
-        assert_eq!(mean_of(&[t(9_870)]), Some(mean(9_870, 1)));
+        assert_mean(mean_of(&[t(9_870)]), 9_870, 1);
         assert_eq!(mean_of(&[DNF]), Some(AverageResult::Dnf));
     }
 
     #[test]
     fn mean_of_does_not_trim() {
-        assert_eq!(
+        assert_mean(
             mean_of(&times(&[1_000, 2_000, 3_000, 4_000, 100_000])),
-            Some(mean(110_000, 5))
+            110_000,
+            5,
         );
     }
 
     #[test]
     fn mean_of_the_maximum_time_keeps_the_exact_sum() {
-        assert_eq!(
-            mean_of(&times(&[86_400_000, 86_400_000])),
-            Some(mean(172_800_000, 2))
-        );
+        assert_mean(mean_of(&times(&[86_400_000, 86_400_000])), 172_800_000, 2);
     }
 
     // average_of
@@ -410,13 +430,13 @@ mod tests {
     #[test]
     fn average_of_five_without_dnf_removes_best_and_worst() {
         let results = times(&[11_000, 9_000, 40_000, 10_000, 12_000]);
-        assert_eq!(average_of(&results), Some(mean(33_000, 3)));
+        assert_mean(average_of(&results), 33_000, 3);
     }
 
     #[test]
     fn average_of_five_with_one_dnf_removes_it_as_the_worst() {
         let results = [t(11_000), DNF, t(9_000), t(10_000), t(12_000)];
-        assert_eq!(average_of(&results), Some(mean(33_000, 3)));
+        assert_mean(average_of(&results), 33_000, 3);
     }
 
     #[test]
@@ -435,13 +455,13 @@ mod tests {
         // Two equal bests and two equal worsts: only one of each is removed,
         // so the counted results are a best, a worst and the middle one.
         let results = times(&[9_000, 9_000, 10_000, 15_000, 15_000]);
-        assert_eq!(average_of(&results), Some(mean(34_000, 3)));
+        assert_mean(average_of(&results), 34_000, 3);
     }
 
     #[test]
     fn average_of_five_with_all_equal_results_is_that_value() {
         let results = times(&[10_000; 5]);
-        assert_eq!(average_of(&results), Some(mean(30_000, 3)));
+        assert_mean(average_of(&results), 30_000, 3);
     }
 
     #[test]
@@ -450,7 +470,7 @@ mod tests {
         results[7] = DNF;
         results[3] = t(5_000);
         // Best (5.00) and the DNF are removed; ten 10.00 results remain.
-        assert_eq!(average_of(&results), Some(mean(100_000, 10)));
+        assert_mean(average_of(&results), 100_000, 10);
     }
 
     #[test]
@@ -468,7 +488,7 @@ mod tests {
             results[slot] = DNF;
         }
         // Three DNFs are the three worst; the three best are 10.00 as well.
-        assert_eq!(average_of(&results), Some(mean(440_000, 44)));
+        assert_mean(average_of(&results), 440_000, 44);
         results[0] = DNF;
         assert_eq!(average_of(&results), Some(AverageResult::Dnf));
     }
@@ -497,11 +517,12 @@ mod tests {
 
     #[test]
     fn exact_mean_keeps_sum_and_count() {
-        assert_eq!(exact_mean(42, 3), Some(mean(42, 3)));
-        assert_eq!(exact_mean(0, 1), Some(mean(0, 1)));
-        assert_eq!(
+        assert_mean(exact_mean(42, 3), 42, 3);
+        assert_mean(exact_mean(0, 1), 0, 1);
+        assert_mean(
             exact_mean(7, usize::try_from(u32::MAX).unwrap()),
-            Some(mean(7, u32::MAX))
+            7,
+            u32::MAX,
         );
     }
 
@@ -572,7 +593,7 @@ mod tests {
     fn format_rounds_the_exact_mean_once() {
         let results = times(&[12_344, 12_345, 12_345]);
         let result = mean_of(&results).unwrap();
-        assert_eq!(result, mean(37_034, 3));
+        assert_mean(Some(result), 37_034, 3);
         // Rounding to 12.345 first and then to the hundredth would give 12.35.
         assert_eq!(result.format(Precision::Hundredths), "12.34");
         assert_eq!(result.format(Precision::Thousandths), "12.345");
