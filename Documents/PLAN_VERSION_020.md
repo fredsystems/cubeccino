@@ -46,7 +46,8 @@ stopped), and solves flow into the same log as keyboard solves.
 - **App adapter**: maps StackMat status transitions to `cubeccino-timer`
   inputs; the timer gains an external-time mode in which `SolveFinished`
   carries the StackMat's final time rather than a host-measured one. New
-  `TimingSource::Stackmat` solves record the packet `Resolution`.
+  `TimingSource::Stackmat` solves record the packet `Resolution`. This is
+  cleanup entry 3.C4 in `PLAN_VERSION_010.md`, scheduled to Task 12.
 - **Inspection with a StackMat**: the app's inspection countdown starts with
   a key press or tap and ends when the StackMat reports running; penalties as
   in v0.1.0.
