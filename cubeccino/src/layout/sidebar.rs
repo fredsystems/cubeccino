@@ -8,6 +8,10 @@
 
 use dioxus::prelude::*;
 
+use crate::solves::list::SolveList;
+use crate::solves::stats_panel::StatsPanel;
+use crate::solves::use_highlighted_solves;
+
 /// The id of the sidebar's content, referenced by the handle's
 /// `aria-controls`.
 const SHEET_CONTENT_ID: &str = "sidebar-content";
@@ -21,9 +25,6 @@ const SHEET_CONTENT_ID: &str = "sidebar-content";
 /// Tailwind's source scanner emits them.
 const HANDLE_FOCUS_RING: &str =
     "focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-accent";
-
-/// The statistics shown in the placeholder table, in display order.
-const STATISTIC_LABELS: [&str; 4] = ["single", "mo3", "ao5", "ao12"];
 
 /// Whether the bottom sheet is showing only its handle or its content too.
 ///
@@ -86,6 +87,9 @@ impl SheetState {
 /// The sidebar holding the solve list and the statistics.
 #[component]
 pub fn Sidebar() -> Element {
+    // Provided here, below the app's solve log and puzzle, for the list and
+    // the statistics panel to share.
+    use_highlighted_solves();
     let mut state = use_signal(|| SheetState::Collapsed);
 
     rsx! {
@@ -106,19 +110,11 @@ pub fn Sidebar() -> Element {
                 class: "flex flex-col gap-6 p-4 {state().content_visibility_class()}",
                 section {
                     h2 { class: "mb-2 text-lg font-semibold", "Solves" }
-                    p { class: "text-subtext1", "No solves yet." }
+                    SolveList {}
                 }
                 section {
                     h2 { class: "mb-2 text-lg font-semibold", "Statistics" }
-                    dl { class: "grid grid-cols-2 gap-x-4 gap-y-1",
-                        for label in STATISTIC_LABELS {
-                            dt { key: "{label}", class: "text-subtext1", "{label}" }
-                            dd { class: "text-right font-mono tabular-nums text-text",
-                                span { aria_hidden: "true", "—" }
-                                span { class: "sr-only", "no value" }
-                            }
-                        }
-                    }
+                    StatsPanel {}
                 }
             }
         }

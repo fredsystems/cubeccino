@@ -16,7 +16,7 @@ workspace = true
 
 [dependencies]
 conv2 = { workspace = true }
-cubeccino-core = { path = "../cubeccino-core" }
+cubeccino-core = { workspace = true }
 
 [dev-dependencies]
 criterion = { workspace = true }

@@ -38,7 +38,7 @@ use std::num::NonZeroU32;
 
 use serde::{Deserialize, Serialize};
 
-use crate::SolveResult;
+use crate::{SolveResult, SolveTime};
 
 /// From this duration up, [`Precision::Hundredths`] drops the fraction
 /// (WCA Regulations 9f1 and 9f2). Read as "10 minutes or more" for both
@@ -68,6 +68,69 @@ enum Shown {
     Millis(u128),
     /// Whole seconds.
     Seconds(u128),
+}
+
+impl Shown {
+    /// The value in milliseconds.
+    const fn millis(self) -> u128 {
+        match self {
+            Self::Centis(centis) => centis * 10,
+            Self::Millis(millis) => millis,
+            Self::Seconds(seconds) => seconds * 1000,
+        }
+    }
+}
+
+impl SolveResult {
+    /// The result as a competition records it: a time truncated to the unit
+    /// `precision` shows, and a DNF unchanged.
+    ///
+    /// In [`Precision::Hundredths`] a time under 10 minutes is truncated to
+    /// hundredths (WCA Regulation 9f1) and a time of 10 minutes or more to
+    /// whole seconds (WCA Regulation 9f2), by the same rule as
+    /// [`format_result`], so `format_result(result.recorded(p), p)` is always
+    /// `format_result(result, p)`. In [`Precision::Thousandths`], which is not
+    /// a WCA rule, nothing is truncated.
+    ///
+    /// Averages are computed from recorded singles, so an average built from
+    /// these values matches one built from the times as written down. The
+    /// statistics crate does not truncate; the caller maps each single through
+    /// this first.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use cubeccino_core::{Precision, SolveResult, SolveTime};
+    ///
+    /// # fn main() -> Result<(), cubeccino_core::CoreError> {
+    /// let time = SolveResult::Time(SolveTime::from_millis(10_009)?);
+    /// assert_eq!(
+    ///     time.recorded(Precision::Hundredths),
+    ///     SolveResult::Time(SolveTime::from_millis(10_000)?)
+    /// );
+    /// assert_eq!(time.recorded(Precision::Thousandths), time);
+    /// assert_eq!(
+    ///     SolveResult::Dnf.recorded(Precision::Hundredths),
+    ///     SolveResult::Dnf
+    /// );
+    /// # Ok(())
+    /// # }
+    /// ```
+    #[must_use]
+    pub fn recorded(self, precision: Precision) -> Self {
+        match self {
+            Self::Dnf => Self::Dnf,
+            Self::Time(time) => {
+                let truncated = truncate_single(u128::from(time.millis()), precision).millis();
+                // Truncation never raises a value, so it fits a `SolveTime`
+                // again; the fallback is the unchanged time, never reached.
+                u32::try_from(truncated)
+                    .ok()
+                    .and_then(|millis| SolveTime::from_millis(millis).ok())
+                    .map_or(self, Self::Time)
+            }
+        }
+    }
 }
 
 /// Formats a single result.
@@ -212,6 +275,74 @@ mod tests {
     fn assert_single(millis: u32, hundredths: &str, thousandths: &str) {
         assert_eq!(single(millis, H), hundredths, "{millis} ms, hundredths");
         assert_eq!(single(millis, T), thousandths, "{millis} ms, thousandths");
+    }
+
+    fn recorded_millis(millis: u32, precision: Precision) -> SolveResult {
+        SolveResult::Time(SolveTime::from_millis(millis).unwrap()).recorded(precision)
+    }
+
+    fn time(millis: u32) -> SolveResult {
+        SolveResult::Time(SolveTime::from_millis(millis).unwrap())
+    }
+
+    /// Singles under 10 minutes are recorded in hundredths (WCA Regulation
+    /// 9f1): the thousandths are dropped, not rounded.
+    #[test]
+    fn recorded_truncates_a_single_below_ten_minutes_to_hundredths() {
+        assert_eq!(recorded_millis(12_349, H), time(12_340));
+        assert_eq!(recorded_millis(10_009, H), time(10_000));
+        assert_eq!(recorded_millis(9, H), time(0));
+        assert_eq!(recorded_millis(599_999, H), time(599_990));
+    }
+
+    /// From 10 minutes a single is recorded in whole seconds (WCA Regulation
+    /// 9f2), exactly 10 minutes included.
+    #[test]
+    fn recorded_truncates_a_single_of_ten_minutes_or_more_to_whole_seconds() {
+        assert_eq!(recorded_millis(600_000, H), time(600_000));
+        assert_eq!(recorded_millis(600_999, H), time(600_000));
+        assert_eq!(recorded_millis(601_999, H), time(601_000));
+        assert_eq!(
+            recorded_millis(SolveTime::MAX.millis(), H),
+            time(SolveTime::MAX.millis())
+        );
+    }
+
+    #[test]
+    fn recorded_leaves_a_dnf_unchanged_in_both_precisions() {
+        assert_eq!(SolveResult::Dnf.recorded(H), SolveResult::Dnf);
+        assert_eq!(SolveResult::Dnf.recorded(T), SolveResult::Dnf);
+    }
+
+    #[test]
+    fn recorded_in_thousandths_is_the_identity() {
+        for millis in [0, 9, 10_009, 599_999, 600_000, 600_999, 3_723_456] {
+            assert_eq!(recorded_millis(millis, T), time(millis), "{millis} ms");
+        }
+    }
+
+    /// Recording and then formatting reads the same as formatting directly, so
+    /// the displayed single and the single an average uses cannot drift.
+    #[test]
+    fn recorded_and_format_result_agree_on_every_boundary() {
+        for millis in [
+            0, 9, 10, 999, 1_239, 10_009, 59_999, 60_000, 599_990, 599_999, 600_000, 600_999,
+            601_000, 3_599_999, 3_600_000, 3_723_456, 86_400_000,
+        ] {
+            for precision in [H, T] {
+                let result = time(millis);
+                assert_eq!(
+                    format_result(result.recorded(precision), precision),
+                    format_result(result, precision),
+                    "{millis} ms, {precision:?}"
+                );
+                assert_eq!(
+                    result.recorded(precision).recorded(precision),
+                    result.recorded(precision),
+                    "recording twice changes nothing: {millis} ms, {precision:?}"
+                );
+            }
+        }
     }
 
     #[test]

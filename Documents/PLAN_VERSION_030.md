@@ -45,6 +45,11 @@ v0.1.0/v0.2.0 is imported into the account on first sign-in.
 
 - **2.C5** (Task 14): `Cube` gains a creation timestamp together with the
   sync columns; see `PLAN_VERSION_010.md`, entry 2.C5.
+- **7.C4** (Task 16): a full `localStorage` loses new solves silently; see
+  `PLAN_VERSION_010.md`, entry 7.C4.
+- **7.C8** (Task 16): two tabs overwrite each other's solves (v0.1.0 has a
+  read-only stopgap); merge rules for solves edited in more than one place.
+  See `PLAN_VERSION_010.md`, entry 7.C8.
 
 ## Open questions (decide at activation)
 

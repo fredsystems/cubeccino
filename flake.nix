@@ -48,6 +48,11 @@
               "^\\.sqlx/"
               # StackMat audio captures are exact sample streams.
               "^cubeccino-stackmat/tests/fixtures/"
+              # Upstream fonts and their licences, committed byte for byte: the
+              # font files must stay unmodified (SIL OFL 1.1), and the
+              # text-fixing hooks run on every file type, binaries included.
+              "^cubeccino/assets/fonts/.*\\.(woff2|ttf)$"
+              "^cubeccino/assets/fonts/(LICENSE|OFL)\\.txt$"
               "typos.toml"
             ];
 

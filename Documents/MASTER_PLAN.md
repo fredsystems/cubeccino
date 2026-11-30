@@ -45,10 +45,10 @@ with. Android precedes iOS because it builds on the Linux dev shell.
 | 1  | Publish and CI bring-up (MAINTAINER)      | v0.1.0  | Complete      | —          |
 | 2  | Core domain types                         | v0.1.0  | Complete      | 1          |
 | 3  | Timer state machine                       | v0.1.0  | Complete      | 2          |
-| 4  | Scramble generation and cube model        | v0.1.0  | Pending merge | 2          |
+| 4  | Scramble generation and cube model        | v0.1.0  | Complete      | 2          |
 | 5  | Statistics engine                         | v0.1.0  | Complete      | 2          |
 | 6  | App shell, theming and asset pipeline     | v0.1.0  | Complete      | 1          |
-| 7  | Timer screen                              | v0.1.0  | Planned       | 3, 4, 5, 6 |
+| 7  | Timer screen                              | v0.1.0  | Pending merge | 3, 4, 5, 6 |
 | 8  | Cube management                           | v0.1.0  | Planned       | 7          |
 | 9  | Fixture capture and protocol verification | v0.2.0  | Stub          | 8          |
 | 10 | Decoder core                              | v0.2.0  | Stub          | 9          |
@@ -78,8 +78,8 @@ with. Android precedes iOS because it builds on the Linux dev shell.
 | 1 | 2026-11-29 | 2026-11-29 | Repository created and pushed; ruleset mirrors freminal |
 | 2 | 2026-11-29 | 2026-11-29 | PR #3; display follows WCA 9f1/9f2                      |
 | 3 | 2026-11-29 | 2026-11-29 | PR #5; inspection per WCA A3a1, A4d1, A4d2              |
-| 4 | 2026-11-29 | —          |                                                         |
+| 4 | 2026-11-29 | 2026-11-29 | PR #7; random-move only, random-state moved to v0.4.0   |
 | 5 | 2026-11-29 | 2026-11-29 | PR #6; averages kept as exact sum and count             |
-| 6 | 2026-11-29 | 2026-11-29 | PR #4; 6.4 visual sign-off still with the maintainer    |
-| 7 | —          | —          |                                                         |
+| 6 | 2026-11-29 | 2026-11-29 | PR #4; 6.4 look signed off by the maintainer            |
+| 7 | 2026-11-29 | —          |                                                         |
 | 8 | —          | —          |                                                         |

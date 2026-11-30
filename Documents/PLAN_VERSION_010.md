@@ -592,6 +592,10 @@ after every input. `cargo deny check` passes with `proptest = "1.12.0"`.
 - Verification: `cargo xtask ci`; `Cargo.lock` unchanged apart from ordering.
 - Scheduling: Task 7, whose first subtask adds the app's dependency edges
   after Tasks 3–5 have merged.
+- **Done** with 5.C2: every member names `cubeccino-core` as
+  `{ workspace = true }`; `Cargo.lock` is unchanged. The other first-party
+  crates get a workspace entry when their first consumer, the app, adds them
+  in 7.1–7.3.
 
 ##### 3.C3 — `TimerConfig` has no serde support
 
@@ -605,6 +609,10 @@ after every input. `cargo deny check` passes with `proptest = "1.12.0"`.
   onto `TimerConfig`.
 - Verification: a settings round-trip test in 7.6.
 - Scheduling: Task 7 (7.6).
+- **Done** in 7.6 (orchestrator decision: derives in `cubeccino-timer`).
+  `InspectionMode` serialises as `"off"` / `"wca"`, and `TimerConfig` has
+  struct-level `#[serde(default)]`. The round trip is tested in the timer
+  crate and through `Settings`.
 
 ##### 3.C4 — The timer cannot take a StackMat's own time
 
@@ -842,6 +850,10 @@ generation exists. Baseline (Criterion mean estimate, 2026-11-29, dev shell,
   turned layers in `turn` and compare against the `preview/7x7` baseline.
 - Verification: the 7.3 review confirms `preview` runs once per scramble.
 - Scheduling: Task 7 (7.3, scramble bar and preview).
+- **Done** in 7.3. `draw_scramble` calls `preview` once and stores the
+  result in `CurrentScramble`. A source test checks that the bar and preview
+  components never compute a preview. `cubeccino-scramble` is unchanged
+  (`preview/7x7` 225.76 µs).
 
 ---
 
@@ -978,6 +990,11 @@ and count, so a wrong count with an equal value fails.
   and `10.009` in `Thousandths` (raw milliseconds).
 - Scheduling: Task 7, which owns both the core helper and the app wiring,
   before the statistics panel displays averages.
+- **Done** in 7.4, where the list's per-row averages are the first averages
+  shown. `SolveResult::recorded` uses `format_result`'s truncation function,
+  with boundary tests. The app's `recorded_results` feeds every statistic.
+  Five 10.009 s singles give an ao5 of `10.00` in `Hundredths` and `10.009`
+  in `Thousandths`.
 
 ##### 5.C2 — First-party path dependency without a version or workspace entry
 
@@ -992,6 +1009,9 @@ and count, so a wrong count with an equal value fails.
 - Verification: `cargo xtask ci`; `cargo machete`.
 - Scheduling: Task 7, which merges after Tasks 3–6 and adds the app's edges
   to every library crate.
+- **Done** with 3.C2: one pattern, a `[workspace.dependencies]` entry with
+  `path` and `version`, and `{ workspace = true }` in members. `cargo
+  machete` is clean.
 
 ##### 5.C3 — Final review fixes
 
@@ -1121,10 +1141,9 @@ Deliverable: `dx serve` renders the layout at desktop and phone widths;
 screenshots attached to the PR for maintainer review (MAINTAINER sign-off on
 the look before Task 7).
 
-**Implemented (2026-11-29), awaiting MAINTAINER sign-off.** Header with theme menu
-(flavour buttons, accent swatches, Escape and outside-click close), timer placeholder,
-sidebar that is a bottom sheet below `md`. Screenshots and the visual sign-off are
-outstanding. See 6.C3.
+**Done (2026-11-29).** Header with theme menu (flavour buttons, accent swatches,
+Escape and outside-click close), timer placeholder, sidebar that is a bottom sheet
+below `md`. Look signed off by the maintainer on 2026-11-29. See 6.C3.
 
 #### 6.C1 — CI pre-commit clippy on a clean checkout
 
@@ -1286,6 +1305,16 @@ Verification: manual keyboard check recorded in the PR.
 Scheduling: Task 7, subtask 7.6 (the settings dialog adds the second popover
 and needs the same focus-dismiss behaviour).
 
+**Done (2026-11-29)** in 7.6. Dioxus 0.7.10's `FocusData` has no
+`relatedTarget`, so on `focusout` a shared helper waits a task and asks, via
+`document::eval`, whether the menu wrapper still holds focus. If it does not,
+the menu closes. Manual keyboard checks for the maintainer:
+
+- Tabbing out of either menu closes it; tabbing inside does not.
+- Escape closes the menu and returns focus to its button.
+- Clicking the other menu's button swaps menus.
+- Clicking panel padding keeps the menu open, and clicking outside closes it.
+
 #### 6.C8 — Desktop `localStorage` persistence across restarts
 
 Surface point: final Task 6 review of 6.3. `dioxus-desktop` 0.7.10 creates
@@ -1338,6 +1367,8 @@ Verification: the 6.4 visual sign-off.
 
 Scheduling: Task 6, with the 6.4 MAINTAINER sign-off.
 
+**Done (2026-11-29).** Accent ring kept as is: accepted with the 6.4 sign-off.
+
 #### 6.C11 — Tailwind scans the whole repository
 
 Surface point: Task 6 follow-up review. `@import "tailwindcss"` in
@@ -1356,6 +1387,10 @@ Verification: `cargo xtask css`; the compiled file has no `.shadow` rule.
 
 Scheduling: Task 7, subtask 7.3 (the first subtask whose scope includes
 `styles/main.css`), unless the orchestrator grants the scope to Task 6.
+
+**Done (2026-11-29)** in 7.3. `@import "tailwindcss" source(none);`. A
+layout test still mentioned the shadow utility by name, so it now builds the
+word at run time; the compiled CSS has no `.shadow` rule. See also 7.C3.
 
 #### 6.C12 — Theme picker focus and persistence test follow-ups
 
@@ -1520,6 +1555,83 @@ pipe xtask owns: it survives `</dev/null` and exits on EOF when xtask dies. `car
 css --watch` is unchanged. Pipe behaviour checked in the dev shell (exits on close,
 keeps running while open).
 
+#### 6.C19 — Fonts are not bundled
+
+Surface point: maintainer review after the 6.4 sign-off. `--font-sans` and
+`--font-mono` name Inter and JetBrains Mono, but no font files ship with the
+app; they render only where the system has them installed, and the timer
+digits fall back to the platform's monospace elsewhere.
+
+Impact: the look, and the width of the timer digits, differ by platform.
+
+Scope of fix: `cubeccino/assets/fonts/` (new), `cubeccino/styles/main.css`,
+`cubeccino/src/app.rs` or `cubeccino/src/main.rs` (asset declarations), the
+repository `README.md` (licence note), and `.gitattributes` if binary handling
+needs it.
+
+Approach (maintainer-approved):
+
+- Both fonts are SIL Open Font License 1.1, verified at source on 2026-11-29:
+  `rsms/inter` `LICENSE.txt` ("Copyright (c) 2016 The Inter Project Authors")
+  and `JetBrains/JetBrainsMono` `OFL.txt` ("Copyright 2020 The JetBrains Mono
+  Project Authors"). Neither declares a Reserved Font Name. OFL clause 2
+  permits bundling with software provided each copy carries the copyright
+  notice and the licence.
+- Ship the **unmodified** upstream variable `woff2` files from each project's
+  latest tagged GitHub release (no subsetting, no renaming, so no Modified
+  Version arises). Record each file's source URL, release tag and SHA-256 in
+  `cubeccino/assets/fonts/README.md`.
+- Commit each project's licence file verbatim beside the fonts, and declare
+  it as an asset so it ships in every bundle (OFL clause 2).
+- State in the repository `README.md` licence section that
+  `cubeccino/assets/fonts/` is under the OFL-1.1, not the repository's MIT
+  licence (OFL clause 5).
+- Before committing, confirm the copyright and licence strings embedded in
+  each font's `name` table match the licence files; any mismatch is a stop.
+- Load with `@font-face` (`font-display: swap`) through `asset!` URLs so web,
+  desktop and mobile resolve them offline; keep the existing fallback stacks.
+  Upright faces only unless an italic is used.
+
+Revision (maintainer, 2026-11-29): JetBrains Mono `v2.304`, the latest tag,
+publishes its variable font only as TTF (`fonts/variable/JetBrainsMono[wght].ttf`);
+its `woff2` files are static single weights. Converting the TTF to `woff2` would
+make it a Modified Version, so the unmodified variable TTF ships with
+`format("truetype")`. Inter ships `web/InterVariable.woff2` from `v4.1`.
+Upright faces only. The orchestrator checked the `name` tables with fontTools:
+both fonts are variable, and their copyright (ID 0) and licence (IDs 13 and 14)
+strings match the licence files.
+
+Verification: the app renders Inter and JetBrains Mono with the system fonts
+absent (for example a browser profile with `font.system.whitelist` or a
+container without them; or `fc-match` evidence plus a devtools check that the
+bundled face is used); `cargo xtask ci` green.
+
+Scheduling: Task 7, first, before 7.2 (the timer display depends on the
+monospace digits).
+
+**Done (2026-11-29).**
+
+- Files: `InterVariable.woff2` (`v4.1`) and `JetBrainsMono[wght].ttf`
+  (`v2.304`), unmodified, with `LICENSE.txt` and `OFL.txt` byte-identical to
+  their tags. URLs, archive and file SHA-256s, and the fontTools name-table
+  strings are in `cubeccino/assets/fonts/README.md`.
+- Loading: `@font-face` rules (weights 100–900 and 100–800, no `font-style`,
+  so upright) are emitted from `app.rs` through `document::Style` with
+  `asset!` URLs, because the bundler hashes asset names and a relative
+  `url()` in `main.css` would not follow them. The licences ship as
+  `<link rel="license">` assets. All four files appear in the web and desktop
+  `dx build` bundles.
+- Deviation: `flake.nix` excludes the font files and the two licence files
+  from the pre-commit hooks. `trailing-whitespace` runs on every file type
+  and rewrote the font binaries on the first commit attempt, and `OFL.txt`
+  has upstream trailing white space. The committed blobs match the upstream
+  SHA-256s.
+- Manual checks for the maintainer: with neither family installed
+  (`fc-match` falls back on this host), the UI shows Inter and the digits
+  JetBrains Mono on web and desktop, per devtools' rendered-font panel. On
+  desktop, also confirm that the bracketed `JetBrainsMono[wght]` URL loads;
+  the desktop asset handler does not percent-decode paths.
+
 ---
 
 ## Task 7 — Timer screen
@@ -1557,6 +1669,37 @@ Deliverable: unit tests for the Rust-side message parsing (unknown kinds
 rejected); a manual test checklist in the PR (spacebar in a text field does
 nothing; key repeat ignored; touch works in the browser's device emulation).
 
+**Done (2026-11-29).**
+
+- `parse_message` rejects unknown kinds and sources (`stackmat` included)
+  and malformed, negative or fractional timestamps. A headless test confirms
+  the hook does nothing without a document.
+- The shim's rules:
+  - Space press and release, ignored with a modifier, in a form field, or
+    while any dialog is open.
+  - Repeat keydowns are prevented but not forwarded. A release is forwarded
+    only after a forwarded press.
+  - Escape forwards `cancel`.
+  - A pointer anywhere on `[data-timer-surface]` (not on a control) is a
+    `touch` press. Multi-touch is one press, and `pointercancel` of the last
+    pointer forwards `cancel`.
+  - Listeners are removed when the hook unmounts.
+- Deviations (orchestrator-approved):
+  - `use_timer_input(on_input: Callback<RawTimerInput>)` replaces the
+    returned signal, because a signal would merge back-to-back messages and
+    lose a tap's stop press.
+  - `RawTimerInput` carries `wall_clock: UtcMillis` from `Date.now()`.
+  - Also touched: the app and workspace `Cargo.toml` (`cubeccino-core` with
+    `id-generation`, and `cubeccino-timer`) and `main.rs`.
+  - A temporary `TODO(task-07)` dead-code expectation remains until 7.2.
+  - Mouse presses on the surface are reported as `touch`.
+- Manual checks for the maintainer:
+  - Space in a text field types a space and does not start the timer.
+  - A held Space does not repeat inputs or scroll the page.
+  - Space never clicks the focused button.
+  - Touch works in device emulation, and two fingers make one press.
+  - A long press opens no context menu.
+
 #### 7.2 — Timer controller and display
 
 Scope: `cubeccino/src/timer/controller.rs`, `cubeccino/src/timer/display.rs`,
@@ -1570,6 +1713,39 @@ current scramble, puzzle, session, selected cube, `UtcMillis` from
 timer colours and shows a text label for holding/ready (not colour alone).
 
 Deliverable: unit tests for the event-to-solve mapping with a fake clock.
+
+**Done (2026-11-29).**
+
+- `TimerController` (plain Rust) and the event-to-solve mapping:
+  - the solve's source is the adapter whose release started it;
+  - `recorded_at` is the stop press's `Date.now()`;
+  - a discard clears the shown result.
+- `build_solve` takes the id, so the tests are deterministic.
+- `use_timer_controller` provides a `TimerHandle` through context. A
+  `use_resource` keyed on a `Ticking` memo runs one `requestAnimationFrame`
+  loop while the timer is inspecting, holding, ready or running. The loop
+  ends at rest, and ends without a document.
+- `display_model` formats every time through `format_result`. Holding and
+  ready have "Hold" / "Ready" labels, inspection shows whole seconds left
+  with 8 s / 12 s warning labels, and a stopped `+2` or DNF is labelled.
+- Deviations (approved):
+  - `layout/mod.rs`: `main` is the `data-timer-surface` (`touch-none
+    select-none`); the header and sidebar sit in `display: contents`
+    wrappers that carry `inert` while a solve is in progress. Dioxus writes
+    `inert="false"` for `false`, so the attribute is omitted instead.
+  - `timer/input.rs`: the temporary dead-code expectation is removed.
+  - Temporary `TODO(task-07)` hand-off of the finished solve in `app.rs`,
+    with dead-code expectations on `SolveContext` and `build_solve`,
+    removed by 7.4.
+  - Precision is `Precision::default()` through one const until 7.6.
+- Manual checks for the maintainer:
+  - Space: hold turns red with "Hold", then the ready colour with "Ready";
+    release starts the timer, and a press stops it at the press.
+  - Holding beyond the hold threshold needs no key event to turn ready.
+  - Escape while running discards the solve and shows `0.00`.
+  - While running, Tab cannot reach the header or sidebar, and clicks on
+    them do nothing.
+  - Touch the timer area in device emulation for the same sequence.
 
 #### 7.3 — Scramble bar and preview
 
@@ -1586,6 +1762,35 @@ random-move otherwise.
 Deliverable: a unit test that the SVG for a solved 3x3 contains 54 stickers
 with the six expected token classes.
 
+**Done (2026-11-29).**
+
+- `draw_scramble` tries random-state and falls back to random-move only on
+  `Unsupported`. It computes the text and the preview once and stores them in
+  `CurrentScramble`; the components only read them (4.C2).
+- `ActivePuzzle` (3x3 until 7.5) and `ScrambleHandle` are context. A new
+  scramble is drawn at start, when the puzzle changes, after each solve, and
+  on "New scramble".
+- The net is drawn from `net_stickers` in rsx, with one class per colour
+  (`fill-sticker-*`) and a `stroke-sticker-edge` outline. A headless render
+  of a solved 3x3 has 54 stickers, nine of each class. An `R` turn lands on
+  the right net columns for 2x2 to 7x7.
+- Sticker tokens (maintainer decision): white `text` (Latte `base`), yellow,
+  green, blue, red, and orange as `peach`; no rosewater. The edge is `crust`
+  (Latte `text`). In the dark flavours every sticker reaches at least 5.67:1
+  against the edge. For Latte see 7.C2.
+- Deviations (approved):
+  - `rand` with `thread_rng`, and `getrandom` 0.4.3 `wasm_js` in the wasm32
+    target section with a machete ignore. No `--cfg` flag is needed.
+  - Also touched: `app.rs` and `layout/mod.rs` (the bar and the preview
+    replace the placeholder; scan and contrast tests).
+  - Temporary `TODO(task-07)` dead-code expectations on
+    `CurrentScramble::puzzle` and `ActivePuzzle::get`.
+- Manual checks for the maintainer:
+  - A scramble shows at start and changes after each solve and on "New
+    scramble".
+  - The net matches a real cube scrambled with that text.
+  - White stickers look white and stay outlined in all four flavours.
+
 #### 7.4 — Solve log, list and detail
 
 Scope: `cubeccino/src/solves/mod.rs`, `cubeccino/src/solves/store.rs`,
@@ -1599,6 +1804,44 @@ scramble, and delete (with undo toast).
 
 Deliverable: unit tests for `SolveLog` mutations and persistence round-trip.
 
+**Done (2026-11-29).**
+
+- `SolveLog` (plain Rust): one default session per puzzle, created on demand,
+  plus record, penalty and comment edits, delete and restore at the original
+  index, and `merge_loaded`. Stored text is re-validated on decode.
+- Persistence:
+  - `LocalStore::load_checked` separates `Absent` from `Unreadable`.
+  - Unreadable stored solves put the log in `ReadOnly`: solves work in
+    memory, are never saved over the old data, and the list shows a notice.
+  - A solve recorded while the read is pending is merged, not lost.
+- Recording: `app.rs` records against the scramble that was solved, with its
+  puzzle, before drawing the next one. The `TODO(task-07)` hand-off and the
+  dead-code expectations from 7.2 and 7.3 are gone.
+- The list shows solves newest first, with the chronological number, the
+  penalised time, a `+2` badge, and per-row ao5/ao12. The rolling averages
+  are computed once per log change from recorded results (5.C1).
+- The detail dialog (`role="dialog"`, `aria-modal`):
+  - sets the penalty, saves a validated comment, copies the scramble and
+    deletes;
+  - Escape closes it, and focus returns to the row;
+  - the undo toast stays until it is dismissed, undone, or the next solve is
+    recorded.
+- Deviations:
+  - `session_for` returns a `Result` (`SessionName::new` is fallible).
+  - The dialog and rows are components without props; see 7.C5.
+  - `storage.rs` gained `load_checked`.
+  - Also touched: `sidebar.rs` (the list replaces the placeholder),
+    `layout/mod.rs` (scan and contrast pairs), and `timer/display.rs` (the one
+    shared precision const, still `TODO(task-07)` until 7.6).
+- Save cost at 10 000 solves (release): compare 35–99 µs, clone 0.48 ms,
+  serialise 1.9 ms, about 3 MB of JSON. See 7.C4.
+- Manual checks for the maintainer:
+  - Solves persist across a reload on web and desktop.
+  - Penalty changes, comment edits and deletes persist, and Undo restores the
+    solve in its place.
+  - "Copy scramble" puts the text on the clipboard.
+  - Space does nothing while the dialog is open, and Escape closes it.
+
 #### 7.5 — Statistics panel and puzzle selector
 
 Scope: `cubeccino/src/solves/stats_panel.rs`, `cubeccino/src/layout/header.rs`.
@@ -1611,6 +1854,33 @@ scramble and stats).
 Deliverable: the panel matches a hand-checked session in a manual test
 recorded in the PR.
 
+**Done (2026-11-29).**
+
+- `panel_model` runs `summarize` over recorded singles (5.C1). It shows the
+  count, "mean (n/m)" (the community session mean), the best single, and
+  current and best for mo3/ao5/ao12/ao50/ao100.
+- Highlighting: each statistic with solves behind it is an `aria-pressed`
+  toggle that highlights exactly those solves. The list marks them with a
+  left bar and sr-only text. The highlight clears on a puzzle switch or any
+  log change.
+- The header's selector lists every puzzle and writes `ActivePuzzle`. The
+  scramble, list and statistics follow, and a solve recorded after a switch
+  joins the new puzzle's session.
+- A 12-solve fixture (one `+2`, one DNF, values that truncate) is checked by
+  hand in the test. The task lead re-computed it: mean (11/12) `11.91`, best
+  ao5 `11.04` (solves 6–10), ao12 `12.11` in `Hundredths` and `12.115` in
+  `Thousandths`.
+- Deviations: `solves/mod.rs` (highlight context), `list.rs` (row marker),
+  `sidebar.rs` (the panel replaces the placeholder), and `layout/mod.rs`
+  (scan and contrast pairs).
+- Manual checks for the maintainer:
+  - Enter the 12 times of the `stats_panel` test fixture (two need a
+    penalty set in the dialog), then compare the panel with the values
+    above.
+  - Clicking a statistic highlights its solves, and clicking it again clears
+    the highlight.
+  - Switching the puzzle changes the scramble, the list and the statistics.
+
 #### 7.6 — Settings: inspection and hold threshold
 
 Scope: `cubeccino/src/settings.rs`, `cubeccino/src/layout/header.rs`,
@@ -1622,6 +1892,631 @@ applied to the controller's `TimerConfig`. Time precision is
 `cubeccino_core::Precision`, and all time text goes through
 `cubeccino_core::format_result` and `format_average`. The app does not
 format times itself.
+
+**Done (2026-11-29).**
+
+- `Settings { timer: TimerConfig, precision: Precision }` is persisted under
+  `cubeccino.v1.settings`, restored with the theme's guarantees:
+  - nothing is saved before the read;
+  - an edit made while the read is pending wins;
+  - an untouched default or a restored value is never written back;
+  - unreadable stored settings are kept until the user changes something.
+- The hold threshold is clamped to 0–1000 and rounded to a multiple of
+  50 on load and on input.
+- `TimerController::set_config` applies at rest and otherwise waits for
+  the solve to end. An `app.rs` effect pushes the settings into it.
+- The user's precision replaces the temporary constant everywhere. Every
+  time still goes through `format_result` / `format_average`.
+- The header's Settings menu holds an inspection radio group, a 0–1000 ms
+  range in steps of 50, and a precision radio group. Only one menu is open at
+  a time. Both menus close when focus leaves them (6.C7).
+- Deviations: `serde_json` is a dev-dependency of `cubeccino-timer` for the
+  3.C3 tests. Also touched, for the precision reads only:
+  `timer/display.rs`, `solves/{list,detail,stats_panel,mod}.rs`, `app.rs`
+  and `main.rs`. No `TODO(task-07)` remains in source.
+- Manual checks for the maintainer:
+  - Settings persist across a reload.
+  - With WCA inspection, a tap starts the 15 s countdown.
+  - Raising the hold threshold makes "Ready" come later.
+  - Switching precision changes the display, the list and the statistics.
+
+#### Cleanup entries (Task 7)
+
+##### 7.C1 — Timer-state colours fail contrast in Latte
+
+- Surface point: Task 7 planning, before 7.2 (the first use of the
+  `text-timer-*` tokens).
+- Impact: `timer-ready` (green) and `timer-inspecting` (yellow) fall below
+  even the 3:1 large-text threshold on `base` in Latte, against the theming
+  skill's contrast rule. Contrast on `base`:
+
+  | Token                       | Latte | Frappé | Macchiato | Mocha |
+  | --------------------------- | ----- | ------ | --------- | ----- |
+  | `timer-holding` (red)       | 4.80  | 4.65   | 5.96      | 7.08  |
+  | `timer-ready` (green)       | 2.96  | 7.10   | 9.17      | 11.03 |
+  | `timer-inspecting` (yellow) | 2.31  | 7.62   | 10.20     | 12.91 |
+  | Latte `teal`                | 3.31  | —      | —         | —     |
+  | Latte `maroon`              | 3.48  | —      | —         | —     |
+
+- Decision (maintainer, 2026-11-29): the timer digits are large text (3:1,
+  WCAG 2.2 success criterion 1.4.3). In Latte only, `timer-ready` maps to
+  `teal` and `timer-inspecting` to `maroon`; the other flavours are
+  unchanged. Every state also carries a text label, so the state is not
+  conveyed by colour alone.
+- Scope of fix: `cubeccino/styles/main.css` (a Latte override of the two
+  semantic tokens), the contrast test in `cubeccino/src/layout/mod.rs`.
+- Verification: a large-text contrast check of every timer-state token on
+  `base` in all four flavours, resolving the Latte overrides; `cargo xtask
+  test`.
+- Scheduling: Task 7, with 7.2 (the timer display).
+- **Done** in 7.2. An unlayered `[data-flavor="latte"]` block in
+  `main.css` overrides the two tokens. The layout test parses `main.css`
+  and the palette to check every timer state at 3:1 on `base` in every
+  flavour, and accepts `text-timer-*` classes only for those states.
+  Reverting the Latte ready override fails the test.
+
+##### 7.C2 — Latte sticker colours below 3:1 against both edge and page
+
+- Surface point: 7.3 (the scramble preview).
+- Impact: WCAG 2.2 SC 1.4.11 asks 3:1 for graphical objects. In Latte no
+  neutral token reaches 3:1 against all six stickers. With the edge as
+  `text`, green and orange miss 3:1 against both the edge and the page
+  (`base`):
+
+  | Latte sticker    | Against edge (`text`) | Against page (`base`) |
+  | ---------------- | --------------------- | --------------------- |
+  | white (`base`)   | 7.06                  | 1.00                  |
+  | yellow           | 3.05                  | 2.31                  |
+  | green            | 2.39                  | 2.96                  |
+  | blue             | 1.63                  | 4.34                  |
+  | red              | 1.47                  | 4.80                  |
+  | orange (`peach`) | 2.68                  | 2.64                  |
+
+  The other flavours pass against `crust` (at least 5.67:1).
+- Scope of fix: `cubeccino/styles/main.css` (sticker tokens), the contrast
+  test in `cubeccino/src/layout/mod.rs`.
+- Approach: a maintainer decision. Options are to accept it (the preview
+  only supplements the scramble text), to draw the net on a darker panel in
+  Latte, or to remap the Latte green or orange stickers.
+- Verification: the sticker contrast test asserts whatever is decided for
+  Latte.
+- Scheduling: Task 7, at the maintainer's review of the Task 7 pull request,
+  with the 7.3 visual check.
+- **Done (maintainer decision, 2026-11-29): accepted in Latte.** The
+  preview only supplements the scramble text, and no neutral token reaches
+  3:1 against all six Latte stickers.
+  `LATTE_ACCEPTED_LOW_CONTRAST` (green, blue, red, orange) in the layout
+  tests documents the decision. A test requires the Latte stickers below
+  3:1 against the edge to be exactly that set, so a new regression or a
+  stale entry fails. White still has its own 3:1 check.
+
+##### 7.C3 — Tailwind compiles class names that appear only in tests
+
+- Surface point: 7.2 and 7.3. `@source "../src"` scans whole files, so class
+  strings in test modules (`bg-timer-ready`, `bg-sticker-blue`) become
+  unused utilities in `main.css`.
+- Impact: a few hundred bytes of unused catppuccin-token CSS. No colour
+  outside the palette is possible, because the default palette is removed.
+- Scope of fix: `cubeccino/styles/main.css` or the test modules.
+- Approach: when the release build's CSS size is reviewed, either build the
+  test-only class names at run time or move such tests into files excluded
+  with `@source not`.
+- Verification: the compiled `main.css` contains no utility that only tests
+  mention.
+- Scheduling: Task 23 (PWA and release workflow), which owns the production
+  web bundle. Deferred because the cost is a few hundred bytes of
+  token-only CSS.
+
+##### 7.C4 — A full `localStorage` loses new solves silently
+
+- Surface point: 7.4 review. Each change rewrites the whole log, at about
+  300 bytes per solve, so the usual 5 MB quota is reached near 17 000 solves.
+  `StorageBackend::set` is fire-and-forget: a quota error is only logged, and
+  the user is not told.
+- Impact: beyond the quota, new solves live only in memory and are lost on
+  reload, with no visible warning.
+- Scope of fix: `cubeccino/src/storage.rs` (report write failures),
+  `cubeccino/src/solves/` (show a notice and stop claiming the log is saved).
+- Approach: have `set` return its outcome asynchronously, and set a
+  "not saved" state shown in the list, as `ReadOnly` is.
+- Verification: a headless test with a backend whose writes fail shows the
+  notice.
+- Scheduling: Task 16 (sync and local-data import), which reads this store
+  and moves solves to the server, removing the quota as the limit. No
+  realistic v0.1 user reaches 17 000 solves before then.
+- Partly fixed in Task 7 (7.C10): a failed write is reported, the solves
+  stay unsaved in memory with a visible notice and a one-shot "Retry
+  saving", and the baseline does not advance. Still open for Task 16:
+  - the quota itself, since the whole log is rewritten on every change;
+  - P2: the compare-and-write embeds the whole stored text next to the new
+    text, so each save sends the log through `eval` twice. Measured at
+    10 001 solves: a 2.98 MB log gives a 6.6 MB script, and about 9.8 ms to
+    build it in release. A revision key beside the log would compare a short
+    token instead;
+  - P8: a write whose eval never settles left the status at `Saving`.
+    Fixed in Task 7 (7.C14) with a 10 s reply timeout. Since 7.C16, a
+    timed-out write that lands late is no longer taken for a conflict: the
+    next write also accepts the attempted text. Left here: two timed-out
+    writes of different snapshots in a row, where only the first lands,
+    are still read as a conflict. The revision key would cover that too.
+  - U4 (7.C14 review): a first read that times out is treated as
+    unreadable, so the log is read-only for the session with the "could not
+    be read" notice. It errs on the safe side, but a timeout deserves its
+    own message, and perhaps a longer read limit.
+
+##### 7.C5 — Components with props trip `clippy::empty_enums`
+
+- Surface point: 7.4. `#[component]` with any prop derives `Props`, and
+  `dioxus-core-macro` 0.7.10 (`src/props/mod.rs`, lines 1221 and 1329)
+  emits empty enums for compile-time field checks. The workspace denies
+  `clippy::nursery`, which includes `empty_enums`, and the macro's own
+  `#[allow]` list omits it.
+- Impact: no app component can take props. 7.4 shares state through context
+  instead (`DetailState`), which is workable but awkward for reusable
+  components.
+- Scope of fix: the workspace `Cargo.toml` lints, or the app crate's lint
+  table.
+- Approach: an orchestrator or maintainer decision. Options are to allow
+  `empty_enums` in the app crate with the reason, or to keep components
+  without props. Also report upstream to `DioxusLabs/dioxus` that the
+  derive's allow list should include `clippy::empty_enums`.
+- Verification: a component with a prop passes `cargo xtask lint-clippy`.
+- Scheduling: Task 8, before 8.2, whose cube picker and page are the next
+  components that would take props.
+- **Done (maintainer decision, 2026-11-29), in Task 7.** One crate-level
+  `#![allow(clippy::empty_enums, reason = ...)]` in `cubeccino/src/main.rs`
+  names the `Props` derive and the macro lines. The library crates still
+  deny the lint through the workspace table. A throwaway component with a
+  prop passed `cargo xtask lint-clippy` and `check-app`, failed without the
+  allow, and was removed. The existing context-based components are
+  unchanged. Still open: the orchestrator files the upstream report with
+  `DioxusLabs/dioxus` (add `clippy::empty_enums` to the derive's allow list).
+
+##### 7.C6 — Final review fixes
+
+- Surface point: final review of `2564af3..570f283` (reviewer findings R1–R22).
+- Impact and approach:
+  - Batch A (correctness):
+    - R1 (blocking): the scramble button stayed live during a solve, and the
+      solve recorded whatever scramble was current at the stop. Now the
+      button is disabled while the timer is active, the attempt's scramble
+      is captured at its start and recorded, and only the button is
+      `data-timer-ignore`.
+    - R2: the `+2` / DNF label is kept at rest.
+    - R3: the shim cancels a held trigger on `blur` / hidden.
+    - R4: the detail dialog traps focus.
+    - R5: tests for the layout's `inert` and timer surface, the
+      settings→controller effect, and the recording function.
+    - R7: the highlight clears on a precision change.
+    - R9: the stored log is validated across records (unique ids, known
+      session, matching puzzle); a rejection is `Unreadable`.
+    - R10: the layout reads an activity memo, not every frame.
+    - R11: an unchanged config is a no-op, and no config applies while the
+      inspection-start press is held.
+    - R12: undo restores after the preceding solve.
+    - R13: the frame loop tolerates transient eval errors.
+    - R14: inspection warnings stay visible while holding.
+  - Batch B (hygiene):
+    - R6: rendered-output assertions replace source-text checks where a
+      headless render exists. The shim's behaviour goes to 7.C7.
+    - R15: stale comments.
+    - R16: one shared `focus_element`.
+    - R17: weak tests tightened.
+    - R18: stable stats-row keys.
+    - R19: the session-mean test no longer cites 9f1.
+    - R20: `SolveTime::ZERO` in core.
+    - R21: menus close when a solve starts, and the puzzle selector gives
+      focus back so Space works; persisting the active puzzle is 7.C9.
+    - R22: licence files are `-text` in `.gitattributes`.
+  - Scheduled elsewhere: R8 (two tabs) is 7.C8.
+- Scope of fix: `cubeccino/src/`, `cubeccino/assets/timer_input.js`,
+  `cubeccino-core/src/time.rs`, `.gitattributes`.
+- Verification: a test per behaviour fix, shown to fail without it;
+  `cargo xtask ci`.
+- Scheduling: Task 7, before the final report.
+- **Done.** Batch A is in 9525cdf. It also fixed a defect found while
+  testing R12: `restore` could bring back a solve owning a session that a
+  merge had folded away, which R9 would then refuse on the next load. Such a
+  solve now joins the puzzle's default session. Batch B followed in a
+  separate commit.
+  Static attributes (`role`, `data-timer-surface`, a literal `min`) are not
+  visible to headless renders, so those checks stay source assertions, each
+  with a comment saying why.
+- Follow-up review of the fixes, batch C:
+  - F1: the puzzle select gives up focus only after a pointer change, so
+    arrow keys still work.
+  - F2: the "New scramble" button is not rendered during an attempt (a
+    same-size stand-in keeps the layout), so a tap there stops the timer.
+  - F3: undo restores after the predecessor, else before the successor,
+    else at the clamped index.
+  - F5: the `Trigger` doc is clarified. F7: a test no longer depends on
+    the redraw count. F8: import order fixed.
+  - The 7.C8 stopgap.
+  - F4 and F6 join 7.C7.
+
+##### 7.C10 — PR review fixes
+
+- Surface point: CodeRabbit's review of PR #8 (15 inline comments, each
+  verified against the code before it was fixed).
+- Quick wins:
+  - 4734571849: Shift+Space no longer starts a press. A release of a press
+    already forwarded is still sent.
+  - 4734571853: both menu toggles stack at `z-25`, above the dismiss layer
+    (`z-20`) and below the panels (`z-30`).
+  - 4734571856: the selector test asserts exactly which option is
+    selected.
+  - 4734571862: after a delete, focus moves to the toast's Undo button.
+  - 4734571865: the dialog reads the solve's number live, by id.
+  - 4734571868: the changed-elsewhere notice warns that reloading discards
+    this tab's unsaved solves.
+  - 4734571878: only a precision change clears the highlight (it reads a
+    precision memo).
+  - 4734571897: an undo pending when the stored history arrives is shifted
+    past the history.
+  - 4734571902: transient frame-read failures retry every 250 ms while the
+    timer is active. No evaluator (`Unsupported` or `Finished`, which is
+    what `NoOpDocument` yields) still ends the loop. A last-resort limit of
+    10 000 instant failures remains.
+  - 4734571906: the digit size depends on the string's length. Every glyph
+    is 0.6 em (`hmtx`: 600 of 1000 units), and `main` has 16 px padding each
+    side:
+    - at 320 px, `59:59.999` at 48 px is 5.4 × 48 = 259.2 + 32 = 291.2 px;
+    - at 320 px, `24:00:00.000` at 36 px is 7.2 × 36 = 259.2 + 32 = 291.2 px;
+    - at `md` (448 px beside the sidebar), 72 px and 48 px give 420.8 and
+      377.6 px;
+    - `lg` and `xl` fit likewise. A test encodes the arithmetic.
+  - 4734571909: a positional JSON array is rejected before deserialisation.
+- Persistence (orchestrator design):
+  - 4734571860 and 4734571892: `StorageBackend::set` and `LocalStore::save`
+    confirm writes. The solve-log, settings and theme baselines advance only
+    after a confirmed write. A failure leaves the edits in memory and sets
+    `SaveStatus::Unsaved`. The list and the Settings panel show a notice with
+    "Retry saving", which makes exactly one attempt; nothing retries by
+    itself. Saves never overlap: later changes are coalesced behind the one
+    in flight.
+  - 4734571887: the solve log saves with `compare_and_set` in one
+    synchronous script (read, compare with this tab's exact baseline text,
+    then write or report "changed"). That step is atomic within this tab.
+    Across tabs `localStorage` has no lock, so it narrows the overwrite
+    window to the time a write takes to reach the other tab's process, and
+    the `storage` event covers the rest. A changed store switches the tab to
+    `ReadOnly(ChangedElsewhere)` and keeps its solves in memory. Two headless
+    tabs over one backend show the stale tab cannot overwrite the other's
+    save.
+  - 4734571874: a `storage` event during the first read marks it stale. It
+    is discarded and read again before saves are enabled, and the pending
+    in-memory solves are kept. A stale read never becomes a write: an event
+    that reaches Rust only after the read's reply makes the log read-only,
+    and the compare-and-write refuses the stale baseline anyway. Three stale reads in a row end in
+    `ReadOnly(ChangedElsewhere)`.
+- Review of these fixes (P1–P8):
+  - P1 and P6: the docs state the real guarantees (atomic within a tab; a
+    stale read never becomes a write), and a test covers an event that
+    arrives after the read.
+  - P3: only `Communication` eval errors retry. `InvalidJs`,
+    `Serialization` and future variants give up at once.
+  - P4: an `Unsaved` notice clears when nothing is left to save.
+  - P5: the `Saved` doc covers a tab that has gone read-only.
+  - P2 and P8 go to 7.C4 (Task 16), and P7 to 7.C7 (Task 12).
+- Scope of fix: `cubeccino/src/`, `cubeccino/assets/timer_input.js`.
+- Verification: each fix has a test shown to fail without it (the JS rules
+  by source assertion until 7.C7); `cargo xtask ci`.
+- Scheduling: Task 7, before merge.
+- **Done** in 27b178b, efd2179 and the following commit.
+
+##### 7.C7 — The input shim's rules have no behavioural tests
+
+- Surface point: final review (R6). The shim's decisions (repeat, form-field
+  and dialog suppression, modifiers, multi-touch, `pointercancel`, `blur`,
+  release only after a forwarded press) are checked only by the manual list
+  in 7.1 and by source-text assertions.
+- Impact: the most timing-critical adapter can regress silently.
+- Scope of fix: `cubeccino/assets/timer_input.js` (factor its decisions into
+  pure functions), a JS test harness, and `flake.nix` if a JS runtime must
+  join the dev shell (a `flake-dev-shell-discipline` stop).
+- Approach: test the pure decision functions with fixture events, under a
+  runtime from the dev shell, run by `cargo xtask test`.
+- Verification: each rule above has a failing-without-it test.
+- Also carries, from the follow-up review:
+  - F4: a window blur while holding during inspection cancels the whole
+    attempt (`Holding` with inspection plus `Cancel` is `Discarded`). An
+    abandoned hold should return to inspecting, which needs a distinct
+    input in `cubeccino-timer`; design it with 3.C4's StackMat input.
+  - F6: checks of static attributes and `key`s that remain source
+    assertions could move to rendered HTML (for example through
+    `dioxus-ssr`).
+  - P7 (PR fix review): the modifier filter also blocked a Space press that
+    should stop a running solve. **Fixed in 7.C11**: the shim forwards
+    modified presses flagged, and the controller feeds them to the timer
+    only while it is running. Only the behavioural JS test is left here.
+  - S5 (round-2 fix review): a modified Space press that stops a solve is
+    not `preventDefault`ed, because the shim cannot know whether the timer
+    consumed it. Shift+Space therefore still scrolls, and Alt+Space can
+    open the window menu. The stop itself is recorded. To fix it, the app
+    must tell the shim when the timer is active (for example a document
+    attribute) without the adapter taking timing decisions. Design that
+    with the StackMat adapter.
+  - S8 and U7: the remaining source-shape tests move to rendered HTML with
+    the harness. They cover the dialog's placement outside the sidebar, the
+    settings focus target (now the Settings toggle), and `panel_span`.
+- Scheduling: Task 12 (StackMat app integration), which adds the third input
+  adapter and reworks the adapter layer next to this shim.
+
+##### 7.C8 — Two tabs overwrite each other's solves
+
+- Surface point: final review (R8). Each tab saves its whole in-memory log
+  and nothing listens for the `storage` event, so the last writer wins.
+- Impact: solves recorded in one of two open tabs can be lost.
+- Scope of fix: `cubeccino/src/solves/`, `cubeccino/src/storage.rs`.
+- Approach: decide merge semantics (deletes included) together with server
+  sync. Either merge on the `storage` event or claim a single writer per
+  browser.
+- Verification: a headless test with two logs over one backend loses no
+  solve.
+- Scheduling: Task 16 (sync and local-data import), which designs the merge
+  rules for solves edited in more than one place.
+- Stopgap in Task 7 (7.C6, batch C): a `storage` event on
+  `cubeccino.v1.solves` from another tab puts the log in read-only mode with
+  "Solves were changed in another tab; reload to continue", so nothing is
+  overwritten silently. Merging stays with Task 16.
+- Made safe in Task 7 (7.C10):
+  - Saves are a compare-and-write against the exact stored text. A tab
+    whose baseline is stale goes read-only when its `storage` event arrives,
+    instead of overwriting. The check does not serialise writes across
+    tabs: two tabs can both pass it before either write reaches the other,
+    and the later write then replaces the earlier tab's solves in storage.
+    Those solves survive only in the earlier tab's memory, which goes
+    read-only when the event arrives.
+  - A `storage` event during the first read forces a re-read before saves
+    are enabled.
+  - What remains for Task 16 is real merging: today the second tab stops
+    saving and asks for a reload.
+
+##### 7.C9 — The active puzzle is not persisted
+
+- Surface point: final review (R21). After a reload the app is back on 3x3.
+- Impact: a minor annoyance for users of other puzzles.
+- Scope of fix: `cubeccino/src/settings.rs` or the cube store.
+- Approach: persist the active puzzle alongside the selected cube per
+  puzzle.
+- Verification: a headless test restores the stored puzzle.
+- Scheduling: Task 8 (8.1, the cube store persists "selected cube per
+  puzzle").
+
+##### 7.C11 — Second PR review round
+
+- Surface point: CodeRabbit's re-review of PR #8 (12 comments, each
+  verified against the code).
+- Storage and input (first commit):
+  - 4734862293: on desktop, a throwing eval script left its query
+    registered forever (`dioxus-desktop` 0.7.10 `query.rs` closes only on
+    success). Every script that can throw (the three storage scripts, copy
+    scramble) is wrapped by `eval_reply::guarded`. A refusal comes back as
+    a reply and maps to `StorageError::Refused { kind }`, and every
+    `EvalStorage` method checks its reply.
+  - 4734862288 and 4734862298: after a refused write, the worker re-checks
+    what is pending. If the user has reverted to what storage holds, the
+    status is `Saved`.
+  - 4734862259: after a refused write, a newer, distinct snapshot that was
+    coalesced behind it gets one attempt. The failed snapshot itself is
+    never retried by itself. This applies to theme, settings and the solve
+    log.
+  - 4734862274: rejected for now, pending a maintainer decision. The
+    `cubeccino-timer-input` skill, which is authoritative, says the timer
+    takes Space on buttons and exempts only text fields, textareas, selects
+    and open dialogs. Retry saving and Undo are activated with Enter.
+    Two exceptions were tried and reverted after review:
+    - a general `:focus-visible` rule, under which Space reopened the
+      dialog or a menu after Escape returned focus to it;
+    - an opt-in attribute for Retry and Undo. Space on a keyboard-focused
+      Undo would bring back the solve just deleted, and any exception needs
+      a skill amendment first.
+    A release already owed is still forwarded.
+  - 4734862301: a modified Space press is forwarded flagged, without
+    `preventDefault`. The controller feeds it to the timer only while it is
+    running, so it stops a solve and never starts one.
+  - 4734862283: no cheap detection exists. A tab's re-read sees its own
+    process's cache, and both tabs in the race already receive a `storage`
+    event that makes them read-only. The window is now documented
+    precisely in the code and in 7.C8, which keeps it for Task 16. A test
+    shows both tabs stop saving and the earlier one keeps its solves.
+  - 4734862306: the 7.C8 text now states the cross-tab limit.
+- UI (second commit):
+  - 4734862263: the Settings panel could start at x ≤ −18 px at 320 px.
+    Below `sm`, both panels now span the `relative` header between 8 px
+    margins (`absolute inset-x-2 top-full`); from `sm`, each stays
+    right-aligned to its toggle (`w-72`). A test checks both edges at
+    widths from 320 to 1920 px. Found along the way: the header's items
+    (about 349 px) overflowed its 288 px content box at 320 px, so it now
+    wraps, with the two toggles kept together on the right.
+  - 4734862268: below `md` the sidebar's `z-10` stacking context trapped the
+    solve dialog under the header toggles. `Layout` now draws the dialog at
+    the page layer, last in the root, with `DetailState` provided by `App`.
+    While the dialog is open the header and the timer area are `inert`; the
+    sidebar is not, because focus returns to its row or its Undo button.
+  - 4734862272 and 4734862278: a retry no longer unmounts the focused
+    button. `SaveStatus::Retrying` keeps the notice up, and the button is
+    `aria-disabled` and ignores activation while the retry is in flight.
+    If the notice goes while the button held focus, focus moves to a stable
+    target (the list container, or the first inspection radio). A retry
+    that fails again leaves focus on the button.
+- Review of these commits:
+  - S1 (blocking): the Space rule, as above. A second review (T1–T6)
+    led to the full revert of the exception (T2, T3) and two further fixes.
+    T1: only the release of a dropped modified press is dropped; a cancel
+    still reaches the timer. T4: a licence header was restored. T5 and T6
+    are documented in `use_focus_return`.
+  - S2: the focus return asks the document whether focus fell to the body
+    instead of trusting a blur event.
+  - S3: the list's focus target shows the inset focus ring.
+  - S4: the release of a dropped modified press is dropped too, per
+    adapter.
+  - S7: the notice stays up while a newer snapshot is tried.
+  - S6: rejected. P5 already widened `Saved` to cover a tab that stopped
+    saving, and the read-only notice takes precedence in the list.
+  - S5 and S8 join 7.C7.
+- 7.1 manual checks, revised:
+  - Space in a text field, a select, or with a dialog open does nothing for
+    the timer.
+  - Click a solve row, press Escape, then Space: the timer starts and the
+    dialog does not reopen.
+  - Open Settings, press Escape, then Space: the timer starts and the menu
+    does not reopen.
+  - Tab to Retry saving or Undo: Enter activates the button, and Space
+    goes to the timer.
+  - Click "New scramble" or a menu toggle with the mouse, then press Space:
+    the timer starts as usual.
+  - A Space press with Shift, Ctrl, Alt or Meta stops a running solve, and
+    does nothing at rest.
+- Scope of fix: `cubeccino/src/`, `cubeccino/assets/timer_input.js`.
+- Verification: each fix has a test shown to fail without it; `cargo xtask
+  ci`.
+- Scheduling: Task 7, before merge.
+- **Done** in a115e1c, d722472 and the following commit.
+
+##### 7.C14 — Third PR review round
+
+- Surface point: CodeRabbit's third review of PR #8 (6 comments, each
+  verified against the code).
+- Dispositions:
+  - 4741297159: a blur after an ignored Shift+Space no longer discards a
+    touch solve. Blur and a hidden page now send `abandon` per held trigger
+    (`cancel` stays for Escape and `pointercancel`). The controller turns an
+    abandon into a cancel only if its adapter owns the accepted, still-down
+    press (`Trigger::Down(TimingSource)`).
+  - 4741297177: the Settings focus-return target is the Settings toggle,
+    not the "Off" radio, which would take Space.
+  - 4741297191 (Major): every `LocalStore` backend call races a Rust-side
+    `futures-timer` delay (`STORAGE_REPLY_TIMEOUT`, 10 s). A missing reply
+    becomes `StorageError::NoReply`, the usual "not saved" notice with Retry,
+    and an unchanged baseline. A later change is attempted, not stuck. The
+    compare-and-write treats "storage already holds the new value" as
+    written, so a retry after a write that landed late succeeds.
+  - 4741297211: the test backend compares before using an injected write
+    failure, as the script does.
+  - 4741297229: Escape reaches the timer but keeps the dropped Space press's
+    owed release, so that release cannot start a later touch hold.
+  - 4741297239: the source test requires the modified branch to return
+    right after its flagged send.
+- Scope of fix: `cubeccino/src/`, `cubeccino/assets/timer_input.js`, the app
+  and workspace manifests and `Cargo.lock` (`futures-timer` 3.0.4, with
+  `wasm-bindgen` on wasm32).
+- Verification: each fix has a test shown to fail without it; `cargo xtask
+  ci`, `cargo deny check`, both `dx build`s.
+- Scheduling: Task 7, before merge.
+- **Done** in the commit that records this entry. Known limit, added to 7.C4
+  (Task 16): if a timed-out write lands late and the user then changes the
+  log, the next write sees a stale baseline and the tab goes read-only.
+- Review of the fix (U1–U7):
+  - U1: the timeout tests no longer sleep on the real clock; the delay is
+    injected and fired by the test.
+  - U2: an adapter owns the trigger only when the timer took its press.
+    The controller's `takes_press` mirrors the timer's rules for ignoring
+    a press, because `Timer::view` shows the inspection-start press as
+    `Idle`. That copy is recorded as 7.C15.
+  - U3: the abandon test sends both abandons, as the shim does after a
+    blur.
+  - U5: the timeout's leftover desktop reply slot is documented.
+  - U4 goes to 7.C4. U7 goes to 7.C7.
+  - U6, accepted: `futures-timer` 3.0.4 brings `gloo-timers` 0.4.1 next to
+    Dioxus's 0.3.0. `deny.toml` warns on duplicates and does not fail. The
+    alternative, calling `gloo-timers` 0.3 directly on wasm32, would need a
+    second timer path for native.
+
+##### 7.C16 — Fourth PR review round
+
+- Surface point: CodeRabbit's fourth review of PR #8 (4 comments, each
+  verified against the code).
+- Dispositions:
+  - 4741727319 (Major): after a `NoReply` the solve log remembers the text
+    it attempted (`StoredLog::unconfirmed`). The next compare-and-write
+    accepts the confirmed or the attempted text as unchanged, atomically in
+    the one script (`Expected { confirmed, attempted }`), so the tab's own
+    late write is not a conflict. Anything else stored is still `Changed`,
+    and a confirmed refusal is never remembered as possibly stored. A log
+    reverted to the confirmed one is written back while a write is
+    unconfirmed.
+  - 4741727290: in the shared worker (settings and theme), a `NoReply` makes
+    the baseline `Uncertain { confirmed, attempted }`. A value equal to the
+    confirmed one is then written back, and `Saved` is reached only after a
+    confirmed write. The notice is not cleared while the baseline is
+    uncertain, and nothing retries by itself.
+  - 4741727347: `LocalStore::save` documents that `SaveError::NoReply`
+    leaves the outcome unknown, while encoding errors and refusals
+    guarantee no write.
+  - 4741727361: `compare_and_save` and `compare_and_set` document that
+    `Written` also covers storage already holding the new text, so it does
+    not prove the expected text matched.
+- Scope of fix: `cubeccino/src/`.
+- Verification: each fix has a test shown to fail without it;
+  `cargo nextest run -p cubeccino` three times; `cargo xtask ci`.
+- Scheduling: Task 7, before merge.
+- **Done** in the commit that records this entry. 7.C4 keeps the remaining
+  two-timeouts-in-a-row case.
+- Review of the fix (V1–V4):
+  - V1: every evaluator error that can follow a write that ran (`Script`,
+    `Reply`) is now an unknown outcome, like `NoReply`. Only a refusal
+    counts as "nothing was written".
+  - V3: the error mapper is renamed so a closure parameter no longer
+    shadows it.
+  - V4: a test's `bool` loop is now two named tests.
+  - V2 (remember every unanswered attempt, not just the last) stays on
+    7.C4. Each remembered text is the whole log, so the script would grow
+    with every attempt; the revision key covers the case without that
+    cost.
+
+##### 7.C15 — The controller copies the timer's rule for ignored presses
+
+- Surface point: review of 7.C14 (U2). To give trigger ownership only to a
+  press the timer took, `TimerController::takes_press` restates which
+  phases ignore a press. `cubeccino-timer` does not say whether an input
+  was taken: `Timer::handle` returns an event only for some transitions,
+  and its view hides the inspection-start state.
+- Impact: if the timer's rules change, the copy can drift silently. The
+  architecture rule is that the timer decides.
+- Scope of fix: `cubeccino-timer` (report whether an input was taken, for
+  example an outcome from `handle`), `cubeccino/src/timer/controller.rs`.
+- Approach: `Timer::handle` reports `Taken` or `Ignored` alongside the
+  optional event; the controller uses it and drops `takes_press`.
+- Verification: timer unit tests for every ignored (state, input) pair; the
+  controller's ownership tests unchanged.
+- Scheduling: Task 12 (StackMat app integration), which already changes
+  the timer's input surface for the StackMat's own time (3.C4).
+
+##### 7.C12 — A deleted first solve leaves an empty session counted as unsaved
+
+- Surface point: review of 7.C10 (P4). If the very first solve on an empty
+  store fails to save and is then deleted, the log still holds the default
+  session that solve created. The log therefore differs from the (empty)
+  baseline, and the "not saved" notice stays until a retry succeeds.
+- Impact: a misleading notice in a rare sequence. No data is at risk.
+- Scope of fix: `cubeccino/src/solves/store.rs` (and the save decision in
+  `cubeccino/src/solves/mod.rs`).
+- Approach: prune a default session that has no solves and was never
+  stored, or do not count an empty session as unsaved data.
+- Verification: a headless test with an empty store: a failed write, then a
+  delete, clears the notice.
+- Scheduling: Task 8 (8.1), whose cube store also reworks what the local
+  log persists.
+
+##### 7.C13 — Should Space activate a keyboard-focused Retry saving button?
+
+- Surface point: PR #8 comment 4734862274 (see 7.C11).
+- Impact: a keyboard user on Retry saving must press Enter. Space goes to
+  the timer, as `cubeccino-timer-input` requires for every button.
+- Scope of fix: `.opencode/skills/cubeccino-timer-input/SKILL.md` (an
+  amendment), `cubeccino/assets/timer_input.js`, the Retry buttons.
+- Approach: a maintainer decision.
+  - Option 1: keep the skill as it is; Enter only.
+  - Option 2: amend the skill so that a control marked
+    `data-timer-yields-space` takes Space while it shows keyboard focus,
+    limited to Retry saving (Undo must not yield, or Space would bring back
+    a deleted solve), then restore the reverted attribute rule.
+- Verification: the 7.1 manual checks for the chosen option.
+- Scheduling: Task 7, at the maintainer's review of PR #8.
+- **Done (2026-11-30).** Maintainer chose option 1: the skill stays as it
+  is, Space always drives the timer and Enter activates Retry saving and
+  Undo.
 
 ---
 
