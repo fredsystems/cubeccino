@@ -281,8 +281,13 @@ impl TimerController {
         // Its release is dropped with it. Left alone it would reach the timer
         // as any release, and a release is only ignored when nothing is held:
         // with a finger holding the timer at ready, a keyboard release would
-        // start the solve. The adapter is remembered, so a release or cancel
-        // from the same adapter is the dropped press's own.
+        // start the solve. The adapter is remembered, so a release from the
+        // same adapter is the dropped press's own.
+        //
+        // A cancel is not dropped: it is a real one (Escape, or the window
+        // losing focus, after which the shim sends this one cancel and
+        // forwards no more edges) and must reach the timer. It only clears
+        // the mark, since it ends the press that was dropped.
         if input.kind == TimerInput::Press
             && input.modifiers == PressModifiers::Held
             && self.timer.view(input.at).phase != TimerPhase::Running
@@ -291,13 +296,15 @@ impl TimerController {
             return None;
         }
         match (input.kind, self.dropped_press) {
-            (TimerInput::Release | TimerInput::Cancel, Some(source)) if source == input.source => {
+            (TimerInput::Release, Some(source)) if source == input.source => {
                 self.dropped_press = None;
                 return None;
             }
-            // A press the adapter did forward means the dropped one's release
-            // never came; do not let a stale mark swallow this press's own.
-            (TimerInput::Press, Some(source)) if source == input.source => {
+            // A cancel ends the dropped press, and a press the adapter did
+            // forward means the dropped one's release never came: either way
+            // the mark is spent, and the input is the timer's. A stale mark
+            // must not swallow a later press's own release.
+            (TimerInput::Press | TimerInput::Cancel, Some(source)) if source == input.source => {
                 self.dropped_press = None;
             }
             _ => {}
@@ -839,20 +846,36 @@ mod tests {
     }
 
     #[test]
-    fn a_cancel_from_the_dropped_presss_adapter_is_dropped_too() {
+    fn a_cancel_from_the_adapter_of_the_dropped_press_reaches_the_timer() {
         let mut controller = touch_held_to_ready();
         let _ = controller.handle(modified_press(1_500));
-        // The window blurred: the shim cancels the key it was holding.
+        // The window blurred: the shim sends one cancel for the key it was
+        // holding, clears the finger it was tracking and forwards nothing
+        // more. The cancel is real and ends the hold.
         assert_eq!(controller.handle(cancel(1_550)), None);
-        assert_eq!(controller.view(at(1_600)).phase, TimerPhase::Ready);
-        assert_eq!(
-            controller.handle(release(TimingSource::Touch, 1_700)),
-            Some(ControllerEvent::AttemptStarted)
-        );
+        assert_eq!(controller.view(at(1_600)).phase, TimerPhase::Idle);
+        // Nothing is held now, so a later touch release starts nothing.
+        assert_eq!(controller.handle(release(TimingSource::Touch, 1_700)), None);
+        assert_eq!(controller.view(at(1_800)).phase, TimerPhase::Idle);
     }
 
     #[test]
-    fn only_the_dropped_presss_own_adapter_is_dropped() {
+    fn escape_while_the_modified_space_is_down_cancels_and_the_space_release_starts_nothing() {
+        let mut controller = touch_held_to_ready();
+        let _ = controller.handle(modified_press(1_500));
+        // Escape is a keyboard cancel and spends the dropped press's mark.
+        assert_eq!(controller.handle(cancel(1_550)), None);
+        assert_eq!(controller.view(at(1_600)).phase, TimerPhase::Idle);
+        // The Space release that follows reaches the timer, which is idle.
+        assert_eq!(
+            controller.handle(release(TimingSource::Keyboard, 1_700)),
+            None
+        );
+        assert_eq!(controller.view(at(1_800)).phase, TimerPhase::Idle);
+    }
+
+    #[test]
+    fn only_the_adapter_of_the_dropped_press_is_dropped() {
         let mut controller = touch_held_to_ready();
         let _ = controller.handle(modified_press(1_500));
         // The finger's release is the other adapter's, not the dropped

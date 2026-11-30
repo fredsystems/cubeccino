@@ -2293,13 +2293,17 @@ format times itself.
     coalesced behind it gets one attempt. The failed snapshot itself is
     never retried by itself. This applies to theme, settings and the solve
     log.
-  - 4734862274: the timer keeps Space on buttons, as `cubeccino-timer-input`
-    says. Only the transient controls marked `data-timer-yields-space`
-    (both Retry saving buttons and Undo) take Space, and only when they show
-    keyboard focus (`:focus-visible`). A first, general rule was reverted
-    after review, because Escape returns focus to rows and menu toggles with
-    `:focus-visible` and Space would then reopen them. A release already
-    owed is still forwarded.
+  - 4734862274: rejected for now, pending a maintainer decision. The
+    `cubeccino-timer-input` skill, which is authoritative, says the timer
+    takes Space on buttons and exempts only text fields, textareas, selects
+    and open dialogs. Retry saving and Undo are activated with Enter.
+    Two exceptions were tried and reverted after review:
+    - a general `:focus-visible` rule, under which Space reopened the
+      dialog or a menu after Escape returned focus to it;
+    - an opt-in attribute for Retry and Undo. Space on a keyboard-focused
+      Undo would bring back the solve just deleted, and any exception needs
+      a skill amendment first.
+    A release already owed is still forwarded.
   - 4734862301: a modified Space press is forwarded flagged, without
     `preventDefault`. The controller feeds it to the timer only while it is
     running, so it stops a solve and never starts one.
@@ -2329,7 +2333,11 @@ format times itself.
     target (the list container, or the first inspection radio). A retry
     that fails again leaves focus on the button.
 - Review of these commits:
-  - S1 (blocking): the Space rule, as above.
+  - S1 (blocking): the Space rule, as above. A second review (T1–T6)
+    led to the full revert of the exception (T2, T3) and two further fixes.
+    T1: only the release of a dropped modified press is dropped; a cancel
+    still reaches the timer. T4: a licence header was restored. T5 and T6
+    are documented in `use_focus_return`.
   - S2: the focus return asks the document whether focus fell to the body
     instead of trusting a blur event.
   - S3: the list's focus target shows the inset focus ring.
@@ -2346,8 +2354,8 @@ format times itself.
     dialog does not reopen.
   - Open Settings, press Escape, then Space: the timer starts and the menu
     does not reopen.
-  - Tab to Retry saving or Undo and press Space: the button activates and
-    the timer does not start.
+  - Tab to Retry saving or Undo: Enter activates the button, and Space
+    goes to the timer.
   - Click "New scramble" or a menu toggle with the mouse, then press Space:
     the timer starts as usual.
   - A Space press with Shift, Ctrl, Alt or Meta stops a running solve, and
@@ -2373,6 +2381,22 @@ format times itself.
   delete, clears the notice.
 - Scheduling: Task 8 (8.1), whose cube store also reworks what the local
   log persists.
+
+##### 7.C13 — Should Space activate a keyboard-focused Retry saving button?
+
+- Surface point: PR #8 comment 4734862274 (see 7.C11).
+- Impact: a keyboard user on Retry saving must press Enter. Space goes to
+  the timer, as `cubeccino-timer-input` requires for every button.
+- Scope of fix: `.opencode/skills/cubeccino-timer-input/SKILL.md` (an
+  amendment), `cubeccino/assets/timer_input.js`, the Retry buttons.
+- Approach: a maintainer decision.
+  - Option 1: keep the skill as it is; Enter only.
+  - Option 2: amend the skill so that a control marked
+    `data-timer-yields-space` takes Space while it shows keyboard focus,
+    limited to Retry saving (Undo must not yield, or Space would bring back
+    a deleted solve), then restore the reverted attribute rule.
+- Verification: the 7.1 manual checks for the chosen option.
+- Scheduling: Task 7, at the maintainer's review of PR #8.
 
 ---
 

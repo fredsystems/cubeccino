@@ -20,10 +20,6 @@ const FIELD_SELECTOR =
 const DIALOG_SELECTOR =
   'dialog[open], [role="dialog"], [role="alertdialog"], [aria-modal="true"]';
 const SURFACE_SELECTOR = "[data-timer-surface]";
-// The few controls that yield Space to the page while they have keyboard
-// focus: the two "Retry saving" buttons and the toast's "Undo". Nothing else
-// does.
-const YIELDS_SPACE_SELECTOR = "[data-timer-yields-space]";
 const POINTER_IGNORE_SELECTOR =
   "button, a[href], input, select, textarea, label, summary, [contenteditable], [data-timer-ignore]";
 
@@ -63,38 +59,16 @@ function dialogOpen() {
   return document.querySelector(DIALOG_SELECTOR) !== null;
 }
 
-// Whether a key event belongs to the page (a text field, an open dialog)
-// rather than to the timer.
+// Whether a key event belongs to the page (a text field, a select, an open
+// dialog) rather than to the timer.
+//
+// That is the whole rule, for Space and for Escape: the timer takes Space
+// wherever else focus is, a focused button included. After a dialog or a menu
+// closes, focus is returned to the control that opened it, and Space there must
+// start the timer, not open the dialog or menu again. The shim never handles
+// Enter, so a focused button is still activated by Enter.
 function keyBelongsToPage(event) {
   return insideField(event) || dialogOpen();
-}
-
-// Whether the focused element is one of the controls that yield Space (see
-// `YIELDS_SPACE_SELECTOR`) and is showing keyboard focus.
-//
-// Two rules decide who owns Space. The general one is the timer's: Space
-// starts and stops the timer wherever focus is, and only a text field, a
-// select or an open dialog (`keyBelongsToPage`) takes it from the timer. A
-// focused button does not: after a dialog or a menu closes, focus is returned
-// to the element that opened it, and Space there must start the timer, not
-// open the dialog or menu again. The exception is a control the app puts in
-// front of a keyboard user for one action, which Space must be able to
-// activate: the retry and undo buttons. They carry `data-timer-yields-space`,
-// and yield only under `:focus-visible`, which tells keyboard focus from the
-// focus a mouse click leaves behind. Current engines do not match it for a
-// button focused by a click, so after a click Space still times.
-function controlYieldsSpace() {
-  const focused = elementOf(document.activeElement);
-  return (
-    focused !== null &&
-    focused.matches(`${YIELDS_SPACE_SELECTOR}:focus-visible`)
-  );
-}
-
-// Whether a Space event belongs to the page rather than to the timer: a text
-// field, an open dialog, or a control that yields it.
-function spaceBelongsToPage(event) {
-  return keyBelongsToPage(event) || controlYieldsSpace();
 }
 
 function onKeyDown(event) {
@@ -102,7 +76,7 @@ function onKeyDown(event) {
   const wall = Date.now();
 
   if (event.code === "Space") {
-    if (spaceBelongsToPage(event)) {
+    if (keyBelongsToPage(event)) {
       return;
     }
     // A press made with Shift, Ctrl, Alt or Meta held is forwarded with a flag
@@ -156,7 +130,7 @@ function onKeyUp(event) {
     event.altKey ||
     event.metaKey ||
     event.shiftKey ||
-    spaceBelongsToPage(event)
+    keyBelongsToPage(event)
   ) {
     return;
   }

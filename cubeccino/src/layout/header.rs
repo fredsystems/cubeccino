@@ -573,7 +573,6 @@ fn SettingsSaveNotice() -> Element {
             button {
                 r#type: "button",
                 class: "rounded border border-overlay0 bg-base px-2 py-1 text-sm text-text hover:bg-mantle {FOCUS_RING}",
-                "data-timer-yields-space": "true",
                 aria_disabled: retry_aria_disabled(status),
                 onfocus: move |_| held.set(ButtonFocus::Held),
                 onclick: move |_| save.retry(),

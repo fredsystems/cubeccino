@@ -1,3 +1,8 @@
+// Copyright (C) 2026 Fred Clausen
+// Use of this source code is governed by an MIT-style
+// license that can be found in the LICENSE file or at
+// https://opensource.org/licenses/MIT.
+
 //! What the two "not saved" notices share: how a retry control keeps focus.
 //!
 //! A user who activates "Retry saving" from the keyboard must not lose their
@@ -169,6 +174,18 @@ pub async fn focus_place() -> FocusPlace {
 /// is cleared when a notice appears and again once the check is under way, so
 /// one episode's focus is not mistaken for the next's. `what` names the target
 /// in a log message.
+///
+/// `held` means "focused at some point since the notice appeared", not "focused
+/// now": it is never cleared by the control losing focus. So if the user
+/// focused the control and then clicked elsewhere on the page, focus can still
+/// move to the target when the notice goes. That is harmless: the target does
+/// not take Space (it is no field and no dialog, and the timer takes Space
+/// wherever else focus is), and focus given to it by a program after a mouse
+/// click is not `:focus-visible`, so it shows no ring.
+///
+/// A target that is hidden when the notice goes (the Settings panel closed, the
+/// bottom sheet collapsed) cannot take focus; the request does nothing and
+/// focus stays on the page body, where it had already fallen.
 pub fn use_focus_return<Place, Asked>(
     read_status: impl Fn() -> SaveStatus + 'static,
     mut held: Signal<ButtonFocus>,

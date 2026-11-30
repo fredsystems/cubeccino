@@ -434,111 +434,84 @@ mod tests {
         );
     }
 
-    /// The shim's Space ownership rule, in the shim and on the page.
+    /// The page owns Space only for a text field, a select or an open dialog.
+    /// No control yields it, a focused button included: the timer takes Space
+    /// wherever else focus is, so a dialog or menu that returned focus to its
+    /// opener is not reopened by the Space that starts the timer.
     #[test]
-    fn only_the_marked_controls_with_keyboard_focus_yield_space_and_other_buttons_do_not() {
+    fn no_control_yields_space_to_the_page() {
         let flat = SHIM.split_whitespace().collect::<Vec<_>>().join(" ");
-        // The general control rule is gone: no selector of buttons, links,
-        // summaries or tab stops decides who owns Space.
-        assert!(!flat.contains("CONTROL_SELECTOR"));
-        assert!(!flat.contains("controlHasKeyboardFocus"));
-        assert!(!flat.contains(":not([tabindex"));
-        // The one exception: the marker, under `:focus-visible`.
-        assert!(flat.contains("const YIELDS_SPACE_SELECTOR = \"[data-timer-yields-space]\";"));
-        let yields = flat
-            .split("function controlYieldsSpace() {")
-            .nth(1)
-            .and_then(|rest| rest.split("function spaceBelongsToPage").next())
-            .expect("the shim has the exception");
-        assert!(
-            yields.contains("focused.matches(`${YIELDS_SPACE_SELECTOR}:focus-visible`)"),
-            "{yields}"
-        );
-        assert_eq!(yields.matches("matches(").count(), 1, "{yields}");
-        // The page owns Space for a field or dialog, or the exception, and
-        // nothing else.
+        // The one page rule is the field and dialog rule.
         assert!(flat.contains(
-            "function spaceBelongsToPage(event) { return keyBelongsToPage(event) || controlYieldsSpace(); }"
+            "function keyBelongsToPage(event) { return insideField(event) || dialogOpen(); }"
         ));
-        // Both edges of Space consult it, so the keyup that activates the
-        // button is not cancelled either.
+        assert!(flat.contains(
+            "const FIELD_SELECTOR = 'input, textarea, select, [contenteditable]:not([contenteditable=\"false\"])';"
+        ));
+        // Nothing else consults the focus: no control selector, no marker, no
+        // `:focus-visible` exception.
+        for text in [
+            "CONTROL_SELECTOR",
+            "YIELDS_SPACE",
+            "yields-space",
+            ":focus-visible",
+            "controlYieldsSpace",
+            "spaceBelongsToPage",
+            ":not([tabindex",
+        ] {
+            assert!(!flat.contains(text), "the shim mentions {text}");
+        }
+        assert_eq!(
+            flat.matches("document.activeElement").count(),
+            1,
+            "only the field rule reads the focused element"
+        );
+        // Both edges of Space and Escape use that rule and no other.
         let keydown = keydown_source();
-        assert!(keydown.contains("if (spaceBelongsToPage(event)) { return; }"));
+        assert!(keydown.contains("if (keyBelongsToPage(event)) { return; }"));
+        assert!(keydown.contains("if (event.repeat || keyBelongsToPage(event)) {"));
         let keyup = flat
             .split("function onKeyUp(event) {")
             .nth(1)
             .and_then(|rest| rest.split("function surfaceTarget").next())
             .expect("the shim has a keyup handler");
-        assert!(keyup.contains("spaceBelongsToPage(event)"));
-        // Escape is not a Space: it keeps the narrower rule.
-        assert!(
-            keydown.contains("if (event.repeat || keyBelongsToPage(event)) {"),
-            "Escape does not give way to a focused control"
-        );
+        assert!(keyup.contains("keyBelongsToPage(event)"));
         // The release of a press already forwarded is decided first.
         let forwarded = keyup
             .find("if (spaceDown) {")
             .expect("a held Space is released");
-        let consulted = keyup.find("spaceBelongsToPage(event)").unwrap();
-        assert!(forwarded < consulted);
-    }
-
-    /// The text of the part of `source` that opens the `button` element whose
-    /// label is `label`, up to the label.
-    fn button_markup(source: &str, label: &str) -> String {
-        let production = source
-            .split("#[cfg(test)]\nmod tests")
-            .next()
-            .expect("a production part");
-        let flat = production.split_whitespace().collect::<Vec<_>>().join(" ");
-        let at = flat
-            .find(label)
-            .unwrap_or_else(|| panic!("no {label} in the source"));
-        let start = flat[..at]
-            .rfind("button {")
-            .expect("a button opens before it");
-        flat[start..at].to_owned()
+        assert!(forwarded < keyup.find("keyBelongsToPage(event)").unwrap());
     }
 
     #[test]
-    fn the_retry_buttons_and_the_undo_button_carry_the_yield_marker_and_no_other_button_does() {
-        let marker = "\"data-timer-yields-space\": \"true\"";
-        let list = include_str!("../solves/list.rs");
-        let header = include_str!("../layout/header.rs");
-        for (name, markup) in [
-            (
-                "the list's retry",
-                button_markup(list, "\"{RETRY_SAVE_LABEL}\""),
-            ),
-            (
-                "the settings' retry",
-                button_markup(header, "\"{RETRY_SAVE_LABEL}\""),
-            ),
-            ("the toast's undo", button_markup(list, "\"Undo\"")),
-        ] {
-            assert!(markup.contains(marker), "{name} lacks the marker: {markup}");
-        }
-        // Exactly three uses in the app: nothing else yields Space.
-        let mut uses = 0;
+    fn nothing_in_the_shim_handles_enter_so_a_focused_button_is_still_activated_by_it() {
+        // The comment names the key; no code does.
+        assert!(!SHIM.contains("\"Enter\""));
+        assert!(!SHIM.contains("\"NumpadEnter\""));
+        assert!(!SHIM.contains("event.key"));
+        // The only keys it looks at, by `event.code`.
+        let mut keys: Vec<&str> = SHIM
+            .lines()
+            .filter_map(|line| line.split("event.code ").nth(1))
+            .map(|rest| rest.split('"').nth(1).expect("a quoted key"))
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(keys, ["Escape", "Space", "Space"]);
+    }
+
+    #[test]
+    fn no_control_in_the_app_carries_a_space_marker() {
         for (name, source) in [
-            ("list", list),
-            ("header", header),
+            ("list", include_str!("../solves/list.rs")),
+            ("header", include_str!("../layout/header.rs")),
             ("detail", include_str!("../solves/detail.rs")),
             ("sidebar", include_str!("../layout/sidebar.rs")),
             ("layout", include_str!("../layout/mod.rs")),
             ("scramble bar", include_str!("../scramble/bar.rs")),
         ] {
             let production = source.split("#[cfg(test)]\nmod tests").next().unwrap();
-            let count = production.matches("data-timer-yields-space\": ").count();
-            uses += count;
-            assert!(
-                name == "list" && count == 2 || name == "header" && count == 1 || count == 0,
-                "{name} marks {count} controls"
-            );
+            assert!(!production.contains("yields-space"), "{name}");
         }
-        assert_eq!(uses, 3);
-        // The "Dismiss" button beside Undo does not.
-        assert!(!button_markup(list, "\"Dismiss\"").contains(marker));
     }
 
     #[test]

@@ -159,7 +159,6 @@ fn UndoToast() -> Element {
                     button {
                         r#type: "button",
                         class: "rounded border border-overlay0 bg-base px-2 py-1 text-text hover:bg-crust {FOCUS_RING}",
-                        "data-timer-yields-space": "true",
                         onmounted: move |event| detail.undo_button_mounted(event.data()),
                         onclick: move |_| solves.undo(),
                         "Undo"
@@ -211,7 +210,6 @@ fn SaveFailureNotice(target: Signal<Option<Rc<MountedData>>>) -> Element {
             button {
                 r#type: "button",
                 class: "rounded border border-overlay0 bg-base px-2 py-1 text-sm text-text hover:bg-crust {FOCUS_RING}",
-                "data-timer-yields-space": "true",
                 aria_disabled: retry_aria_disabled(status),
                 onfocus: move |_| held.set(ButtonFocus::Held),
                 onclick: move |_| solves.retry_save(),
