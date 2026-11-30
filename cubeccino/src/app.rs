@@ -5,10 +5,12 @@
 
 //! The root component and its context providers.
 
+use cubeccino_core::Puzzle;
 use dioxus::logger::tracing::info;
 use dioxus::prelude::*;
 
 use crate::layout;
+use crate::scramble::{ActivePuzzle, use_scramble};
 use crate::storage::{EvalStorage, LocalStore, StorageBackend};
 use crate::theme::ThemeSettings;
 use crate::theme::apply::apply_theme;
@@ -277,9 +279,17 @@ pub fn App() -> Element {
     // are rewritten on every change as well as on first render.
     use_effect(move || apply_theme(theme()));
 
+    let puzzle = use_signal(|| Puzzle::Cube3x3);
+    use_context_provider(|| ActivePuzzle(puzzle));
+    let scramble = use_scramble(puzzle);
+    use_context_provider(|| scramble);
+
     // TODO(task-07): hand the finished solve to the solve log. Until it
     // exists the solve is only logged.
-    let on_finish = use_callback(|finished: FinishedSolve| info!("solve finished: {finished:?}"));
+    let on_finish = use_callback(move |finished: FinishedSolve| {
+        info!("solve finished: {finished:?}");
+        scramble.regenerate();
+    });
     let _timer = use_timer_controller(on_finish);
 
     let font_faces = font_face_css(

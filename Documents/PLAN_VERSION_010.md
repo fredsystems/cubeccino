@@ -846,6 +846,10 @@ generation exists. Baseline (Criterion mean estimate, 2026-11-29, dev shell,
   turned layers in `turn` and compare against the `preview/7x7` baseline.
 - Verification: the 7.3 review confirms `preview` runs once per scramble.
 - Scheduling: Task 7 (7.3, scramble bar and preview).
+- **Done** in 7.3. `draw_scramble` calls `preview` once and stores the
+  result in `CurrentScramble`. A source test checks that the bar and preview
+  components never compute a preview. `cubeccino-scramble` is unchanged
+  (`preview/7x7` 225.76 µs).
 
 ---
 
@@ -1365,6 +1369,10 @@ Verification: `cargo xtask css`; the compiled file has no `.shadow` rule.
 Scheduling: Task 7, subtask 7.3 (the first subtask whose scope includes
 `styles/main.css`), unless the orchestrator grants the scope to Task 6.
 
+**Done (2026-11-29)** in 7.3. `@import "tailwindcss" source(none);`. A
+layout test still mentioned the shadow utility by name, so it now builds the
+word at run time; the compiled CSS has no `.shadow` rule. See also 7.C3.
+
 #### 6.C12 — Theme picker focus and persistence test follow-ups
 
 Surface point: Task 6 follow-up review of 6.C4 / 6.C6. The focus outline
@@ -1735,6 +1743,35 @@ random-move otherwise.
 Deliverable: a unit test that the SVG for a solved 3x3 contains 54 stickers
 with the six expected token classes.
 
+**Done (2026-11-29).**
+
+- `draw_scramble` tries random-state and falls back to random-move only on
+  `Unsupported`. It computes the text and the preview once and stores them in
+  `CurrentScramble`; the components only read them (4.C2).
+- `ActivePuzzle` (3x3 until 7.5) and `ScrambleHandle` are context. A new
+  scramble is drawn at start, when the puzzle changes, after each solve, and
+  on "New scramble".
+- The net is drawn from `net_stickers` in rsx, with one class per colour
+  (`fill-sticker-*`) and a `stroke-sticker-edge` outline. A headless render
+  of a solved 3x3 has 54 stickers, nine of each class. An `R` turn lands on
+  the right net columns for 2x2 to 7x7.
+- Sticker tokens (maintainer decision): white `text` (Latte `base`), yellow,
+  green, blue, red, and orange as `peach`; no rosewater. The edge is `crust`
+  (Latte `text`). In the dark flavours every sticker reaches at least 5.67:1
+  against the edge. For Latte see 7.C2.
+- Deviations (approved):
+  - `rand` with `thread_rng`, and `getrandom` 0.4.3 `wasm_js` in the wasm32
+    target section with a machete ignore. No `--cfg` flag is needed.
+  - Also touched: `app.rs` and `layout/mod.rs` (the bar and the preview
+    replace the placeholder; scan and contrast tests).
+  - Temporary `TODO(task-07)` dead-code expectations on
+    `CurrentScramble::puzzle` and `ActivePuzzle::get`.
+- Manual checks for the maintainer:
+  - A scramble shows at start and changes after each solve and on "New
+    scramble".
+  - The net matches a real cube scrambled with that text.
+  - White stickers look white and stay outlined in all four flavours.
+
 #### 7.4 — Solve log, list and detail
 
 Scope: `cubeccino/src/solves/mod.rs`, `cubeccino/src/solves/store.rs`,
@@ -1801,11 +1838,56 @@ format times itself.
   `base` in all four flavours, resolving the Latte overrides; `cargo xtask
   test`.
 - Scheduling: Task 7, with 7.2 (the timer display).
-- **Done** with 7.2. An unlayered `[data-flavor="latte"]` block in
+- **Done** in 7.2. An unlayered `[data-flavor="latte"]` block in
   `main.css` overrides the two tokens. The layout test parses `main.css`
   and the palette to check every timer state at 3:1 on `base` in every
   flavour, and accepts `text-timer-*` classes only for those states.
   Reverting the Latte ready override fails the test.
+
+##### 7.C2 — Latte sticker colours below 3:1 against both edge and page
+
+- Surface point: 7.3 (the scramble preview).
+- Impact: WCAG 2.2 SC 1.4.11 asks 3:1 for graphical objects. In Latte no
+  neutral token reaches 3:1 against all six stickers. With the edge as
+  `text`, green and orange miss 3:1 against both the edge and the page
+  (`base`):
+
+  | Latte sticker    | Against edge (`text`) | Against page (`base`) |
+  | ---------------- | --------------------- | --------------------- |
+  | white (`base`)   | 7.06                  | 1.00                  |
+  | yellow           | 3.05                  | 2.31                  |
+  | green            | 2.39                  | 2.96                  |
+  | blue             | 1.63                  | 4.34                  |
+  | red              | 1.47                  | 4.80                  |
+  | orange (`peach`) | 2.68                  | 2.64                  |
+
+  The other flavours pass against `crust` (at least 5.67:1).
+- Scope of fix: `cubeccino/styles/main.css` (sticker tokens), the contrast
+  test in `cubeccino/src/layout/mod.rs`.
+- Approach: a maintainer decision. Options are to accept it (the preview
+  only supplements the scramble text), to draw the net on a darker panel in
+  Latte, or to remap the Latte green or orange stickers.
+- Verification: the sticker contrast test asserts whatever is decided for
+  Latte.
+- Scheduling: Task 7, at the maintainer's review of the Task 7 pull request,
+  with the 7.3 visual check.
+
+##### 7.C3 — Tailwind compiles class names that appear only in tests
+
+- Surface point: 7.2 and 7.3. `@source "../src"` scans whole files, so class
+  strings in test modules (`bg-timer-ready`, `bg-sticker-blue`) become
+  unused utilities in `main.css`.
+- Impact: a few hundred bytes of unused catppuccin-token CSS. No colour
+  outside the palette is possible, because the default palette is removed.
+- Scope of fix: `cubeccino/styles/main.css` or the test modules.
+- Approach: when the release build's CSS size is reviewed, either build the
+  test-only class names at run time or move such tests into files excluded
+  with `@source not`.
+- Verification: the compiled `main.css` contains no utility that only tests
+  mention.
+- Scheduling: Task 23 (PWA and release workflow), which owns the production
+  web bundle. Deferred because the cost is a few hundred bytes of
+  token-only CSS.
 
 ---
 

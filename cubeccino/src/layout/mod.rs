@@ -16,6 +16,8 @@ use dioxus::prelude::*;
 use header::Header;
 use sidebar::Sidebar;
 
+use crate::scramble::bar::ScrambleBar;
+use crate::scramble::preview::ScramblePreview;
 use crate::timer::controller::{TimerActivity, TimerHandle};
 use crate::timer::display::TimerDisplay;
 
@@ -66,7 +68,8 @@ pub fn Layout() -> Element {
                     class: "flex flex-1 flex-col items-center justify-center gap-4 p-4 pb-16 md:pb-4 touch-none select-none",
                     "data-timer-surface": "true",
                     TimerDisplay {}
-                    p { class: "text-subtext1 text-center", "The scramble appears here." }
+                    ScrambleBar {}
+                    ScramblePreview {}
                 }
                 div { class: "contents", inert,
                     Sidebar {}
@@ -79,12 +82,13 @@ pub fn Layout() -> Element {
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
+    use std::fmt::Write;
 
     use crate::theme::{Accent, Flavor};
     use crate::timer::display::TimerTone;
 
     /// The sources scanned for colours that bypass the catppuccin tokens.
-    const SCANNED_SOURCES: [(&str, &str); 8] = [
+    const SCANNED_SOURCES: [(&str, &str); 11] = [
         ("layout/header.rs", include_str!("header.rs")),
         ("layout/sidebar.rs", include_str!("sidebar.rs")),
         ("layout/mod.rs", include_str!("mod.rs")),
@@ -96,6 +100,12 @@ mod tests {
             include_str!("../timer/controller.rs"),
         ),
         ("timer/display.rs", include_str!("../timer/display.rs")),
+        ("scramble/mod.rs", include_str!("../scramble/mod.rs")),
+        ("scramble/bar.rs", include_str!("../scramble/bar.rs")),
+        (
+            "scramble/preview.rs",
+            include_str!("../scramble/preview.rs"),
+        ),
     ];
 
     /// The generated palette that defines every flavour's colours.
@@ -113,6 +123,19 @@ mod tests {
     /// are far above that size.
     const LARGE_TEXT_CONTRAST: f64 = 3.0;
 
+    /// The sticker colours, as the `<colour>` in `--color-sticker-<colour>` and
+    /// in `fill-sticker-<colour>`. Each is checked against the edge stroke,
+    /// and `fill-sticker-*` classes are accepted only for these.
+    const STICKER_COLOUR_TOKENS: [&str; 6] = ["white", "yellow", "green", "blue", "red", "orange"];
+
+    /// The sticker token that outlines every sticker, as `--color-sticker-edge`
+    /// and `stroke-sticker-edge`.
+    const STICKER_EDGE_TOKEN: &str = "edge";
+
+    /// The WCAG 2.2 minimum contrast ratio for graphical objects (success
+    /// criterion 1.4.11): a sticker against its outline.
+    const GRAPHICAL_CONTRAST: f64 = 3.0;
+
     /// The timer states, as the `<state>` in `--color-timer-<state>` and in
     /// `text-timer-<state>`. They are checked as large text on `base` in
     /// every flavour, and `text-timer-*` classes are accepted only for these.
@@ -127,10 +150,12 @@ mod tests {
     /// listed here escapes the contrast check. The timer digits are not here:
     /// they are large text, checked against [`LARGE_TEXT_CONTRAST`] for every
     /// timer state instead.
-    const TEXT_BACKGROUND_PAIRS: [(&str, &str, &str); 16] = [
+    const TEXT_BACKGROUND_PAIRS: [(&str, &str, &str); 18] = [
         ("page text", "text", "base"),
         ("timer label", "subtext1", "base"),
-        ("scramble placeholder", "subtext1", "base"),
+        ("scramble text", "text", "base"),
+        ("new scramble button", "text", "base"),
+        ("new scramble button hover", "text", "crust"),
         ("app name", "text", "mantle"),
         ("disabled puzzle select", "subtext1", "mantle"),
         ("theme button", "text", "base"),
@@ -327,7 +352,11 @@ mod tests {
     /// check covers it; any other `timer-` token is reported. Accent swatch
     /// backgrounds (`bg-<accent>`) are exempt because a swatch carries no
     /// text. Any other accent token used as text, or `bg-accent` as a
-    /// background, is reported: no contrast pair covers it.
+    /// background, is reported: no contrast pair covers it. A
+    /// `fill-sticker-<colour>` token is accepted when `<colour>` is in
+    /// [`STICKER_COLOUR_TOKENS`] and `stroke-sticker-edge` is accepted; any
+    /// other sticker token, and a sticker token as text or background, is
+    /// reported.
     fn unchecked_palette_tokens(source: &str) -> Vec<String> {
         let is_accent_colour = |name: &str| {
             Accent::ALL
@@ -345,8 +374,17 @@ mod tests {
                     if !TEXT_BACKGROUND_PAIRS.iter().any(|pair| pair.1 == name) {
                         problems.push(format!("{token}: no text entry in the pair list"));
                     }
-                } else if name == "accent" || is_accent_colour(name) {
+                } else if name == "accent" || name.starts_with("sticker-") || is_accent_colour(name)
+                {
                     problems.push(format!("{token}: no contrast pair covers this text colour"));
+                }
+            } else if let Some(colour) = token.strip_prefix("fill-sticker-") {
+                if !STICKER_COLOUR_TOKENS.contains(&colour) {
+                    problems.push(format!("{token}: no contrast check covers this fill"));
+                }
+            } else if let Some(name) = token.strip_prefix("stroke-sticker-") {
+                if name != STICKER_EDGE_TOKEN {
+                    problems.push(format!("{token}: only the edge token may outline"));
                 }
             } else if let Some(name) = token.strip_prefix("bg-") {
                 if NEUTRAL_TOKENS.contains(&name) {
@@ -354,7 +392,10 @@ mod tests {
                     if !listed && !TEXTLESS_BACKGROUNDS.contains(&name) {
                         problems.push(format!("{token}: no background entry in the pair list"));
                     }
-                } else if name == "accent" || name.starts_with("timer-") {
+                } else if name == "accent"
+                    || name.starts_with("timer-")
+                    || name.starts_with("sticker-")
+                {
                     problems.push(format!("{token}: no contrast pair covers this background"));
                 }
             }
@@ -362,55 +403,56 @@ mod tests {
         problems
     }
 
-    /// One scope's timer tokens: state (without `--color-timer-`) to palette
-    /// token (without `--ctp-`).
-    type TimerTokens = HashMap<String, String>;
+    /// One scope's semantic tokens of one family: name (without
+    /// `--color-<family>-`) to palette token (without `--ctp-`).
+    type SemanticTokens = HashMap<String, String>;
 
-    /// Parses the `--color-timer-*: var(--ctp-*);` declarations in a block
+    /// Parses the `--color-<family>-*: var(--ctp-*);` declarations in a block
     /// body.
-    fn parse_timer_tokens(body: &str) -> TimerTokens {
+    fn parse_semantic_tokens(body: &str, family: &str) -> SemanticTokens {
+        let prefix = format!("--color-{family}-");
         body.lines()
             .filter_map(|line| {
-                let (state, value) = line
-                    .trim()
-                    .strip_prefix("--color-timer-")?
-                    .split_once(':')?;
+                let (name, value) = line.trim().strip_prefix(prefix.as_str())?.split_once(':')?;
                 let palette_token = value
                     .trim()
                     .strip_prefix("var(--ctp-")?
                     .strip_suffix(");")?;
-                Some((state.to_owned(), palette_token.to_owned()))
+                Some((name.to_owned(), palette_token.to_owned()))
             })
             .collect()
     }
 
-    /// The timer tokens `css` declares: the `@theme` defaults, and each
+    /// The `family` tokens `css` declares: the `@theme` defaults, and each
     /// `[data-flavor="..."]` block's overrides keyed by flavour.
-    fn parse_timer_blocks(css: &str) -> (TimerTokens, HashMap<String, TimerTokens>) {
-        let mut defaults = TimerTokens::new();
+    fn parse_semantic_blocks(
+        css: &str,
+        family: &str,
+    ) -> (SemanticTokens, HashMap<String, SemanticTokens>) {
+        let mut defaults = SemanticTokens::new();
         let mut overrides = HashMap::new();
         for block in css.split('}') {
             let Some((selector, body)) = block.split_once('{') else {
                 continue;
             };
             if selector.trim_end().ends_with("@theme") {
-                defaults.extend(parse_timer_tokens(body));
+                defaults.extend(parse_semantic_tokens(body, family));
             } else if let Some((_, after)) = selector.split_once("[data-flavor=\"")
                 && let Some((flavor, _)) = after.split_once('"')
             {
                 overrides
                     .entry(flavor.to_owned())
-                    .or_insert_with(TimerTokens::new)
-                    .extend(parse_timer_tokens(body));
+                    .or_insert_with(SemanticTokens::new)
+                    .extend(parse_semantic_tokens(body, family));
             }
         }
         (defaults, overrides)
     }
 
-    /// The timer tokens in effect in `flavor`: the defaults with that
+    /// The `family` tokens in effect in `flavor`: the defaults with that
     /// flavour's overrides applied.
-    fn resolved_timer_tokens(css: &str, flavor: &str) -> TimerTokens {
-        let (mut tokens, overrides) = parse_timer_blocks(css);
+    fn resolved_semantic_tokens(css: &str, family: &str, flavor: &str) -> SemanticTokens {
+        let (mut tokens, overrides) = parse_semantic_blocks(css, family);
         if let Some(own) = overrides.get(flavor) {
             tokens.extend(own.clone());
         }
@@ -483,12 +525,14 @@ mod tests {
 
     #[test]
     fn sources_use_no_shadow_utility() {
-        let shadow = ["sha", "dow"].concat();
+        // Assembled at run time so the bare word never appears in this source:
+        // Tailwind scans it, and a bare candidate would emit the utility.
+        let utility = ["sha", "dow"].concat();
         for (path, source) in SCANNED_SOURCES {
             for token in class_tokens(production_part(source)) {
                 assert!(
-                    token != shadow && !token.starts_with(&format!("{shadow}-")),
-                    "{path} uses the shadow utility {token:?}, which emits a fixed black"
+                    token != utility && !token.starts_with(&format!("{utility}-")),
+                    "{path} uses the {utility} utility {token:?}, which emits a fixed black"
                 );
             }
         }
@@ -497,6 +541,9 @@ mod tests {
     #[test]
     fn sources_contain_no_colour_outside_the_catppuccin_tokens() {
         for (path, source) in SCANNED_SOURCES {
+            // The white sticker's class is its own semantic token, not one of
+            // Tailwind's removed palette names that the fragments look for.
+            let source = source.replace("sticker-white", "sticker");
             for needle in forbidden_colour_fragments() {
                 assert!(
                     !source.contains(&needle),
@@ -553,7 +600,7 @@ mod tests {
 
     #[test]
     fn timer_token_parser_reads_the_defaults_and_the_latte_overrides() {
-        let (defaults, overrides) = parse_timer_blocks(MAIN_CSS);
+        let (defaults, overrides) = parse_semantic_blocks(MAIN_CSS, "timer");
         assert_eq!(defaults.get("ready").map(String::as_str), Some("green"));
         assert_eq!(
             defaults.get("inspecting").map(String::as_str),
@@ -575,7 +622,7 @@ mod tests {
             ("inspecting", "maroon"),
             ("running", "text"),
         ];
-        let latte = resolved_timer_tokens(MAIN_CSS, "latte");
+        let latte = resolved_semantic_tokens(MAIN_CSS, "timer", "latte");
         for (state, token) in expected {
             assert_eq!(
                 latte.get(state).map(String::as_str),
@@ -584,7 +631,7 @@ mod tests {
             );
         }
         for flavor in ["frappe", "macchiato", "mocha"] {
-            let tokens = resolved_timer_tokens(MAIN_CSS, flavor);
+            let tokens = resolved_semantic_tokens(MAIN_CSS, "timer", flavor);
             assert_eq!(
                 tokens.get("ready").map(String::as_str),
                 Some("green"),
@@ -600,7 +647,7 @@ mod tests {
 
     #[test]
     fn the_stylesheet_declares_exactly_the_timer_states_the_scan_accepts() {
-        let (defaults, _) = parse_timer_blocks(MAIN_CSS);
+        let (defaults, _) = parse_semantic_blocks(MAIN_CSS, "timer");
         let mut declared: Vec<&str> = defaults.keys().map(String::as_str).collect();
         declared.sort_unstable();
         let mut accepted = LARGE_TEXT_TIMER_TOKENS.to_vec();
@@ -620,7 +667,7 @@ mod tests {
                 .get(name)
                 .unwrap_or_else(|| panic!("{name} is missing from the palette"));
             let base = palette.get("base").expect("every flavour defines base");
-            let tokens = resolved_timer_tokens(MAIN_CSS, name);
+            let tokens = resolved_semantic_tokens(MAIN_CSS, "timer", name);
             for state in LARGE_TEXT_TIMER_TOKENS {
                 let token = tokens
                     .get(state)
@@ -645,7 +692,7 @@ mod tests {
         let palettes = parse_palettes(CATPPUCCIN_CSS);
         let latte = palettes.get("latte").expect("Latte is in the palette");
         let base = latte.get("base").expect("Latte defines base");
-        let (defaults, _) = parse_timer_blocks(MAIN_CSS);
+        let (defaults, _) = parse_semantic_blocks(MAIN_CSS, "timer");
         for state in ["ready", "inspecting"] {
             let token = defaults.get(state).expect("the defaults declare the state");
             let colour = latte.get(token).expect("Latte defines the token");
@@ -654,5 +701,167 @@ mod tests {
                 "the default {token} for timer-{state} passes in Latte, so no override is needed"
             );
         }
+    }
+
+    /// The resolved palette colour of each sticker token of one flavour, as a
+    /// table of its contrast against the edge, for a failure message.
+    fn sticker_table(palette: &Palette, tokens: &SemanticTokens) -> String {
+        let edge = tokens
+            .get(STICKER_EDGE_TOKEN)
+            .and_then(|token| palette.get(token));
+        let mut rows = String::new();
+        for colour in STICKER_COLOUR_TOKENS {
+            let token = tokens.get(colour).map_or("?", String::as_str);
+            let ratio = match (palette.get(token), edge) {
+                (Some(sticker), Some(edge)) => contrast_ratio(*sticker, *edge),
+                _ => f64::NAN,
+            };
+            write!(
+                rows,
+                "\n  {colour:<7} {token:<9} {ratio:.2}:1 against the edge"
+            )
+            .expect("writing to a String cannot fail");
+        }
+        rows
+    }
+
+    /// The sticker table of every flavour, for the message of a failing check
+    /// and for `--nocapture`.
+    fn sticker_tables(palettes: &HashMap<String, Palette>) -> String {
+        let mut out = String::new();
+        for flavor in Flavor::ALL {
+            let name = flavor.attribute_value();
+            let tokens = resolved_semantic_tokens(MAIN_CSS, "sticker", name);
+            let edge = tokens.get(STICKER_EDGE_TOKEN).map_or("?", String::as_str);
+            if let Some(palette) = palettes.get(name) {
+                write!(
+                    out,
+                    "\n{name} (edge = {edge}){}",
+                    sticker_table(palette, &tokens)
+                )
+                .expect("writing to a String cannot fail");
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn sticker_tokens_resolve_to_the_decided_palette_colours_with_the_latte_overrides() {
+        let expected = [
+            ("white", "text", "base"),
+            ("yellow", "yellow", "yellow"),
+            ("green", "green", "green"),
+            ("blue", "blue", "blue"),
+            ("red", "red", "red"),
+            ("orange", "peach", "peach"),
+            ("edge", "crust", "text"),
+        ];
+        let (defaults, overrides) = parse_semantic_blocks(MAIN_CSS, "sticker");
+        let latte = resolved_semantic_tokens(MAIN_CSS, "sticker", "latte");
+        let mocha = resolved_semantic_tokens(MAIN_CSS, "sticker", "mocha");
+        for (name, default, latte_token) in expected {
+            assert_eq!(
+                defaults.get(name).map(String::as_str),
+                Some(default),
+                "{name}"
+            );
+            assert_eq!(
+                mocha.get(name).map(String::as_str),
+                Some(default),
+                "mocha {name}"
+            );
+            assert_eq!(
+                latte.get(name).map(String::as_str),
+                Some(latte_token),
+                "latte {name}"
+            );
+        }
+        let latte_own = overrides
+            .get("latte")
+            .expect("Latte overrides sticker tokens");
+        assert_eq!(latte_own.len(), 2, "only white and edge differ in Latte");
+        assert_eq!(overrides.len(), 1);
+    }
+
+    #[test]
+    fn the_stylesheet_declares_exactly_the_sticker_tokens_the_scan_accepts() {
+        let (defaults, _) = parse_semantic_blocks(MAIN_CSS, "sticker");
+        let mut declared: Vec<&str> = defaults.keys().map(String::as_str).collect();
+        declared.sort_unstable();
+        let mut accepted = STICKER_COLOUR_TOKENS.to_vec();
+        accepted.push(STICKER_EDGE_TOKEN);
+        accepted.sort_unstable();
+        assert_eq!(declared, accepted);
+    }
+
+    #[test]
+    fn token_scan_accepts_sticker_fills_and_the_edge_stroke_and_nothing_else_sticker() {
+        let accepted = "\"fill-sticker-white fill-sticker-orange stroke-sticker-edge\"";
+        assert_eq!(unchecked_palette_tokens(accepted), Vec::<String>::new());
+        let rejected = "\"fill-sticker-edge stroke-sticker-white text-sticker-red \
+                        bg-sticker-blue fill-sticker-pink\"";
+        assert_eq!(unchecked_palette_tokens(rejected).len(), 5);
+    }
+
+    /// WCAG 2.2 success criterion 1.4.11: the white sticker, the one that
+    /// would otherwise vanish into a light page, reaches 3:1 against its
+    /// outline in every flavour.
+    #[test]
+    fn the_white_sticker_reaches_graphical_contrast_against_the_edge_in_every_flavour() {
+        let palettes = parse_palettes(CATPPUCCIN_CSS);
+        let tables = sticker_tables(&palettes);
+        for flavor in Flavor::ALL {
+            let name = flavor.attribute_value();
+            let palette = palettes.get(name).expect("every flavour is in the palette");
+            let tokens = resolved_semantic_tokens(MAIN_CSS, "sticker", name);
+            let colour = |token: &str| {
+                let palette_token = tokens.get(token).expect("the token resolves");
+                *palette
+                    .get(palette_token)
+                    .expect("the palette has the token")
+            };
+            let ratio = contrast_ratio(colour("white"), colour(STICKER_EDGE_TOKEN));
+            assert!(
+                ratio >= GRAPHICAL_CONTRAST,
+                "white on the edge is {ratio:.2}:1 in {name}, below {GRAPHICAL_CONTRAST}:1\n{tables}"
+            );
+        }
+    }
+
+    /// The dark flavours: every sticker reaches 3:1 against the edge. Latte is
+    /// not asserted: no single neutral reaches 3:1 against all six stickers
+    /// there, and its table is in the failure message of the white check.
+    #[test]
+    fn every_sticker_reaches_graphical_contrast_against_the_edge_in_the_dark_flavours() {
+        let palettes = parse_palettes(CATPPUCCIN_CSS);
+        let tables = sticker_tables(&palettes);
+        for name in ["frappe", "macchiato", "mocha"] {
+            let palette = palettes.get(name).expect("every flavour is in the palette");
+            let tokens = resolved_semantic_tokens(MAIN_CSS, "sticker", name);
+            let colour = |token: &str| {
+                let palette_token = tokens.get(token).expect("the token resolves");
+                *palette
+                    .get(palette_token)
+                    .expect("the palette has the token")
+            };
+            let edge = colour(STICKER_EDGE_TOKEN);
+            for sticker in STICKER_COLOUR_TOKENS {
+                let ratio = contrast_ratio(colour(sticker), edge);
+                assert!(
+                    ratio >= GRAPHICAL_CONTRAST,
+                    "{sticker} on the edge is {ratio:.2}:1 in {name}, below \
+                     {GRAPHICAL_CONTRAST}:1\n{tables}"
+                );
+            }
+        }
+    }
+
+    /// Reports the sticker contrast of every flavour; run with `--nocapture`.
+    #[test]
+    fn the_sticker_contrast_table_can_be_printed() {
+        let palettes = parse_palettes(CATPPUCCIN_CSS);
+        let tables = sticker_tables(&palettes);
+        assert!(tables.contains("latte"), "{tables}");
+        println!("{tables}");
     }
 }

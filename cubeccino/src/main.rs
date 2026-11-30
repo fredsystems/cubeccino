@@ -17,6 +17,7 @@
 
 mod app;
 mod layout;
+mod scramble;
 mod storage;
 mod theme;
 mod timer;

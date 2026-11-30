@@ -1138,8 +1138,12 @@ name = "cubeccino"
 version = "0.1.0-alpha.0"
 dependencies = [
  "cubeccino-core",
+ "cubeccino-scramble",
  "cubeccino-timer",
  "dioxus",
+ "getrandom 0.4.3",
+ "rand 0.10.4",
+ "rand_chacha 0.10.0",
  "serde",
  "serde_json",
  "thiserror 2.0.21",

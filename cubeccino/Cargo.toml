@@ -13,20 +13,29 @@ keywords.workspace = true
 categories.workspace = true
 
 [package.metadata.cargo-machete]
-ignored = ["wasm-bindgen"]
+ignored = ["getrandom", "wasm-bindgen"]
 
 [dependencies]
 cubeccino-core = { workspace = true, features = ["id-generation"] }
+cubeccino-scramble = { workspace = true }
 cubeccino-timer = { workspace = true }
 dioxus.workspace = true
+rand = { workspace = true, features = ["thread_rng"] }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 
-# A direct dependency only so the exact `=` pin in the workspace manifest
-# governs the version Dioxus resolves; see the comment there. Nothing in the
-# app calls it directly, hence the machete ignore.
+[dev-dependencies]
+rand_chacha.workspace = true
+
+# `getrandom` is a direct dependency only to enable its `wasm_js` backend:
+# without it `rand`'s OS-seeded generator does not build for
+# `wasm32-unknown-unknown`, and in 0.4 the feature needs no `--cfg` flag.
+# `wasm-bindgen` is a direct dependency only so the exact `=` pin in the
+# workspace manifest governs the version Dioxus resolves; see the comment
+# there. Nothing in the app calls either directly, hence the machete ignore.
 [target.'cfg(target_arch = "wasm32")'.dependencies]
+getrandom = { version = "0.4.3", features = ["wasm_js"] }
 wasm-bindgen.workspace = true
 
 # Each renderer feature selects one Dioxus platform. They are mutually

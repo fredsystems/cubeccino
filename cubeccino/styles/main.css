@@ -6,7 +6,7 @@
  * Tailwind's default palette (`bg-slate-800`, ...) is not used anywhere. See
  * the `cubeccino-theming` skill.
  */
-@import "tailwindcss";
+@import "tailwindcss" source(none);
 @import "./catppuccin.css";
 
 @source "../src";
@@ -52,6 +52,20 @@
   --color-timer-inspecting: var(--ctp-yellow);
   --color-timer-running: var(--ctp-text);
 
+  /*
+   * Scramble preview stickers: the standard cube colours mapped to the
+   * closest catppuccin colours. White is `text` so a white sticker is light
+   * on the dark flavours; Latte overrides it (see the unlayered block below).
+   * The edge outlines every sticker.
+   */
+  --color-sticker-white: var(--ctp-text);
+  --color-sticker-yellow: var(--ctp-yellow);
+  --color-sticker-green: var(--ctp-green);
+  --color-sticker-blue: var(--ctp-blue);
+  --color-sticker-red: var(--ctp-red);
+  --color-sticker-orange: var(--ctp-peach);
+  --color-sticker-edge: var(--ctp-crust);
+
   --font-sans: "Inter Variable", "Inter", ui-sans-serif, system-ui, sans-serif;
   --font-mono:
     "JetBrains Mono Variable", "JetBrains Mono", ui-monospace, monospace;
@@ -64,10 +78,17 @@
  * keep the `@theme` values. This block is outside any layer so it wins over
  * the theme layer's `:root` declarations. Every state also has a text label,
  * so none is conveyed by colour alone.
+ *
+ * The same block makes the sticker tokens work on Latte's light page: a white
+ * sticker is `base` there (`text` would be dark), and the edge is `text`
+ * because `crust` is nearly the page colour and would not outline the white
+ * and yellow stickers.
  */
 [data-flavor="latte"] {
   --color-timer-ready: var(--ctp-teal);
   --color-timer-inspecting: var(--ctp-maroon);
+  --color-sticker-white: var(--ctp-base);
+  --color-sticker-edge: var(--ctp-text);
 }
 
 @layer base {
