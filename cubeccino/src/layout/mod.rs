@@ -16,6 +16,9 @@ use dioxus::prelude::*;
 use header::Header;
 use sidebar::Sidebar;
 
+use crate::timer::controller::{TimerActivity, TimerHandle};
+use crate::timer::display::TimerDisplay;
+
 /// The visible keyboard focus ring shared by every interactive element.
 ///
 /// It is drawn in the user's accent colour with an offset so it stays
@@ -25,22 +28,49 @@ use sidebar::Sidebar;
 pub const FOCUS_RING: &str =
     "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent";
 
+/// The `inert` attribute value for the parts of the page around the timer.
+///
+/// While a solve is in progress, `inert` takes the header and the sidebar out
+/// of the tab order and away from the pointer, so nothing but the timer can
+/// take a key or a press. `None` removes the attribute: Dioxus's web
+/// interpreter writes `inert="false"` for a `false` value, and any `inert`
+/// attribute at all makes the element inert.
+const fn inert_while(activity: TimerActivity) -> Option<&'static str> {
+    match activity {
+        TimerActivity::Active => Some("true"),
+        TimerActivity::AtRest => None,
+    }
+}
+
 /// The page layout: the header on top, then the timer area beside the sidebar.
+///
+/// The timer area is the timer surface: the input shim reads presses on it as
+/// touch input, and `touch-none` stops the browser scrolling or zooming under
+/// a finger that is timing a solve. The wrappers around the header and the
+/// sidebar use `contents` so they add no box to the layout.
+///
+/// It reads the [`TimerHandle`] that the app provides.
 #[component]
 pub fn Layout() -> Element {
+    let timer = use_context::<TimerHandle>();
+    let inert = inert_while(timer.activity());
     rsx! {
         div { class: "min-h-dvh flex flex-col bg-base text-text",
-            Header {}
+            div { class: "contents", inert,
+                Header {}
+            }
             div { class: "flex flex-1",
                 // The bottom padding below `md` keeps the collapsed bottom
                 // sheet's handle from covering the timer.
-                main { class: "flex flex-1 flex-col items-center justify-center gap-4 p-4 pb-16 md:pb-4",
-                    p { class: "font-mono tabular-nums text-7xl md:text-9xl text-timer-idle",
-                        "0.00"
-                    }
+                main {
+                    class: "flex flex-1 flex-col items-center justify-center gap-4 p-4 pb-16 md:pb-4 touch-none select-none",
+                    "data-timer-surface": "true",
+                    TimerDisplay {}
                     p { class: "text-subtext1 text-center", "The scramble appears here." }
                 }
-                Sidebar {}
+                div { class: "contents", inert,
+                    Sidebar {}
+                }
             }
         }
     }
@@ -51,34 +81,55 @@ mod tests {
     use std::collections::HashMap;
 
     use crate::theme::{Accent, Flavor};
+    use crate::timer::display::TimerTone;
 
     /// The sources scanned for colours that bypass the catppuccin tokens.
-    const SCANNED_SOURCES: [(&str, &str); 6] = [
+    const SCANNED_SOURCES: [(&str, &str); 8] = [
         ("layout/header.rs", include_str!("header.rs")),
         ("layout/sidebar.rs", include_str!("sidebar.rs")),
         ("layout/mod.rs", include_str!("mod.rs")),
         ("app.rs", include_str!("../app.rs")),
         ("theme/mod.rs", include_str!("../theme/mod.rs")),
         ("theme/apply.rs", include_str!("../theme/apply.rs")),
+        (
+            "timer/controller.rs",
+            include_str!("../timer/controller.rs"),
+        ),
+        ("timer/display.rs", include_str!("../timer/display.rs")),
     ];
 
     /// The generated palette that defines every flavour's colours.
     const CATPPUCCIN_CSS: &str = include_str!("../../styles/catppuccin.css");
 
+    /// The stylesheet that maps the semantic timer tokens to palette colours.
+    const MAIN_CSS: &str = include_str!("../../styles/main.css");
+
     /// The WCAG 2.2 AA minimum contrast ratio for normal-size text
     /// (success criterion 1.4.3).
     const MINIMUM_TEXT_CONTRAST: f64 = 4.5;
+
+    /// The WCAG 2.2 AA minimum contrast ratio for large text (success
+    /// criterion 1.4.3): at least 18 point, or 14 point bold. The timer digits
+    /// are far above that size.
+    const LARGE_TEXT_CONTRAST: f64 = 3.0;
+
+    /// The timer states, as the `<state>` in `--color-timer-<state>` and in
+    /// `text-timer-<state>`. They are checked as large text on `base` in
+    /// every flavour, and `text-timer-*` classes are accepted only for these.
+    const LARGE_TEXT_TIMER_TOKENS: [&str; 5] =
+        ["idle", "holding", "ready", "inspecting", "running"];
 
     /// Every text and background token pair the layout renders, as
     /// `(what it styles, text token, background token)`.
     ///
     /// This must list every text/background pair used in `layout/` and
-    /// `app.rs`, including hover states: a new pair that is not listed here
-    /// escapes the contrast check. The timer placeholder is listed with
-    /// `text` because the `timer-idle` token maps to it.
+    /// `app.rs` and `timer/`, including hover states: a new pair that is not
+    /// listed here escapes the contrast check. The timer digits are not here:
+    /// they are large text, checked against [`LARGE_TEXT_CONTRAST`] for every
+    /// timer state instead.
     const TEXT_BACKGROUND_PAIRS: [(&str, &str, &str); 16] = [
         ("page text", "text", "base"),
-        ("timer placeholder (timer-idle)", "text", "base"),
+        ("timer label", "subtext1", "base"),
         ("scramble placeholder", "subtext1", "base"),
         ("app name", "text", "mantle"),
         ("disabled puzzle select", "subtext1", "mantle"),
@@ -271,11 +322,12 @@ mod tests {
     /// background without a matching entry in [`TEXT_BACKGROUND_PAIRS`].
     ///
     /// Only palette token names are considered, so `text-sm`, `text-center`
-    /// and the like are ignored. `text-timer-idle` counts as `text`, which is
-    /// how the stylesheet maps it. Accent swatch backgrounds (`bg-<accent>`)
-    /// are exempt because a swatch carries no text. Any other accent or
-    /// timer-state token used as text, or `bg-accent` as a background, is
-    /// reported: no contrast pair covers it.
+    /// and the like are ignored. A `text-timer-<state>` token is accepted when
+    /// `<state>` is in [`LARGE_TEXT_TIMER_TOKENS`], because the large-text
+    /// check covers it; any other `timer-` token is reported. Accent swatch
+    /// backgrounds (`bg-<accent>`) are exempt because a swatch carries no
+    /// text. Any other accent token used as text, or `bg-accent` as a
+    /// background, is reported: no contrast pair covers it.
     fn unchecked_palette_tokens(source: &str) -> Vec<String> {
         let is_accent_colour = |name: &str| {
             Accent::ALL
@@ -285,12 +337,15 @@ mod tests {
         let mut problems = Vec::new();
         for token in class_tokens(source) {
             if let Some(name) = token.strip_prefix("text-") {
-                let name = if name == "timer-idle" { "text" } else { name };
-                if NEUTRAL_TOKENS.contains(&name) {
+                if let Some(state) = name.strip_prefix("timer-") {
+                    if !LARGE_TEXT_TIMER_TOKENS.contains(&state) {
+                        problems.push(format!("{token}: no large-text check covers this state"));
+                    }
+                } else if NEUTRAL_TOKENS.contains(&name) {
                     if !TEXT_BACKGROUND_PAIRS.iter().any(|pair| pair.1 == name) {
                         problems.push(format!("{token}: no text entry in the pair list"));
                     }
-                } else if name == "accent" || name.starts_with("timer-") || is_accent_colour(name) {
+                } else if name == "accent" || is_accent_colour(name) {
                     problems.push(format!("{token}: no contrast pair covers this text colour"));
                 }
             } else if let Some(name) = token.strip_prefix("bg-") {
@@ -305,6 +360,61 @@ mod tests {
             }
         }
         problems
+    }
+
+    /// One scope's timer tokens: state (without `--color-timer-`) to palette
+    /// token (without `--ctp-`).
+    type TimerTokens = HashMap<String, String>;
+
+    /// Parses the `--color-timer-*: var(--ctp-*);` declarations in a block
+    /// body.
+    fn parse_timer_tokens(body: &str) -> TimerTokens {
+        body.lines()
+            .filter_map(|line| {
+                let (state, value) = line
+                    .trim()
+                    .strip_prefix("--color-timer-")?
+                    .split_once(':')?;
+                let palette_token = value
+                    .trim()
+                    .strip_prefix("var(--ctp-")?
+                    .strip_suffix(");")?;
+                Some((state.to_owned(), palette_token.to_owned()))
+            })
+            .collect()
+    }
+
+    /// The timer tokens `css` declares: the `@theme` defaults, and each
+    /// `[data-flavor="..."]` block's overrides keyed by flavour.
+    fn parse_timer_blocks(css: &str) -> (TimerTokens, HashMap<String, TimerTokens>) {
+        let mut defaults = TimerTokens::new();
+        let mut overrides = HashMap::new();
+        for block in css.split('}') {
+            let Some((selector, body)) = block.split_once('{') else {
+                continue;
+            };
+            if selector.trim_end().ends_with("@theme") {
+                defaults.extend(parse_timer_tokens(body));
+            } else if let Some((_, after)) = selector.split_once("[data-flavor=\"")
+                && let Some((flavor, _)) = after.split_once('"')
+            {
+                overrides
+                    .entry(flavor.to_owned())
+                    .or_insert_with(TimerTokens::new)
+                    .extend(parse_timer_tokens(body));
+            }
+        }
+        (defaults, overrides)
+    }
+
+    /// The timer tokens in effect in `flavor`: the defaults with that
+    /// flavour's overrides applied.
+    fn resolved_timer_tokens(css: &str, flavor: &str) -> TimerTokens {
+        let (mut tokens, overrides) = parse_timer_blocks(css);
+        if let Some(own) = overrides.get(flavor) {
+            tokens.extend(own.clone());
+        }
+        tokens
     }
 
     #[test]
@@ -328,15 +438,34 @@ mod tests {
 
     #[test]
     fn token_scan_reports_text_and_backgrounds_missing_from_the_pair_list() {
-        let source = "\"text-subtext0 md:bg-surface2 text-accent bg-accent text-timer-holding\"";
+        let source = "\"text-subtext0 md:bg-surface2 text-accent bg-accent text-timer-unknown\"";
         assert_eq!(unchecked_palette_tokens(source).len(), 5);
     }
 
     #[test]
     fn token_scan_accepts_listed_tokens_and_ignores_other_utilities() {
-        let source = "\"text-text text-timer-idle hover:bg-crust bg-base text-sm text-7xl \
+        let source = "\"text-text text-timer-running hover:bg-crust bg-base text-sm text-7xl \
                        text-center bg-mauve bg-overlay0\"";
         assert_eq!(unchecked_palette_tokens(source), Vec::<String>::new());
+    }
+
+    #[test]
+    fn token_scan_accepts_every_timer_tone_class_but_no_timer_background() {
+        for tone in [
+            TimerTone::Idle,
+            TimerTone::Holding,
+            TimerTone::Ready,
+            TimerTone::Inspecting,
+            TimerTone::Running,
+        ] {
+            let source = format!("\"{}\"", tone.class());
+            assert_eq!(
+                unchecked_palette_tokens(&source),
+                Vec::<String>::new(),
+                "{tone:?}"
+            );
+        }
+        assert_eq!(unchecked_palette_tokens("\"bg-timer-ready\"").len(), 1);
     }
 
     #[test]
@@ -419,6 +548,111 @@ mod tests {
                      {MINIMUM_TEXT_CONTRAST}:1"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn timer_token_parser_reads_the_defaults_and_the_latte_overrides() {
+        let (defaults, overrides) = parse_timer_blocks(MAIN_CSS);
+        assert_eq!(defaults.get("ready").map(String::as_str), Some("green"));
+        assert_eq!(
+            defaults.get("inspecting").map(String::as_str),
+            Some("yellow")
+        );
+        assert_eq!(overrides.len(), 1, "only Latte overrides a timer token");
+        let latte = overrides.get("latte").expect("Latte has overrides");
+        assert_eq!(latte.get("ready").map(String::as_str), Some("teal"));
+        assert_eq!(latte.get("inspecting").map(String::as_str), Some("maroon"));
+        assert_eq!(latte.len(), 2);
+    }
+
+    #[test]
+    fn latte_overrides_only_the_ready_and_inspecting_states() {
+        let expected = [
+            ("idle", "text"),
+            ("holding", "red"),
+            ("ready", "teal"),
+            ("inspecting", "maroon"),
+            ("running", "text"),
+        ];
+        let latte = resolved_timer_tokens(MAIN_CSS, "latte");
+        for (state, token) in expected {
+            assert_eq!(
+                latte.get(state).map(String::as_str),
+                Some(token),
+                "latte {state}"
+            );
+        }
+        for flavor in ["frappe", "macchiato", "mocha"] {
+            let tokens = resolved_timer_tokens(MAIN_CSS, flavor);
+            assert_eq!(
+                tokens.get("ready").map(String::as_str),
+                Some("green"),
+                "{flavor}"
+            );
+            assert_eq!(
+                tokens.get("inspecting").map(String::as_str),
+                Some("yellow"),
+                "{flavor}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_stylesheet_declares_exactly_the_timer_states_the_scan_accepts() {
+        let (defaults, _) = parse_timer_blocks(MAIN_CSS);
+        let mut declared: Vec<&str> = defaults.keys().map(String::as_str).collect();
+        declared.sort_unstable();
+        let mut accepted = LARGE_TEXT_TIMER_TOKENS.to_vec();
+        accepted.sort_unstable();
+        assert_eq!(declared, accepted);
+    }
+
+    /// The timer digits are large text: 3:1 on `base` (WCAG 2.2, success
+    /// criterion 1.4.3), in every flavour, with each flavour's overrides
+    /// resolved.
+    #[test]
+    fn every_timer_state_meets_large_text_contrast_on_base_in_every_flavour() {
+        let palettes = parse_palettes(CATPPUCCIN_CSS);
+        for flavor in Flavor::ALL {
+            let name = flavor.attribute_value();
+            let palette = palettes
+                .get(name)
+                .unwrap_or_else(|| panic!("{name} is missing from the palette"));
+            let base = palette.get("base").expect("every flavour defines base");
+            let tokens = resolved_timer_tokens(MAIN_CSS, name);
+            for state in LARGE_TEXT_TIMER_TOKENS {
+                let token = tokens
+                    .get(state)
+                    .unwrap_or_else(|| panic!("{name} resolves no timer-{state}"));
+                let colour = palette
+                    .get(token)
+                    .unwrap_or_else(|| panic!("{name} has no {token} token"));
+                let ratio = contrast_ratio(*colour, *base);
+                assert!(
+                    ratio >= LARGE_TEXT_CONTRAST,
+                    "timer-{state} ({token}) on base is {ratio:.2}:1 in {name}, below \
+                     {LARGE_TEXT_CONTRAST}:1"
+                );
+            }
+        }
+    }
+
+    /// Without the Latte overrides the check fails, so it is the overrides,
+    /// not a lenient test, that make Latte pass.
+    #[test]
+    fn the_default_ready_and_inspecting_colours_fail_large_text_contrast_in_latte() {
+        let palettes = parse_palettes(CATPPUCCIN_CSS);
+        let latte = palettes.get("latte").expect("Latte is in the palette");
+        let base = latte.get("base").expect("Latte defines base");
+        let (defaults, _) = parse_timer_blocks(MAIN_CSS);
+        for state in ["ready", "inspecting"] {
+            let token = defaults.get(state).expect("the defaults declare the state");
+            let colour = latte.get(token).expect("Latte defines the token");
+            assert!(
+                contrast_ratio(*colour, *base) < LARGE_TEXT_CONTRAST,
+                "the default {token} for timer-{state} passes in Latte, so no override is needed"
+            );
         }
     }
 }

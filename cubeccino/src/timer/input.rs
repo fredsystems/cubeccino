@@ -110,13 +110,6 @@ pub fn parse_message(value: serde_json::Value) -> Result<RawTimerInput, InputMes
 /// renderer without a document, the hook logs once and delivers nothing.
 ///
 /// The shim removes its listeners when the component unmounts.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "TODO(task-07): wired into the timer controller in the next subtask"
-    )
-)]
 pub fn use_timer_input(on_input: Callback<RawTimerInput>) {
     let eval = use_hook(|| {
         let eval = document::eval(SHIM);

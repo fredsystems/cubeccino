@@ -5,12 +5,14 @@
 
 //! The root component and its context providers.
 
+use dioxus::logger::tracing::info;
 use dioxus::prelude::*;
 
 use crate::layout;
 use crate::storage::{EvalStorage, LocalStore, StorageBackend};
 use crate::theme::ThemeSettings;
 use crate::theme::apply::apply_theme;
+use crate::timer::controller::{FinishedSolve, use_timer_controller};
 
 /// The compiled Tailwind stylesheet.
 ///
@@ -274,6 +276,11 @@ pub fn App() -> Element {
     // Reading the signal inside the effect subscribes it, so the attributes
     // are rewritten on every change as well as on first render.
     use_effect(move || apply_theme(theme()));
+
+    // TODO(task-07): hand the finished solve to the solve log. Until it
+    // exists the solve is only logged.
+    let on_finish = use_callback(|finished: FinishedSolve| info!("solve finished: {finished:?}"));
+    let _timer = use_timer_controller(on_finish);
 
     let font_faces = font_face_css(
         &INTER_VARIABLE.to_string(),

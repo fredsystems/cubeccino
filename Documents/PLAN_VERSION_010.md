@@ -1687,6 +1687,39 @@ timer colours and shows a text label for holding/ready (not colour alone).
 
 Deliverable: unit tests for the event-to-solve mapping with a fake clock.
 
+**Done (2026-11-29).**
+
+- `TimerController` (plain Rust) and the event-to-solve mapping:
+  - the solve's source is the adapter whose release started it;
+  - `recorded_at` is the stop press's `Date.now()`;
+  - a discard clears the shown result.
+- `build_solve` takes the id, so the tests are deterministic.
+- `use_timer_controller` provides a `TimerHandle` through context. A
+  `use_resource` keyed on a `Ticking` memo runs one `requestAnimationFrame`
+  loop while the timer is inspecting, holding, ready or running. The loop
+  ends at rest, and ends without a document.
+- `display_model` formats every time through `format_result`. Holding and
+  ready have "Hold" / "Ready" labels, inspection shows whole seconds left
+  with 8 s / 12 s warning labels, and a stopped `+2` or DNF is labelled.
+- Deviations (approved):
+  - `layout/mod.rs`: `main` is the `data-timer-surface` (`touch-none
+    select-none`); the header and sidebar sit in `display: contents`
+    wrappers that carry `inert` while a solve is in progress. Dioxus writes
+    `inert="false"` for `false`, so the attribute is omitted instead.
+  - `timer/input.rs`: the temporary dead-code expectation is removed.
+  - Temporary `TODO(task-07)` hand-off of the finished solve in `app.rs`,
+    with dead-code expectations on `SolveContext` and `build_solve`,
+    removed by 7.4.
+  - Precision is `Precision::default()` through one const until 7.6.
+- Manual checks for the maintainer:
+  - Space: hold turns red with "Hold", then the ready colour with "Ready";
+    release starts the timer, and a press stops it at the press.
+  - Holding beyond the hold threshold needs no key event to turn ready.
+  - Escape while running discards the solve and shows `0.00`.
+  - While running, Tab cannot reach the header or sidebar, and clicks on
+    them do nothing.
+  - Touch the timer area in device emulation for the same sequence.
+
 #### 7.3 — Scramble bar and preview
 
 Scope: `cubeccino/src/scramble/mod.rs`, `cubeccino/src/scramble/bar.rs`,
@@ -1768,6 +1801,11 @@ format times itself.
   `base` in all four flavours, resolving the Latte overrides; `cargo xtask
   test`.
 - Scheduling: Task 7, with 7.2 (the timer display).
+- **Done** with 7.2. An unlayered `[data-flavor="latte"]` block in
+  `main.css` overrides the two tokens. The layout test parses `main.css`
+  and the palette to check every timer state at 3:1 on `base` in every
+  flavour, and accepts `text-timer-*` classes only for those states.
+  Reverting the Latte ready override fails the test.
 
 ---
 

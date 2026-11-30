@@ -8,6 +8,9 @@
 //! [`input`] adapts the webview's keyboard and touch events into timestamped
 //! press, release and cancel edges. It decides nothing: the `cubeccino-timer`
 //! state machine alone interprets an edge (see the `cubeccino-timer-input`
-//! skill).
+//! skill). [`controller`] owns that state machine and turns its events into
+//! solves, and [`display`] draws the big time.
 
+pub mod controller;
+pub mod display;
 pub mod input;

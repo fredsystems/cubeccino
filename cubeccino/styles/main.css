@@ -57,6 +57,19 @@
     "JetBrains Mono Variable", "JetBrains Mono", ui-monospace, monospace;
 }
 
+/*
+ * The timer digits are large text, which needs 3:1 against the page (WCAG 2.2,
+ * success criterion 1.4.3). In Latte, green and yellow are below that on
+ * `base`, so those two states take teal and maroon there; the other flavours
+ * keep the `@theme` values. This block is outside any layer so it wins over
+ * the theme layer's `:root` declarations. Every state also has a text label,
+ * so none is conveyed by colour alone.
+ */
+[data-flavor="latte"] {
+  --color-timer-ready: var(--ctp-teal);
+  --color-timer-inspecting: var(--ctp-maroon);
+}
+
 @layer base {
   html {
     @apply bg-base text-text antialiased;
