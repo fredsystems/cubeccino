@@ -2044,6 +2044,14 @@ format times itself.
 - Verification: a component with a prop passes `cargo xtask lint-clippy`.
 - Scheduling: Task 8, before 8.2, whose cube picker and page are the next
   components that would take props.
+- **Done (maintainer decision, 2026-11-29), in Task 7.** One crate-level
+  `#![allow(clippy::empty_enums, reason = ...)]` in `cubeccino/src/main.rs`
+  names the `Props` derive and the macro lines. The library crates still
+  deny the lint through the workspace table. A throwaway component with a
+  prop passed `cargo xtask lint-clippy` and `check-app`, failed without the
+  allow, and was removed. The existing context-based components are
+  unchanged. Still open: the orchestrator files the upstream report with
+  `DioxusLabs/dioxus` (add `clippy::empty_enums` to the derive's allow list).
 
 ##### 7.C6 — Final review fixes
 
