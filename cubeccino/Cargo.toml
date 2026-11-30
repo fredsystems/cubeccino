@@ -16,6 +16,8 @@ categories.workspace = true
 ignored = ["wasm-bindgen"]
 
 [dependencies]
+cubeccino-core = { workspace = true, features = ["id-generation"] }
+cubeccino-timer = { workspace = true }
 dioxus.workspace = true
 serde.workspace = true
 serde_json.workspace = true

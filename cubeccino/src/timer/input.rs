@@ -1,0 +1,311 @@
+// Copyright (C) 2026 Fred Clausen
+// Use of this source code is governed by an MIT-style
+// license that can be found in the LICENSE file or at
+// https://opensource.org/licenses/MIT.
+
+//! The keyboard and touch adapter for the timer.
+//!
+//! A JavaScript shim (`assets/timer_input.js`) installs the DOM listeners and
+//! stamps `performance.now()` and `Date.now()` inside each one, so
+//! event-dispatch latency stays out of the solve time. It forwards each edge
+//! as a small JSON message through `document::eval`; [`parse_message`] turns
+//! that message into a [`RawTimerInput`] and [`use_timer_input`] hands it to
+//! the caller. Nothing here knows the timer's state.
+
+use cubeccino_core::{TimingSource, UtcMillis};
+use cubeccino_timer::{MonotonicMillis, TimerInput};
+use dioxus::document;
+use dioxus::logger::tracing::{debug, warn};
+use dioxus::prelude::{Callback, spawn, use_drop, use_hook};
+use serde::Deserialize;
+
+/// The listener script, run by `document::eval` for as long as the hook's
+/// component is mounted.
+const SHIM: &str = include_str!("../../assets/timer_input.js");
+
+/// One edge reported by the shim, before the timer state machine sees it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RawTimerInput {
+    /// Whether the trigger went down, came up or was cancelled.
+    pub kind: TimerInput,
+    /// Which adapter reported the edge: the keyboard or touch.
+    pub source: TimingSource,
+    /// `performance.now()` read inside the DOM listener; the clock durations
+    /// are measured on.
+    pub at: MonotonicMillis,
+    /// `Date.now()` read beside `at`, for stamping the solve it ends. The
+    /// wall clock is read here because `SystemTime::now()` panics on wasm32.
+    pub wall_clock: UtcMillis,
+}
+
+/// Why a message from the shim was rejected.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum InputMessageError {
+    /// The message is not an object with the expected fields, for example a
+    /// field is missing, has the wrong type, or `t` is negative or fractional.
+    /// Holds the deserialiser's message.
+    #[error("malformed timer input message: {0}")]
+    Malformed(String),
+    /// `kind` is not `press`, `release` or `cancel`. Holds the text received.
+    #[error("unknown timer input kind {0:?}")]
+    UnknownKind(String),
+    /// `source` is not `keyboard` or `touch`. Holds the text received.
+    ///
+    /// `stackmat` is rejected too: only the StackMat adapter may claim that
+    /// source, never this shim.
+    #[error("unknown timer input source {0:?}")]
+    UnknownSource(String),
+}
+
+/// The message exactly as the shim sends it.
+#[derive(Deserialize)]
+struct WireMessage {
+    /// `press`, `release` or `cancel`.
+    kind: String,
+    /// `keyboard` or `touch`.
+    source: String,
+    /// `Math.floor(performance.now())`: a non-negative whole number.
+    t: u64,
+    /// `Date.now()`.
+    wall: i64,
+}
+
+/// Turns one message from the shim into a [`RawTimerInput`].
+///
+/// # Errors
+///
+/// Returns [`InputMessageError`] when the value is not an object with a text
+/// `kind` and `source`, a non-negative integer `t` and an integer `wall`, or
+/// when `kind` or `source` names nothing the shim may send.
+pub fn parse_message(value: serde_json::Value) -> Result<RawTimerInput, InputMessageError> {
+    let wire: WireMessage = serde_json::from_value(value)
+        .map_err(|error| InputMessageError::Malformed(error.to_string()))?;
+    let kind = match wire.kind.as_str() {
+        "press" => TimerInput::Press,
+        "release" => TimerInput::Release,
+        "cancel" => TimerInput::Cancel,
+        _ => return Err(InputMessageError::UnknownKind(wire.kind)),
+    };
+    let source = match wire.source.as_str() {
+        "keyboard" => TimingSource::Keyboard,
+        "touch" => TimingSource::Touch,
+        _ => return Err(InputMessageError::UnknownSource(wire.source)),
+    };
+    Ok(RawTimerInput {
+        kind,
+        source,
+        at: MonotonicMillis::new(wire.t),
+        wall_clock: UtcMillis::from_millis(wire.wall),
+    })
+}
+
+/// Installs the keyboard and touch listeners for as long as the calling
+/// component is mounted, and calls `on_input` once per edge, in order.
+///
+/// The callback takes every edge rather than the hook exposing the latest one
+/// as a signal: `Eval::recv` can hand back several queued messages in one
+/// task poll, so a quick tap's stop press and its release would merge and the
+/// press would be lost. A message the shim should never send is logged and
+/// skipped. When the evaluator is unavailable, as in a headless test or a
+/// renderer without a document, the hook logs once and delivers nothing.
+///
+/// The shim removes its listeners when the component unmounts.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "TODO(task-07): wired into the timer controller in the next subtask"
+    )
+)]
+pub fn use_timer_input(on_input: Callback<RawTimerInput>) {
+    let eval = use_hook(|| {
+        let eval = document::eval(SHIM);
+        let mut messages = eval;
+        spawn(async move {
+            loop {
+                match messages.recv::<serde_json::Value>().await {
+                    Ok(value) => match parse_message(value) {
+                        Ok(input) => on_input.call(input),
+                        Err(error) => warn!("ignoring timer input message: {error}"),
+                    },
+                    Err(error) => {
+                        warn!("timer input is unavailable: {error}");
+                        break;
+                    }
+                }
+            }
+        });
+        eval
+    });
+    use_drop(move || {
+        if let Err(error) = eval.send("stop") {
+            debug!("timer input shim already gone at unmount: {error}");
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    use dioxus::prelude::*;
+    use serde_json::json;
+
+    use super::*;
+
+    fn message(kind: &str, source: &str) -> serde_json::Value {
+        json!({ "kind": kind, "source": source, "t": 1_250, "wall": 1_764_374_400_000_i64 })
+    }
+
+    #[test]
+    fn every_kind_maps_to_its_timer_input() {
+        for (text, expected) in [
+            ("press", TimerInput::Press),
+            ("release", TimerInput::Release),
+            ("cancel", TimerInput::Cancel),
+        ] {
+            let parsed = parse_message(message(text, "keyboard"));
+            assert_eq!(parsed.map(|input| input.kind), Ok(expected), "{text}");
+        }
+    }
+
+    #[test]
+    fn every_source_maps_to_its_timing_source() {
+        for (text, expected) in [
+            ("keyboard", TimingSource::Keyboard),
+            ("touch", TimingSource::Touch),
+        ] {
+            let parsed = parse_message(message("press", text));
+            assert_eq!(parsed.map(|input| input.source), Ok(expected), "{text}");
+        }
+    }
+
+    #[test]
+    fn timestamps_are_carried_through_unchanged() {
+        let parsed = parse_message(message("release", "touch"));
+        assert_eq!(
+            parsed,
+            Ok(RawTimerInput {
+                kind: TimerInput::Release,
+                source: TimingSource::Touch,
+                at: MonotonicMillis::new(1_250),
+                wall_clock: UtcMillis::from_millis(1_764_374_400_000),
+            })
+        );
+    }
+
+    #[test]
+    fn a_wall_clock_before_the_epoch_is_accepted() {
+        let value = json!({ "kind": "press", "source": "keyboard", "t": 0, "wall": -5 });
+        assert_eq!(
+            parse_message(value).map(|input| input.wall_clock),
+            Ok(UtcMillis::from_millis(-5))
+        );
+    }
+
+    #[test]
+    fn an_unknown_kind_is_rejected() {
+        assert_eq!(
+            parse_message(message("tap", "keyboard")),
+            Err(InputMessageError::UnknownKind("tap".to_owned()))
+        );
+    }
+
+    #[test]
+    fn an_unknown_source_is_rejected() {
+        assert_eq!(
+            parse_message(message("press", "mouse")),
+            Err(InputMessageError::UnknownSource("mouse".to_owned()))
+        );
+    }
+
+    #[test]
+    fn the_stackmat_source_cannot_be_claimed_by_the_shim() {
+        assert_eq!(
+            parse_message(message("press", "stackmat")),
+            Err(InputMessageError::UnknownSource("stackmat".to_owned()))
+        );
+    }
+
+    #[test]
+    fn a_missing_field_is_malformed() {
+        for missing in ["kind", "source", "t", "wall"] {
+            let mut value = message("press", "keyboard");
+            value.as_object_mut().map(|object| object.remove(missing));
+            assert!(
+                matches!(parse_message(value), Err(InputMessageError::Malformed(_))),
+                "without {missing}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_negative_or_fractional_or_text_time_is_malformed() {
+        for bad in [json!(-1), json!(1.5), json!("12")] {
+            let value = json!({ "kind": "press", "source": "keyboard", "t": bad, "wall": 0 });
+            assert!(
+                matches!(parse_message(value), Err(InputMessageError::Malformed(_))),
+                "t = {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_message_that_is_not_an_object_is_malformed() {
+        for bad in [json!(null), json!("press"), json!(7), json!([1, 2])] {
+            assert!(
+                matches!(
+                    parse_message(bad.clone()),
+                    Err(InputMessageError::Malformed(_))
+                ),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_shim_takes_its_timestamp_in_the_listener_and_ignores_key_repeat() {
+        assert!(SHIM.contains("performance.now()"));
+        assert!(SHIM.contains("event.repeat"));
+    }
+
+    #[test]
+    fn the_shim_holds_no_timer_phase_logic() {
+        for phase in [
+            "Idle",
+            "Holding",
+            "Ready",
+            "Running",
+            "Stopped",
+            "Inspecting",
+        ] {
+            assert!(!SHIM.contains(phase), "the shim mentions {phase}");
+        }
+    }
+
+    /// Counts the edges the hook delivers.
+    #[derive(Clone, Default)]
+    struct Delivered(Rc<Cell<usize>>);
+
+    /// A root component that runs only the input hook.
+    #[component]
+    fn InputHarness() -> Element {
+        let delivered = use_context::<Delivered>();
+        use_timer_input(Callback::new(move |_| {
+            delivered.0.set(delivered.0.get() + 1);
+        }));
+        rsx! {}
+    }
+
+    #[test]
+    fn the_hook_renders_and_delivers_nothing_without_a_document() {
+        let delivered = Delivered::default();
+        let mut dom = VirtualDom::new(InputHarness).with_root_context(delivered.clone());
+        dom.rebuild_in_place();
+        for _ in 0..4 {
+            dom.render_immediate_to_vec();
+        }
+        assert_eq!(delivered.0.get(), 0);
+    }
+}

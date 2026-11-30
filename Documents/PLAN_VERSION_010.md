@@ -1642,6 +1642,37 @@ Deliverable: unit tests for the Rust-side message parsing (unknown kinds
 rejected); a manual test checklist in the PR (spacebar in a text field does
 nothing; key repeat ignored; touch works in the browser's device emulation).
 
+**Done (2026-11-29).**
+
+- `parse_message` rejects unknown kinds and sources (`stackmat` included)
+  and malformed, negative or fractional timestamps. A headless test confirms
+  the hook does nothing without a document.
+- The shim's rules:
+  - Space press and release, ignored with a modifier, in a form field, or
+    while any dialog is open.
+  - Repeat keydowns are prevented but not forwarded. A release is forwarded
+    only after a forwarded press.
+  - Escape forwards `cancel`.
+  - A pointer anywhere on `[data-timer-surface]` (not on a control) is a
+    `touch` press. Multi-touch is one press, and `pointercancel` of the last
+    pointer forwards `cancel`.
+  - Listeners are removed when the hook unmounts.
+- Deviations (orchestrator-approved):
+  - `use_timer_input(on_input: Callback<RawTimerInput>)` replaces the
+    returned signal, because a signal would merge back-to-back messages and
+    lose a tap's stop press.
+  - `RawTimerInput` carries `wall_clock: UtcMillis` from `Date.now()`.
+  - Also touched: the app and workspace `Cargo.toml` (`cubeccino-core` with
+    `id-generation`, and `cubeccino-timer`) and `main.rs`.
+  - A temporary `TODO(task-07)` dead-code expectation remains until 7.2.
+  - Mouse presses on the surface are reported as `touch`.
+- Manual checks for the maintainer:
+  - Space in a text field types a space and does not start the timer.
+  - A held Space does not repeat inputs or scroll the page.
+  - Space never clicks the focused button.
+  - Touch works in device emulation, and two fingers make one press.
+  - A long press opens no context menu.
+
 #### 7.2 — Timer controller and display
 
 Scope: `cubeccino/src/timer/controller.rs`, `cubeccino/src/timer/display.rs`,

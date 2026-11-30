@@ -19,6 +19,7 @@ mod app;
 mod layout;
 mod storage;
 mod theme;
+mod timer;
 
 fn main() {
     dioxus::launch(app::App);
