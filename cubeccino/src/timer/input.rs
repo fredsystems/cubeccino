@@ -277,6 +277,37 @@ mod tests {
         }
     }
 
+    /// A held key or finger whose release can no longer be seen must not leave
+    /// the timer holding: the shim cancels when the window loses focus or the
+    /// page is hidden, and takes the listeners off again on teardown.
+    #[test]
+    fn the_shim_listens_for_the_window_blurring_and_the_page_hiding_and_stops_on_teardown() {
+        for listener in [
+            "window.addEventListener(\"blur\", onBlur)",
+            "document.addEventListener(\"visibilitychange\", onVisibilityChange, capture)",
+            "window.removeEventListener(\"blur\", onBlur)",
+            "document.removeEventListener(\"visibilitychange\", onVisibilityChange, capture)",
+        ] {
+            assert!(SHIM.contains(listener), "the shim lacks {listener}");
+        }
+        // Only a hidden page abandons the hold, not every visibility change.
+        assert!(SHIM.contains("document.visibilityState === \"hidden\""));
+    }
+
+    #[test]
+    fn the_shim_cancels_with_the_source_of_what_was_held_and_only_when_something_was() {
+        assert!(SHIM.contains(
+            "if (spaceDown) {\n    source = \"keyboard\";\n  } else if (activePointers.size > 0) {\n    source = \"touch\";\n  }"
+        ));
+        assert!(SHIM.contains("if (source === null) {\n    return;\n  }"));
+        assert!(SHIM.contains("send(\"cancel\", source, t, wall)"));
+    }
+
+    #[test]
+    fn the_blur_listener_is_not_a_capture_listener_so_element_blurs_do_not_cancel() {
+        assert!(!SHIM.contains("addEventListener(\"blur\", onBlur, capture)"));
+    }
+
     /// Counts the edges the hook delivers.
     #[derive(Clone, Default)]
     struct Delivered(Rc<Cell<usize>>);

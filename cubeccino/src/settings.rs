@@ -21,6 +21,7 @@ use dioxus::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::storage::{LoadOutcome, LocalStore, StorageBackend};
+use crate::timer::controller::TimerHandle;
 
 /// The name the settings are saved under (`cubeccino.v1.settings`).
 const SETTINGS_STORAGE_NAME: &str = "settings";
@@ -99,6 +100,15 @@ pub fn use_settings() -> Signal<Settings> {
 #[must_use]
 pub fn use_precision() -> Precision {
     use_settings().read().precision
+}
+
+/// Keeps the timer's configuration in step with `settings`.
+///
+/// The effect reads the signal, so it runs for the restored settings and for
+/// every change, and calls [`TimerHandle::set_config`], which never disturbs a
+/// solve in progress.
+pub fn use_timer_config(settings: Signal<Settings>, timer: TimerHandle) {
+    use_effect(move || timer.set_config(settings().timer));
 }
 
 /// Where the restore of the settings from storage has got to.
@@ -257,6 +267,7 @@ mod tests {
     use crate::storage::StorageError;
     use crate::timer::controller::{FinishedSolve, use_timer_controller};
     use crate::timer::display::TimerDisplay;
+    use cubeccino_timer::TimerPhase;
 
     fn wca_thousandths(threshold: u32) -> Settings {
         Settings {
@@ -707,8 +718,9 @@ mod tests {
         let puzzle = use_signal(|| Puzzle::Cube3x3);
         use_context_provider(|| ActivePuzzle(puzzle));
         use_highlighted_solves();
+        let on_start = use_callback(|()| {});
         let on_finish = use_callback(|_: FinishedSolve| {});
-        let _timer = use_timer_controller(on_finish);
+        let _timer = use_timer_controller(on_start, on_finish);
         use_context::<ReachProbe>().0.set(Some(handle));
         rsx! {
             TimerDisplay {}
@@ -771,5 +783,95 @@ mod tests {
         assert!(!drawn.contains("9.876"), "{drawn}");
         assert!(drawn.contains("0.00"), "{drawn}");
         assert!(!drawn.contains("0.000"), "{drawn}");
+    }
+
+    /// The settings signal and the timer handle of the config harness.
+    type ConfigPieces = (Signal<Settings>, TimerHandle);
+
+    /// Hands the config harness's pieces to the test.
+    #[derive(Clone, Default)]
+    struct ConfigProbe(Rc<Cell<Option<ConfigPieces>>>);
+
+    /// The settings and the timer, wired as the app wires them.
+    #[component]
+    fn ConfigHarness() -> Element {
+        let settings = use_persisted_settings::<Memory>();
+        let on_start = use_callback(|()| {});
+        let on_finish = use_callback(|_: FinishedSolve| {});
+        let timer = use_timer_controller(on_start, on_finish);
+        use_timer_config(settings, timer);
+        use_context::<ConfigProbe>().0.set(Some((settings, timer)));
+        rsx! {}
+    }
+
+    fn start_config(memory: &Memory) -> (VirtualDom, Signal<Settings>, TimerHandle) {
+        let probe = ConfigProbe::default();
+        let mut dom = VirtualDom::new(ConfigHarness)
+            .with_root_context(LocalStore::new(memory.clone()))
+            .with_root_context(probe.clone());
+        dom.rebuild_in_place();
+        settle(&mut dom);
+        let (settings, timer) = probe.0.get().expect("the harness stores its pieces");
+        (dom, settings, timer)
+    }
+
+    /// Presses and releases the keyboard trigger from idle, and says what phase
+    /// the timer is in a moment later.
+    fn press_and_release(dom: &VirtualDom, timer: TimerHandle, held_ms: u64) -> TimerPhase {
+        use cubeccino_core::{TimingSource, UtcMillis};
+        use cubeccino_timer::{MonotonicMillis, TimerInput};
+
+        use crate::timer::input::RawTimerInput;
+
+        let input = |kind, t: u64| RawTimerInput {
+            kind,
+            source: TimingSource::Keyboard,
+            at: MonotonicMillis::new(t),
+            wall_clock: UtcMillis::from_millis(0),
+        };
+        dom.in_runtime(|| {
+            let _ = timer.handle_input(input(TimerInput::Press, 1_000));
+            let _ = timer.handle_input(input(TimerInput::Release, 1_000 + held_ms));
+            timer.view().phase
+        })
+    }
+
+    #[test]
+    fn a_change_to_the_settings_reaches_the_timer_controller() {
+        let (mut dom, settings, timer) = start_config(&Memory::new());
+        // Defaults: inspection is off, so a long enough hold starts the solve.
+        assert_eq!(press_and_release(&dom, timer, 300), TimerPhase::Running);
+        dom.in_runtime(|| {
+            let _ = timer.handle_input(crate::timer::input::RawTimerInput {
+                kind: cubeccino_timer::TimerInput::Cancel,
+                source: cubeccino_core::TimingSource::Keyboard,
+                at: cubeccino_timer::MonotonicMillis::new(2_000),
+                wall_clock: cubeccino_core::UtcMillis::from_millis(0),
+            });
+        });
+
+        dom.in_runtime(|| change_settings(settings, |s| s.timer.inspection = InspectionMode::Wca));
+        settle(&mut dom);
+        assert_eq!(
+            press_and_release(&dom, timer, 300),
+            TimerPhase::Inspecting,
+            "with inspection on, the same inputs start inspection"
+        );
+    }
+
+    #[test]
+    fn a_stored_inspection_setting_reaches_the_timer_controller_at_start() {
+        let memory = Memory::holding(r#"{"timer":{"inspection":"wca"}}"#);
+        let (dom, _settings, timer) = start_config(&memory);
+        assert_eq!(press_and_release(&dom, timer, 300), TimerPhase::Inspecting);
+    }
+
+    #[test]
+    fn a_new_hold_threshold_reaches_the_timer_controller() {
+        let (mut dom, settings, timer) = start_config(&Memory::new());
+        dom.in_runtime(|| change_settings(settings, |s| s.timer.hold_threshold_ms = 1_000));
+        settle(&mut dom);
+        // 300 ms is no longer a long enough hold: nothing starts.
+        assert_eq!(press_and_release(&dom, timer, 300), TimerPhase::Idle);
     }
 }

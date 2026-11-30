@@ -6,13 +6,12 @@
 //! The root component and its context providers.
 
 use cubeccino_core::Puzzle;
-use dioxus::logger::tracing::warn;
 use dioxus::prelude::*;
 
 use crate::layout;
-use crate::scramble::{ActivePuzzle, use_scramble};
-use crate::settings::use_persisted_settings;
-use crate::solves::use_solve_log;
+use crate::scramble::{ActivePuzzle, CurrentScramble, use_scramble};
+use crate::settings::{use_persisted_settings, use_timer_config};
+use crate::solves::{record_attempt, use_solve_log};
 use crate::storage::{EvalStorage, LocalStore, StorageBackend};
 use crate::theme::ThemeSettings;
 use crate::theme::apply::apply_theme;
@@ -291,23 +290,20 @@ pub fn App() -> Element {
     let solves = use_solve_log::<EvalStorage>();
     use_context_provider(|| solves);
 
-    // The solve is recorded against the scramble it was solved from, then the
-    // next scramble is drawn. The puzzle comes from that scramble, not from
-    // the active puzzle, which may have changed meanwhile.
+    // The scramble is captured when the attempt starts. The solve is recorded
+    // against that one, so a scramble drawn mid-attempt, or a puzzle switched,
+    // cannot change what was solved; then the next scramble is drawn.
+    let mut attempt_scramble = use_signal(|| None::<CurrentScramble>);
+    let on_start = use_callback(move |()| attempt_scramble.set(scramble.current()));
     let on_finish = use_callback(move |finished: FinishedSolve| {
-        if let Some(solved) = scramble.current() {
-            solves.record_finished(finished, solved.puzzle(), solved.text().clone());
-        } else {
-            warn!("a solve finished with no scramble, so it was not recorded");
-        }
+        let captured = attempt_scramble.write().take();
+        record_attempt(solves, captured, scramble.current(), finished);
         scramble.regenerate();
     });
-    let timer = use_timer_controller(on_finish);
+    let timer = use_timer_controller(on_start, on_finish);
 
-    // The timer's configuration follows the settings. Reading the signal in
-    // the effect subscribes it, so it runs for the restored settings and for
-    // every change; a solve in progress is not disturbed.
-    use_effect(move || timer.set_config(settings().timer));
+    // The timer's configuration follows the settings.
+    use_timer_config(settings, timer);
 
     let font_faces = font_face_css(
         &INTER_VARIABLE.to_string(),

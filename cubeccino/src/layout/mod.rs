@@ -874,4 +874,133 @@ mod tests {
         assert!(tables.contains("latte"), "{tables}");
         println!("{tables}");
     }
+
+    // ---- the layout, rendered headlessly ----
+
+    use cubeccino_core::{TimingSource, UtcMillis};
+    use cubeccino_timer::{MonotonicMillis, TimerInput};
+    use dioxus::prelude::*;
+
+    use super::Layout;
+    use crate::scramble::{ActivePuzzle, use_scramble};
+    use crate::settings::{use_persisted_settings, use_timer_config};
+    use crate::solves::use_solve_log;
+    use crate::storage::{EvalStorage, LocalStore};
+    use crate::theme::ThemeSettings;
+    use crate::timer::controller::{TimerHandle, use_timer_controller};
+    use crate::timer::input::RawTimerInput;
+
+    #[derive(Clone, Default)]
+    struct TimerProbe(std::rc::Rc<std::cell::Cell<Option<TimerHandle>>>);
+
+    /// The layout with everything the app provides it, over the evaluator
+    /// backend, which has no document in a headless test and so reads nothing.
+    #[component]
+    fn LayoutHarness() -> Element {
+        use_context_provider(|| Signal::new(ThemeSettings::default()));
+        let settings = use_persisted_settings::<EvalStorage>();
+        let puzzle = use_signal(|| cubeccino_core::Puzzle::Cube3x3);
+        use_context_provider(|| ActivePuzzle(puzzle));
+        let scramble = use_scramble(puzzle);
+        use_context_provider(|| scramble);
+        let solves = use_solve_log::<EvalStorage>();
+        use_context_provider(|| solves);
+        let on_start = use_callback(|()| {});
+        let on_finish = use_callback(|_| {});
+        let timer = use_timer_controller(on_start, on_finish);
+        use_timer_config(settings, timer);
+        use_context::<TimerProbe>().0.set(Some(timer));
+        rsx! { Layout {} }
+    }
+
+    fn input(kind: TimerInput, t: u64) -> RawTimerInput {
+        RawTimerInput {
+            kind,
+            source: TimingSource::Keyboard,
+            at: MonotonicMillis::new(t),
+            wall_clock: UtcMillis::from_millis(0),
+        }
+    }
+
+    fn start_layout() -> (VirtualDom, TimerHandle) {
+        let probe = TimerProbe::default();
+        let mut dom = VirtualDom::new(LayoutHarness)
+            .with_root_context(LocalStore::new(EvalStorage))
+            .with_root_context(probe.clone());
+        dom.rebuild_in_place();
+        for _ in 0..8 {
+            dom.render_immediate_to_vec();
+        }
+        (dom, probe.0.get().expect("the harness stores the timer"))
+    }
+
+    fn drawn_after(dom: &mut VirtualDom) -> String {
+        let mut drawn = String::new();
+        for _ in 0..8 {
+            write!(drawn, "{:?}", dom.render_immediate_to_vec())
+                .expect("writing to a String cannot fail");
+        }
+        drawn
+    }
+
+    /// What the layout draws as the timer goes active and back to rest.
+    fn active_then_rest() -> (String, String) {
+        let (mut dom, timer) = start_layout();
+        // A press from idle is a hold: the timer is active.
+        dom.in_runtime(|| {
+            let _ = timer.handle_input(input(TimerInput::Press, 1_000));
+        });
+        let active = drawn_after(&mut dom);
+        // Released too soon to be ready, it goes back to rest.
+        dom.in_runtime(|| {
+            let _ = timer.handle_input(input(TimerInput::Release, 1_100));
+        });
+        (active, drawn_after(&mut dom))
+    }
+
+    #[test]
+    fn the_header_and_the_sidebar_are_inert_while_a_solve_is_active() {
+        let (active, rest) = active_then_rest();
+        assert_eq!(
+            active
+                .matches("name: \"inert\", ns: None, value: Text(\"true\")")
+                .count(),
+            2,
+            "the header and the sidebar wrappers: {active}"
+        );
+        assert_eq!(
+            rest.matches("name: \"inert\", ns: None, value: None")
+                .count(),
+            2,
+            "both lose the attribute at rest: {rest}"
+        );
+        assert!(!rest.contains("value: Text(\"true\")"), "{rest}");
+    }
+
+    #[test]
+    fn the_new_scramble_button_is_disabled_while_a_solve_is_active_and_enabled_at_rest() {
+        let (active, rest) = active_then_rest();
+        assert_eq!(
+            active
+                .matches("name: \"disabled\", ns: None, value: Bool(true)")
+                .count(),
+            1,
+            "{active}"
+        );
+        assert_eq!(
+            rest.matches("name: \"disabled\", ns: None, value: Bool(false)")
+                .count(),
+            1,
+            "{rest}"
+        );
+    }
+
+    /// Static attributes live in the element template, which a mutation list
+    /// does not print, so the timer surface is checked in the source.
+    #[test]
+    fn the_main_element_is_the_timer_surface() {
+        let production = production_part(include_str!("mod.rs"));
+        assert!(production.contains("\"data-timer-surface\": \"true\""));
+        assert!(production.contains("touch-none select-none"));
+    }
 }

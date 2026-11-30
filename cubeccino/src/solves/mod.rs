@@ -30,7 +30,8 @@ use dioxus::prelude::{
 use stats_panel::{Highlight, StatKey};
 use store::{DeletedSolve, SolveLog, SolveLogError};
 
-use crate::scramble::ActivePuzzle;
+use crate::scramble::{ActivePuzzle, CurrentScramble};
+use crate::settings::use_settings;
 use crate::storage::{LoadOutcome, LocalStore, StorageBackend};
 use crate::timer::controller::{FinishedSolve, SolveContext, build_solve};
 
@@ -130,6 +131,40 @@ pub fn recorded_results(solves: &[&Solve], precision: Precision) -> Vec<SolveRes
         .iter()
         .map(|solve| solve.result().recorded(precision))
         .collect()
+}
+
+/// What became of a finished attempt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AttemptRecord {
+    /// The solve was recorded.
+    Recorded,
+    /// There was no scramble to record it against, so it was not recorded.
+    NoScramble,
+}
+
+/// Records the solve of an attempt that has just finished.
+///
+/// The solve belongs to the scramble `captured` when the attempt started, with
+/// that scramble's puzzle, not to whatever `current` has become: a new scramble
+/// drawn mid-attempt, or a puzzle switched, must not change what the solver
+/// actually solved. `current` stands in only when nothing was captured. With
+/// neither the solve is not recorded, rather than invent a scramble.
+pub fn record_attempt(
+    solves: SolveLogHandle,
+    captured: Option<CurrentScramble>,
+    current: Option<CurrentScramble>,
+    finished: FinishedSolve,
+) -> AttemptRecord {
+    captured.or(current).map_or_else(
+        || {
+            warn!("a solve finished with no scramble, so it was not recorded");
+            AttemptRecord::NoScramble
+        },
+        |solved| {
+            solves.record_finished(finished, solved.puzzle(), solved.text().clone());
+            AttemptRecord::Recorded
+        },
+    )
 }
 
 /// The solve log and its edit operations, shared through context.
@@ -270,18 +305,24 @@ impl HighlightedSolves {
 }
 
 /// Creates the [`HighlightedSolves`], provides it through context, and clears
-/// it whenever the active puzzle or the solve log changes.
+/// it whenever the active puzzle, the solve log or the display precision
+/// changes.
 ///
-/// Reads the [`SolveLogHandle`] and the [`ActivePuzzle`] from context, so it
-/// is called below the component that provides them. The clearing is an
-/// effect because it writes.
+/// A highlight comes from the statistics as the precision records them, so a
+/// change of precision can change which solves a statistic covers.
+///
+/// Reads the [`SolveLogHandle`], the [`ActivePuzzle`] and the settings from
+/// context, so it is called below the components that provide them. The
+/// clearing is an effect because it writes.
 pub fn use_highlighted_solves() -> HighlightedSolves {
     let solves = use_context::<SolveLogHandle>();
     let active = use_context::<ActivePuzzle>();
+    let settings = use_settings();
     let highlighted = use_context_provider(|| HighlightedSolves(Signal::new(None)));
-    // Both reads subscribe the effect; neither value is needed.
+    // The reads subscribe the effect; none of the values is needed.
     use_effect(move || {
         let _puzzle = active.get();
+        let _precision = settings.read().precision;
         solves.with_log(|_| ());
         highlighted.clear();
     });
@@ -724,6 +765,23 @@ mod tests {
     }
 
     #[test]
+    fn a_stored_log_whose_records_contradict_each_other_is_unreadable_and_kept() {
+        let stored = recorded_log(&[1_000, 2_000]);
+        let mut value = serde_json::to_value(&stored).unwrap();
+        let duplicate = value["solves"][0].clone();
+        value["solves"].as_array_mut().unwrap().push(duplicate);
+        let raw = value.to_string();
+
+        let memory = Memory::holding(&raw);
+        let (mut dom, handle) = start(&memory);
+        settle(&mut dom);
+        assert_eq!(dom.in_runtime(|| handle.phase()), SolveLogPhase::ReadOnly);
+        record(&dom, handle, 3_000);
+        settle(&mut dom);
+        assert_eq!(memory.stored().as_deref(), Some(raw.as_str()));
+    }
+
+    #[test]
     fn stored_text_with_an_over_long_comment_is_unreadable_and_kept() {
         let mut stored = recorded_log(&[1_000]);
         let id = stored.solves_for(Puzzle::Cube3x3)[0].id;
@@ -1064,6 +1122,7 @@ mod tests {
         puzzle: Signal<Puzzle>,
         highlight: HighlightedSolves,
         scramble: crate::scramble::ScrambleHandle,
+        settings: Signal<crate::settings::Settings>,
     }
 
     #[derive(Clone, Default)]
@@ -1073,7 +1132,7 @@ mod tests {
     /// active puzzle and the scramble hook.
     #[component]
     fn StatsHarness() -> Element {
-        use_context_provider(|| Signal::new(crate::settings::Settings::default()));
+        let settings = use_context_provider(|| Signal::new(crate::settings::Settings::default()));
         let handle = use_solve_log::<Memory>();
         use_context_provider(|| handle);
         let puzzle = use_signal(|| Puzzle::Cube3x3);
@@ -1085,6 +1144,7 @@ mod tests {
             puzzle,
             highlight,
             scramble,
+            settings,
         });
         rsx! {
             list::SolveList {}
@@ -1292,5 +1352,144 @@ mod tests {
             })
         });
         assert_eq!((three, two, sessions), (1, 1, 1));
+    }
+
+    // ---- recording an attempt, the dialog's focus trap and the highlight ----
+
+    fn drawn(puzzle: Puzzle, seed: u64) -> CurrentScramble {
+        use rand::SeedableRng;
+        crate::scramble::draw_scramble(puzzle, &mut rand_chacha::ChaCha8Rng::seed_from_u64(seed))
+            .unwrap()
+    }
+
+    /// The one solve in `puzzle`'s list: its puzzle and scramble text.
+    fn only_solve(dom: &VirtualDom, handle: SolveLogHandle, puzzle: Puzzle) -> (Puzzle, String) {
+        dom.in_runtime(|| {
+            handle.with_log(|log| {
+                let solves = log.solves_for(puzzle);
+                assert_eq!(solves.len(), 1, "{puzzle:?}");
+                (solves[0].puzzle, solves[0].scramble.as_str().to_owned())
+            })
+        })
+    }
+
+    #[test]
+    fn a_solve_is_recorded_against_the_scramble_captured_at_the_start() {
+        let memory = Memory::new();
+        let probe = Probe::default();
+        let mut dom = VirtualDom::new(LogHarness)
+            .with_root_context(LocalStore::new(memory))
+            .with_root_context(probe.clone());
+        dom.rebuild_in_place();
+        settle(&mut dom);
+        let handle = probe.0.get().unwrap();
+
+        // The attempt started on a 3x3 scramble; meanwhile another scramble,
+        // for another puzzle, was drawn.
+        let captured = drawn(Puzzle::Cube3x3, 1);
+        let regenerated = drawn(Puzzle::Cube2x2, 2);
+        assert_ne!(captured.text(), regenerated.text());
+
+        let outcome = dom.in_runtime(|| {
+            record_attempt(
+                handle,
+                Some(captured.clone()),
+                Some(regenerated.clone()),
+                finished(9_000, Penalty::None),
+            )
+        });
+        assert_eq!(outcome, AttemptRecord::Recorded);
+        let (puzzle, text) = only_solve(&dom, handle, Puzzle::Cube3x3);
+        assert_eq!(puzzle, Puzzle::Cube3x3);
+        assert_eq!(text, captured.text().as_str());
+        assert_eq!(
+            dom.in_runtime(|| handle.with_log(|log| log.solves_for(Puzzle::Cube2x2).len())),
+            0,
+            "nothing is recorded against the regenerated scramble's puzzle"
+        );
+    }
+
+    #[test]
+    fn the_current_scramble_stands_in_only_when_none_was_captured() {
+        let probe = Probe::default();
+        let mut dom = VirtualDom::new(LogHarness)
+            .with_root_context(LocalStore::new(Memory::new()))
+            .with_root_context(probe.clone());
+        dom.rebuild_in_place();
+        settle(&mut dom);
+        let handle = probe.0.get().unwrap();
+        let current = drawn(Puzzle::Cube4x4, 3);
+
+        let outcome = dom.in_runtime(|| {
+            record_attempt(
+                handle,
+                None,
+                Some(current.clone()),
+                finished(9_000, Penalty::None),
+            )
+        });
+        assert_eq!(outcome, AttemptRecord::Recorded);
+        let (puzzle, text) = only_solve(&dom, handle, Puzzle::Cube4x4);
+        assert_eq!(puzzle, Puzzle::Cube4x4);
+        assert_eq!(text, current.text().as_str());
+    }
+
+    #[test]
+    fn with_no_scramble_at_all_nothing_is_recorded() {
+        let probe = Probe::default();
+        let mut dom = VirtualDom::new(LogHarness)
+            .with_root_context(LocalStore::new(Memory::new()))
+            .with_root_context(probe.clone());
+        dom.rebuild_in_place();
+        settle(&mut dom);
+        let handle = probe.0.get().unwrap();
+
+        let outcome =
+            dom.in_runtime(|| record_attempt(handle, None, None, finished(9_000, Penalty::None)));
+        assert_eq!(outcome, AttemptRecord::NoScramble);
+        assert_eq!(snapshot(&dom, handle), SolveLog::default());
+    }
+
+    #[test]
+    fn the_dialog_is_bracketed_by_two_focus_sentinels() {
+        let probe = DetailProbe::default();
+        let mut dom = VirtualDom::new(DialogHarness)
+            .with_root_context(LocalStore::new(Memory::new()))
+            .with_root_context(probe.clone());
+        dom.rebuild_in_place();
+        settle(&mut dom);
+        let (handle, state) = probe.0.get().unwrap();
+        record(&dom, handle, 9_870);
+        let id = dom.in_runtime(|| handle.with_log(|log| log.solves_for(Puzzle::Cube3x3)[0].id));
+        dom.in_runtime(|| state.open(detail::OpenSolve { id, number: 1 }));
+
+        let drawn = rendered(&mut dom);
+        assert_eq!(
+            drawn.matches("NewEventListener { name: \"focus\"").count(),
+            2,
+            "a start and an end sentinel listen for focus: {drawn}"
+        );
+    }
+
+    #[test]
+    fn changing_the_precision_clears_the_highlight() {
+        let (mut dom, probe) = stats_session(&[9_000, 8_000, 7_000, 10_000, 11_000]);
+        let (handle, highlight, settings) = {
+            let signals = probe.0.borrow();
+            let signals = signals.as_ref().unwrap();
+            (signals.handle, signals.highlight, signals.settings)
+        };
+        let ao5 = row_highlight(&dom, handle, "ao5 current");
+        dom.in_runtime(|| highlight.toggle(ao5.clone()));
+        settle(&mut dom);
+        assert!(dom.in_runtime(|| highlight.is_pressed(ao5.key)));
+
+        dom.in_runtime(|| {
+            crate::settings::change_settings(settings, |s| {
+                s.precision = Precision::Thousandths;
+            });
+        });
+        settle(&mut dom);
+        assert!(!dom.in_runtime(|| highlight.is_pressed(ao5.key)));
     }
 }

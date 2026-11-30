@@ -15,6 +15,8 @@
 use cubeccino_core::{
     Comment, CoreError, Penalty, Puzzle, Session, SessionId, SessionName, Solve, SolveId, UtcMillis,
 };
+use std::collections::{HashMap, HashSet};
+
 use serde::{Deserialize, Serialize};
 
 /// Why a mutation of the log failed.
@@ -34,7 +36,12 @@ pub enum SolveLogError {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DeletedSolve {
     solve: Solve,
+    /// Where the solve was, as a fallback.
     index: usize,
+    /// The solve that came just before it, so the restore can find its place
+    /// again even if the log has been rearranged, as a merge with the stored
+    /// log does.
+    after: Option<SolveId>,
 }
 
 impl DeletedSolve {
@@ -50,10 +57,80 @@ impl DeletedSolve {
 /// Solves are in recording order, oldest first. A puzzle's default session is
 /// the first session of that puzzle, created on demand by
 /// [`SolveLog::session_for`].
+///
+/// Deserialising checks the records against each other, not only one by one:
+/// see [`StoredLogError`]. A log that fails is refused whole, so the app keeps
+/// the stored text instead of overwriting it.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "RawSolveLog")]
 pub struct SolveLog {
     sessions: Vec<Session>,
     solves: Vec<Solve>,
+}
+
+/// A stored log as it is read, before its records are checked against each
+/// other.
+#[derive(Deserialize)]
+struct RawSolveLog {
+    sessions: Vec<Session>,
+    solves: Vec<Solve>,
+}
+
+/// Why a stored log was refused: its records contradict each other.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum StoredLogError {
+    /// Two sessions have the same identifier.
+    #[error("two sessions share the id {0}")]
+    DuplicateSession(SessionId),
+    /// Two solves have the same identifier.
+    #[error("two solves share the id {0}")]
+    DuplicateSolve(SolveId),
+    /// A solve names a session the log does not have.
+    #[error("solve {solve} belongs to the unknown session {session}")]
+    UnknownSession {
+        /// The solve.
+        solve: SolveId,
+        /// The session it names.
+        session: SessionId,
+    },
+    /// A solve's puzzle is not its session's puzzle.
+    #[error("solve {0} is for a different puzzle than its session")]
+    PuzzleMismatch(SolveId),
+}
+
+impl TryFrom<RawSolveLog> for SolveLog {
+    type Error = StoredLogError;
+
+    fn try_from(raw: RawSolveLog) -> Result<Self, Self::Error> {
+        let mut session_puzzles = HashMap::with_capacity(raw.sessions.len());
+        for session in &raw.sessions {
+            if session_puzzles.insert(session.id, session.puzzle).is_some() {
+                return Err(StoredLogError::DuplicateSession(session.id));
+            }
+        }
+        let mut seen = HashSet::with_capacity(raw.solves.len());
+        for solve in &raw.solves {
+            if !seen.insert(solve.id) {
+                return Err(StoredLogError::DuplicateSolve(solve.id));
+            }
+            match session_puzzles.get(&solve.session_id) {
+                None => {
+                    return Err(StoredLogError::UnknownSession {
+                        solve: solve.id,
+                        session: solve.session_id,
+                    });
+                }
+                Some(puzzle) if *puzzle != solve.puzzle => {
+                    return Err(StoredLogError::PuzzleMismatch(solve.id));
+                }
+                Some(_) => {}
+            }
+        }
+        Ok(Self {
+            sessions: raw.sessions,
+            solves: raw.solves,
+        })
+    }
 }
 
 impl SolveLog {
@@ -150,21 +227,53 @@ impl SolveLog {
             .iter()
             .position(|solve| solve.id == id)
             .ok_or(SolveLogError::UnknownSolve(id))?;
+        let after = index
+            .checked_sub(1)
+            .and_then(|before| self.solves.get(before))
+            .map(|solve| solve.id);
         Ok(DeletedSolve {
             solve: self.solves.remove(index),
             index,
+            after,
         })
     }
 
-    /// Puts a deleted solve back at the place it held, or at the end if the
-    /// log has fewer solves now. A solve that is already in the log is left
-    /// alone, so restoring twice does not duplicate it.
+    /// Puts a deleted solve back just after the solve that preceded it, which
+    /// stays right when the log was rearranged meanwhile. If that solve is
+    /// gone, or the deleted one was first, it goes back at the index it held,
+    /// or at the end if the log has fewer solves now. A solve that is already
+    /// in the log is left alone, so restoring twice does not duplicate it.
+    ///
+    /// A merge with the stored log can fold the solve's session into another
+    /// one of the same puzzle while it is deleted. The solve is then pointed at
+    /// that puzzle's default session, so it never comes back belonging to a
+    /// session the log no longer has.
     pub fn restore(&mut self, deleted: DeletedSolve) {
         if self.solve(deleted.solve.id).is_some() {
             return;
         }
-        let index = deleted.index.min(self.solves.len());
-        self.solves.insert(index, deleted.solve);
+        let mut solve = deleted.solve;
+        if !self
+            .sessions
+            .iter()
+            .any(|session| session.id == solve.session_id)
+        {
+            // A session is only dropped by folding it into one of the same
+            // puzzle, so there is one; with none, the solve has nowhere to
+            // belong and is not put back.
+            let Some(session) = self.default_session(solve.puzzle) else {
+                return;
+            };
+            solve.session_id = session.id;
+        }
+        let after_predecessor = deleted.after.and_then(|before| {
+            self.solves
+                .iter()
+                .position(|solve| solve.id == before)
+                .map(|position| position + 1)
+        });
+        let index = after_predecessor.unwrap_or_else(|| deleted.index.min(self.solves.len()));
+        self.solves.insert(index, solve);
     }
 
     /// The solves of `puzzle`'s default session, oldest first.
@@ -590,5 +699,182 @@ mod tests {
         ] {
             assert!(serde_json::from_str::<SolveLog>(&bad).is_err(), "{bad}");
         }
+    }
+
+    /// Undo after a merge: the solve returns after the one that preceded it,
+    /// not at the index it held in the log as it was before the merge.
+    #[test]
+    fn undo_after_a_merge_during_loading_restores_after_its_predecessor() {
+        let (mut memory, _, ids) = log_with(Puzzle::Cube3x3, &[1_000, 2_000, 3_000]);
+        // Deleted while the stored log is still being read: index 1.
+        let deleted = memory.delete(ids[1]).unwrap();
+        let (stored, _, _) = log_with(Puzzle::Cube3x3, &[7_000, 8_000]);
+        memory.merge_loaded(stored);
+        assert_eq!(
+            times(&memory, Puzzle::Cube3x3),
+            [7_000, 8_000, 1_000, 3_000]
+        );
+
+        memory.restore(deleted);
+        assert_eq!(
+            times(&memory, Puzzle::Cube3x3),
+            [7_000, 8_000, 1_000, 2_000, 3_000],
+            "after its predecessor 1 000, not at its old index 1"
+        );
+        // Every solve, the restored one too, belongs to the one session left.
+        assert_eq!(memory.sessions.len(), 1);
+        let session = memory.sessions[0].id;
+        assert!(
+            memory
+                .solves
+                .iter()
+                .all(|solve| solve.session_id == session)
+        );
+    }
+
+    #[test]
+    fn a_restored_solve_whose_session_was_folded_away_joins_the_stored_session() {
+        let (mut memory, _, ids) = log_with(Puzzle::Cube3x3, &[1_000, 2_000]);
+        let deleted = memory.delete(ids[0]).unwrap();
+        let (stored, stored_session, _) = log_with(Puzzle::Cube3x3, &[7_000]);
+        memory.merge_loaded(stored);
+        memory.restore(deleted);
+        assert_eq!(memory.solve(ids[0]).unwrap().session_id, stored_session);
+        // The whole log is still one that can be stored and read back.
+        let json = serde_json::to_string(&memory).unwrap();
+        assert_eq!(serde_json::from_str::<SolveLog>(&json).unwrap(), memory);
+    }
+
+    #[test]
+    fn restoring_a_first_solve_after_a_merge_uses_its_old_index() {
+        let (mut memory, _, ids) = log_with(Puzzle::Cube3x3, &[1_000, 2_000]);
+        let deleted = memory.delete(ids[0]).unwrap();
+        let (stored, _, _) = log_with(Puzzle::Cube3x3, &[7_000]);
+        memory.merge_loaded(stored);
+        memory.restore(deleted);
+        // It had no predecessor, so the old index, clamped, is the fallback.
+        assert_eq!(times(&memory, Puzzle::Cube3x3), [1_000, 7_000, 2_000]);
+    }
+
+    #[test]
+    fn restoring_falls_back_to_the_index_when_the_predecessor_is_gone_too() {
+        let (mut log, _, ids) = log_with(Puzzle::Cube3x3, &[1_000, 2_000, 3_000, 4_000]);
+        let deleted = log.delete(ids[2]).unwrap();
+        log.delete(ids[1]).unwrap();
+        log.restore(deleted);
+        assert_eq!(times(&log, Puzzle::Cube3x3), [1_000, 4_000, 3_000]);
+    }
+
+    /// A log as JSON, with `change` applied to its parsed form.
+    fn json_after(change: impl FnOnce(&mut serde_json::Value)) -> String {
+        let (log, _, _) = log_with(Puzzle::Cube3x3, &[1_000, 2_000]);
+        let mut value = serde_json::to_value(&log).unwrap();
+        change(&mut value);
+        value.to_string()
+    }
+
+    #[test]
+    fn a_valid_stored_log_still_loads() {
+        let (log, _, _) = log_with(Puzzle::Cube3x3, &[1_000, 2_000]);
+        let json = serde_json::to_string(&log).unwrap();
+        assert_eq!(serde_json::from_str::<SolveLog>(&json).unwrap(), log);
+        // Several sessions and puzzles are fine when they agree.
+        let mut two_puzzles = log;
+        let two = two_puzzles
+            .session_for(
+                Puzzle::Cube2x2,
+                UtcMillis::from_millis(0),
+                SessionId::generate,
+            )
+            .unwrap();
+        two_puzzles.record(solve_in(two, Puzzle::Cube2x2, 3_000));
+        let json = serde_json::to_string(&two_puzzles).unwrap();
+        assert_eq!(
+            serde_json::from_str::<SolveLog>(&json).unwrap(),
+            two_puzzles
+        );
+        let empty = serde_json::to_string(&SolveLog::default()).unwrap();
+        assert_eq!(
+            serde_json::from_str::<SolveLog>(&empty).unwrap(),
+            SolveLog::default()
+        );
+    }
+
+    #[test]
+    fn a_stored_log_with_a_duplicate_solve_id_is_refused() {
+        let json = json_after(|value| {
+            let first = value["solves"][0].clone();
+            value["solves"].as_array_mut().unwrap().push(first);
+        });
+        let error = serde_json::from_str::<SolveLog>(&json).unwrap_err();
+        assert!(
+            error.to_string().contains("two solves share the id"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_stored_log_with_a_duplicate_session_id_is_refused() {
+        let json = json_after(|value| {
+            let first = value["sessions"][0].clone();
+            value["sessions"].as_array_mut().unwrap().push(first);
+        });
+        let error = serde_json::from_str::<SolveLog>(&json).unwrap_err();
+        assert!(
+            error.to_string().contains("two sessions share the id"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_stored_solve_naming_no_session_is_refused() {
+        let json = json_after(|value| {
+            value["solves"][1]["session_id"] =
+                serde_json::Value::String(SessionId::generate().to_string());
+        });
+        let error = serde_json::from_str::<SolveLog>(&json).unwrap_err();
+        assert!(error.to_string().contains("unknown session"), "{error}");
+    }
+
+    #[test]
+    fn a_stored_solve_for_another_puzzle_than_its_session_is_refused() {
+        let json = json_after(|value| {
+            value["solves"][0]["puzzle"] = serde_json::Value::String("222".to_owned());
+        });
+        let error = serde_json::from_str::<SolveLog>(&json).unwrap_err();
+        assert!(error.to_string().contains("different puzzle"), "{error}");
+    }
+
+    #[test]
+    fn the_cross_record_checks_name_the_offending_record() {
+        let (log, session, ids) = log_with(Puzzle::Cube3x3, &[1_000]);
+        let raw = |sessions: Vec<Session>, solves: Vec<Solve>| RawSolveLog { sessions, solves };
+        let mismatched = Solve {
+            puzzle: Puzzle::Cube2x2,
+            ..log.solves[0].clone()
+        };
+        assert_eq!(
+            SolveLog::try_from(raw(log.sessions.clone(), vec![mismatched])),
+            Err(StoredLogError::PuzzleMismatch(ids[0]))
+        );
+        let stray = SessionId::generate();
+        let orphan = Solve {
+            session_id: stray,
+            ..log.solves[0].clone()
+        };
+        assert_eq!(
+            SolveLog::try_from(raw(log.sessions.clone(), vec![orphan])),
+            Err(StoredLogError::UnknownSession {
+                solve: ids[0],
+                session: stray
+            })
+        );
+        assert_eq!(
+            SolveLog::try_from(raw(
+                [log.sessions.clone(), log.sessions].concat(),
+                Vec::new()
+            )),
+            Err(StoredLogError::DuplicateSession(session))
+        );
     }
 }

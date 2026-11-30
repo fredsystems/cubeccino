@@ -2038,6 +2038,90 @@ format times itself.
 - Scheduling: Task 8, before 8.2, whose cube picker and page are the next
   components that would take props.
 
+##### 7.C6 — Final review fixes
+
+- Surface point: final review of `2564af3..570f283` (reviewer findings R1–R22).
+- Impact and approach:
+  - Batch A (correctness):
+    - R1 (blocking): the scramble button stayed live during a solve, and the
+      solve recorded whatever scramble was current at the stop. Now the
+      button is disabled while the timer is active, the attempt's scramble
+      is captured at its start and recorded, and only the button is
+      `data-timer-ignore`.
+    - R2: the `+2` / DNF label is kept at rest.
+    - R3: the shim cancels a held trigger on `blur` / hidden.
+    - R4: the detail dialog traps focus.
+    - R5: tests for the layout's `inert` and timer surface, the
+      settings→controller effect, and the recording function.
+    - R7: the highlight clears on a precision change.
+    - R9: the stored log is validated across records (unique ids, known
+      session, matching puzzle); a rejection is `Unreadable`.
+    - R10: the layout reads an activity memo, not every frame.
+    - R11: an unchanged config is a no-op, and no config applies while the
+      inspection-start press is held.
+    - R12: undo restores after the preceding solve.
+    - R13: the frame loop tolerates transient eval errors.
+    - R14: inspection warnings stay visible while holding.
+  - Batch B (hygiene):
+    - R6: rendered-output assertions replace source-text checks where a
+      headless render exists. The shim's behaviour goes to 7.C7.
+    - R15: stale comments.
+    - R16: one shared `focus_element`.
+    - R17: weak tests tightened.
+    - R18: stable stats-row keys.
+    - R19: the session-mean test no longer cites 9f1.
+    - R20: `SolveTime::ZERO` in core.
+    - R21: menus close when a solve starts, and the puzzle selector gives
+      focus back so Space works; persisting the active puzzle is 7.C9.
+    - R22: licence files are `-text` in `.gitattributes`.
+  - Scheduled elsewhere: R8 (two tabs) is 7.C8.
+- Scope of fix: `cubeccino/src/`, `cubeccino/assets/timer_input.js`,
+  `cubeccino-core/src/time.rs`, `.gitattributes`.
+- Verification: a test per behaviour fix, shown to fail without it;
+  `cargo xtask ci`.
+- Scheduling: Task 7, before the final report.
+
+##### 7.C7 — The input shim's rules have no behavioural tests
+
+- Surface point: final review (R6). The shim's decisions (repeat, form-field
+  and dialog suppression, modifiers, multi-touch, `pointercancel`, `blur`,
+  release only after a forwarded press) are checked only by the manual list
+  in 7.1 and by source-text assertions.
+- Impact: the most timing-critical adapter can regress silently.
+- Scope of fix: `cubeccino/assets/timer_input.js` (factor its decisions into
+  pure functions), a JS test harness, and `flake.nix` if a JS runtime must
+  join the dev shell (a `flake-dev-shell-discipline` stop).
+- Approach: test the pure decision functions with fixture events, under a
+  runtime from the dev shell, run by `cargo xtask test`.
+- Verification: each rule above has a failing-without-it test.
+- Scheduling: Task 12 (StackMat app integration), which adds the third input
+  adapter and reworks the adapter layer next to this shim.
+
+##### 7.C8 — Two tabs overwrite each other's solves
+
+- Surface point: final review (R8). Each tab saves its whole in-memory log
+  and nothing listens for the `storage` event, so the last writer wins.
+- Impact: solves recorded in one of two open tabs can be lost.
+- Scope of fix: `cubeccino/src/solves/`, `cubeccino/src/storage.rs`.
+- Approach: decide merge semantics (deletes included) together with server
+  sync. Either merge on the `storage` event or claim a single writer per
+  browser.
+- Verification: a headless test with two logs over one backend loses no
+  solve.
+- Scheduling: Task 16 (sync and local-data import), which designs the merge
+  rules for solves edited in more than one place.
+
+##### 7.C9 — The active puzzle is not persisted
+
+- Surface point: final review (R21). After a reload the app is back on 3x3.
+- Impact: a minor annoyance for users of other puzzles.
+- Scope of fix: `cubeccino/src/settings.rs` or the cube store.
+- Approach: persist the active puzzle alongside the selected cube per
+  puzzle.
+- Verification: a headless test restores the stored puzzle.
+- Scheduling: Task 8 (8.1, the cube store persists "selected cube per
+  puzzle").
+
 ---
 
 ## Task 8 — Cube management

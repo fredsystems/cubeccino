@@ -162,6 +162,41 @@ function onPointerCancel(event) {
   }
 }
 
+// Gives up a press whose release can no longer be seen: the window lost focus
+// or the page was hidden, and the key or finger may come up elsewhere. One
+// "cancel" tells the timer to drop the hold, so a later unrelated release
+// cannot start a solve. Nothing is sent when nothing is held.
+function abandonHeld(t, wall) {
+  let source = null;
+  if (spaceDown) {
+    source = "keyboard";
+  } else if (activePointers.size > 0) {
+    source = "touch";
+  }
+  if (source === null) {
+    return;
+  }
+  spaceDown = false;
+  activePointers.clear();
+  send("cancel", source, t, wall);
+}
+
+function onBlur() {
+  const t = Math.floor(performance.now());
+  const wall = Date.now();
+
+  abandonHeld(t, wall);
+}
+
+function onVisibilityChange() {
+  const t = Math.floor(performance.now());
+  const wall = Date.now();
+
+  if (document.visibilityState === "hidden") {
+    abandonHeld(t, wall);
+  }
+}
+
 function onContextMenu(event) {
   if (surfaceTarget(event) !== null) {
     event.preventDefault();
@@ -174,6 +209,10 @@ document.addEventListener("pointerdown", onPointerDown, capture);
 document.addEventListener("pointerup", onPointerUp, capture);
 document.addEventListener("pointercancel", onPointerCancel, capture);
 document.addEventListener("contextmenu", onContextMenu, capture);
+// Not a capture listener: a capturing one would also hear the blur of every
+// element, and only the window losing focus is wanted.
+window.addEventListener("blur", onBlur);
+document.addEventListener("visibilitychange", onVisibilityChange, capture);
 
 // Rust sends a message when the hook's component unmounts.
 await dioxus.recv();
@@ -184,4 +223,6 @@ document.removeEventListener("pointerdown", onPointerDown, capture);
 document.removeEventListener("pointerup", onPointerUp, capture);
 document.removeEventListener("pointercancel", onPointerCancel, capture);
 document.removeEventListener("contextmenu", onContextMenu, capture);
+window.removeEventListener("blur", onBlur);
+document.removeEventListener("visibilitychange", onVisibilityChange, capture);
 return null;

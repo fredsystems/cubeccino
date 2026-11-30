@@ -113,6 +113,52 @@ pub fn focus_element(element: Option<Rc<MountedData>>, what: &'static str) {
     });
 }
 
+/// One of the two empty focusable elements that bracket the dialog and keep
+/// Tab inside it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Sentinel {
+    /// Before the dialog: Shift+Tab from the first control lands here.
+    Start,
+    /// After the dialog: Tab from the last control lands here.
+    End,
+}
+
+/// The control a sentinel sends focus to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TrapTarget {
+    /// The first control in the dialog.
+    FirstControl,
+    /// The last control in the dialog.
+    LastControl,
+}
+
+/// Where focus goes when it reaches `sentinel`: round the dialog to the far
+/// end, so Tab from the last control reaches the first and Shift+Tab from the
+/// first reaches the last.
+///
+/// The sentinels sit outside the dialog element, with the dialog itself
+/// focusable but not a tab stop. Focus placed on the dialog when it opens then
+/// tabs forward into its first control, and never lands on the start sentinel.
+const fn trap_target(sentinel: Sentinel) -> TrapTarget {
+    match sentinel {
+        Sentinel::Start => TrapTarget::LastControl,
+        Sentinel::End => TrapTarget::FirstControl,
+    }
+}
+
+/// Moves focus from `sentinel` to the control it stands for.
+fn focus_from_sentinel(
+    sentinel: Sentinel,
+    first_control: Option<Rc<MountedData>>,
+    last_control: Option<Rc<MountedData>>,
+) {
+    let target = match trap_target(sentinel) {
+        TrapTarget::FirstControl => first_control,
+        TrapTarget::LastControl => last_control,
+    };
+    focus_element(target, "solve dialog control");
+}
+
 /// The solve whose dialog is open, and its place in the list.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OpenSolve {
@@ -226,6 +272,8 @@ pub fn SolveDetail() -> Element {
             .map(|comment| comment.as_str().to_owned())
             .unwrap_or_default()
     });
+    let mut first_control = use_signal(|| None::<Rc<MountedData>>);
+    let mut last_control = use_signal(|| None::<Rc<MountedData>>);
     let mut comment_status = use_signal(|| CommentStatus::Pending);
     let mut copy_status = use_signal(|| CopyStatus::Pending);
 
@@ -257,6 +305,13 @@ pub fn SolveDetail() -> Element {
                 onclick: move |_| state.close(),
             }
             div {
+                tabindex: "0",
+                class: "sr-only",
+                onfocus: move |_| {
+                    focus_from_sentinel(Sentinel::Start, first_control(), last_control());
+                },
+            }
+            div {
                 role: "dialog",
                 "aria-modal": "true",
                 aria_labelledby: TITLE_ID,
@@ -277,6 +332,7 @@ pub fn SolveDetail() -> Element {
                         button {
                             r#type: "button",
                             class: "{BUTTON_CLASS} {FOCUS_RING}",
+                            onmounted: move |event| first_control.set(Some(event.data())),
                             onclick: move |_| {
                                 let script = copy_script(&copy_text);
                                 spawn(async move {
@@ -353,10 +409,18 @@ pub fn SolveDetail() -> Element {
                     button {
                         r#type: "button",
                         class: "{BUTTON_CLASS} {FOCUS_RING}",
+                        onmounted: move |event| last_control.set(Some(event.data())),
                         onclick: move |_| state.close(),
                         "Close"
                     }
                 }
+            }
+            div {
+                tabindex: "0",
+                class: "sr-only",
+                onfocus: move |_| {
+                    focus_from_sentinel(Sentinel::End, first_control(), last_control());
+                },
             }
         }
     }
@@ -422,6 +486,29 @@ mod tests {
             copy_script(hostile),
             "await navigator.clipboard.writeText(\"x\\\"); alert(1); (\\\"\\\\\\n\");\nreturn null;"
         );
+    }
+
+    /// The sentinels send focus round the dialog: Shift+Tab from the first
+    /// control lands on the start one and goes to the last control, and Tab
+    /// from the last control lands on the end one and goes to the first.
+    #[test]
+    fn each_sentinel_sends_focus_to_the_far_end_of_the_dialog() {
+        assert_eq!(trap_target(Sentinel::Start), TrapTarget::LastControl);
+        assert_eq!(trap_target(Sentinel::End), TrapTarget::FirstControl);
+    }
+
+    #[test]
+    fn the_dialog_sits_between_its_two_sentinels_with_the_first_and_last_controls_marked() {
+        let production = include_str!("detail.rs")
+            .split("#[cfg(test)]\nmod tests")
+            .next()
+            .unwrap();
+        let start = production.find("Sentinel::Start, first_control()").unwrap();
+        let dialog = production.find("role: \"dialog\"").unwrap();
+        let end = production.find("Sentinel::End, first_control()").unwrap();
+        assert!(start < dialog && dialog < end, "the dialog is bracketed");
+        assert!(production.contains("first_control.set(Some(event.data()))"));
+        assert!(production.contains("last_control.set(Some(event.data()))"));
     }
 
     #[test]

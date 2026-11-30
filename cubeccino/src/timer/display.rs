@@ -17,7 +17,7 @@ use cubeccino_core::{Penalty, Precision, SolveResult, SolveTime, format_result};
 use cubeccino_timer::{InspectionView, InspectionWarning, TimerPhase, TimerView};
 use dioxus::prelude::*;
 
-use super::controller::TimerHandle;
+use super::controller::{LastSolve, TimerHandle};
 use crate::settings::use_precision;
 
 /// Zero milliseconds, shown before the first solve and while holding.
@@ -95,24 +95,28 @@ pub struct DisplayModel {
     /// The colour of the digits.
     pub tone: TimerTone,
     /// The text beneath the digits, `None` when there is nothing to say.
-    pub label: Option<&'static str>,
+    pub label: Option<String>,
 }
 
-/// What the display shows for `view`, given the penalised result of the last
-/// finished solve.
+/// What the display shows for `view`, given the last finished solve.
 ///
-/// - **Idle** shows the last result, or zero before the first solve.
+/// - **Idle** shows the last result, or zero before the first solve, labelled
+///   `+2` or `DNF` if the solve took that penalty. The result and its label
+///   stay until the next attempt.
 /// - **Holding and ready** show the inspection countdown when inspection is
-///   running, and zero otherwise, with the "Hold" or "Ready" label.
+///   running, and zero otherwise, with the "Hold" or "Ready" label. During
+///   inspection the label also names the warning reached, as
+///   `Ready · 12 seconds`, so holding does not hide it (WCA Regulations A3b3
+///   and A3b4).
 /// - **Inspecting** shows the countdown with a label that follows the
-///   warnings (WCA Regulations A3b3 and A3b4).
+///   warnings.
 /// - **Running** shows the elapsed time.
-/// - **Stopped** shows the penalised result, so a DNF reads `DNF` and a `+2`
-///   shows the time with its two seconds, labelled `+2`.
+/// - **Stopped** shows the penalised result as Idle does, so a DNF reads `DNF`
+///   and a `+2` shows the time with its two seconds, labelled `+2`.
 #[must_use]
 pub fn display_model(
     view: TimerView,
-    last: Option<SolveResult>,
+    last: Option<LastSolve>,
     precision: Precision,
 ) -> DisplayModel {
     let countdown_or_zero = || {
@@ -121,29 +125,31 @@ pub fn display_model(
             |inspection| inspection_digits(inspection, precision),
         )
     };
+    let last_digits = || last.map(|last| format_result(last.result, precision));
     match view.phase {
         TimerPhase::Idle => DisplayModel {
-            digits: last.map_or_else(
-                || time_text(zero_time(), precision),
-                |result| format_result(result, precision),
-            ),
+            digits: last_digits().unwrap_or_else(|| time_text(zero_time(), precision)),
             tone: TimerTone::Idle,
-            label: None,
+            label: penalty_label(last).map(str::to_owned),
         },
         TimerPhase::Holding => DisplayModel {
             digits: countdown_or_zero(),
             tone: TimerTone::Holding,
-            label: Some(HOLDING_LABEL),
+            label: Some(label_with_warning(HOLDING_LABEL, view.inspection)),
         },
         TimerPhase::Ready => DisplayModel {
             digits: countdown_or_zero(),
             tone: TimerTone::Ready,
-            label: Some(READY_LABEL),
+            label: Some(label_with_warning(READY_LABEL, view.inspection)),
         },
         TimerPhase::Inspecting => DisplayModel {
             digits: countdown_or_zero(),
             tone: TimerTone::Inspecting,
-            label: Some(view.inspection.map_or(INSPECTION_LABEL, inspection_label)),
+            label: Some(
+                view.inspection
+                    .map_or(INSPECTION_LABEL, inspection_label)
+                    .to_owned(),
+            ),
         },
         TimerPhase::Running => DisplayModel {
             digits: time_text(view.elapsed.unwrap_or_else(zero_time), precision),
@@ -151,12 +157,10 @@ pub fn display_model(
             label: None,
         },
         TimerPhase::Stopped => DisplayModel {
-            digits: last.map_or_else(
-                || time_text(view.elapsed.unwrap_or_else(zero_time), precision),
-                |result| format_result(result, precision),
-            ),
+            digits: last_digits()
+                .unwrap_or_else(|| time_text(view.elapsed.unwrap_or_else(zero_time), precision)),
             tone: TimerTone::Idle,
-            label: penalty_label(view.elapsed, last),
+            label: penalty_label(last).map(str::to_owned),
         },
     }
 }
@@ -200,16 +204,41 @@ const fn inspection_label(inspection: InspectionView) -> &'static str {
     }
 }
 
-/// The label for a stopped solve: `DNF`, or `+2` when the penalised result
-/// exceeds the measured time.
-///
-/// The view carries the raw time and the controller the penalised result,
-/// and a `+2` is the only penalty that turns a time into a longer time.
-fn penalty_label(raw: Option<SolveTime>, last: Option<SolveResult>) -> Option<&'static str> {
-    match (raw, last) {
-        (_, Some(SolveResult::Dnf)) => Some(DNF_LABEL),
-        (Some(raw), Some(SolveResult::Time(shown))) if shown > raw => Some(PLUS_TWO_LABEL),
-        _ => None,
+/// The warning reached, as label text, `None` before the first one.
+const fn warning_text(inspection: InspectionView) -> Option<&'static str> {
+    match inspection.warning {
+        InspectionWarning::None => None,
+        InspectionWarning::EightSeconds => Some(EIGHT_SECONDS_LABEL),
+        InspectionWarning::TwelveSeconds => Some(TWELVE_SECONDS_LABEL),
+    }
+}
+
+/// `state` alone, or followed by the warning reached when inspection is
+/// running and has reached one: `Ready · 12 seconds`.
+fn label_with_warning(state: &str, inspection: Option<InspectionView>) -> String {
+    inspection.and_then(warning_text).map_or_else(
+        || state.to_owned(),
+        |warning| format!("{state} \u{b7} {warning}"),
+    )
+}
+
+/// The label for a shown result: `DNF` or `+2` if the solve took that
+/// penalty, which the controller keeps beside the result.
+const fn penalty_label(last: Option<LastSolve>) -> Option<&'static str> {
+    match last {
+        Some(LastSolve {
+            penalty: Penalty::PlusTwo,
+            ..
+        }) => Some(PLUS_TWO_LABEL),
+        Some(LastSolve {
+            penalty: Penalty::Dnf,
+            ..
+        }) => Some(DNF_LABEL),
+        Some(LastSolve {
+            penalty: Penalty::None,
+            ..
+        })
+        | None => None,
     }
 }
 
@@ -222,7 +251,7 @@ fn penalty_label(raw: Option<SolveTime>, last: Option<SolveResult>) -> Option<&'
 pub fn TimerDisplay() -> Element {
     let timer = use_context::<TimerHandle>();
     let precision = use_precision();
-    let model = display_model(timer.view(), timer.last_result(), precision);
+    let model = display_model(timer.view(), timer.last_solve(), precision);
     let tone = model.tone.class();
     let label = model.label.unwrap_or_default();
     rsx! {
@@ -275,8 +304,33 @@ mod tests {
         }
     }
 
-    fn model(view: TimerView, last: Option<SolveResult>) -> DisplayModel {
+    fn model(view: TimerView, last: Option<LastSolve>) -> DisplayModel {
         display_model(view, last, Precision::Hundredths)
+    }
+
+    /// A last solve with no penalty.
+    fn timed(millis: u32) -> LastSolve {
+        LastSolve {
+            result: SolveResult::Time(time(millis)),
+            penalty: Penalty::None,
+        }
+    }
+
+    /// A last solve that took a `+2` on `raw_millis`.
+    fn plus_two(raw_millis: u32) -> LastSolve {
+        let raw = RawTime::from_millis(raw_millis).unwrap();
+        LastSolve {
+            result: SolveResult::from_raw(raw, Penalty::PlusTwo),
+            penalty: Penalty::PlusTwo,
+        }
+    }
+
+    /// A last solve that was a DNF.
+    fn dnf() -> LastSolve {
+        LastSolve {
+            result: SolveResult::Dnf,
+            penalty: Penalty::Dnf,
+        }
     }
 
     fn inspecting(remaining_ms: i64) -> TimerView {
@@ -297,41 +351,55 @@ mod tests {
         let shown = model(view(TimerPhase::Idle), None);
         assert_eq!(shown.digits, "0.00");
         assert_eq!(shown.tone, TimerTone::Idle);
-        assert_eq!(shown.label, None);
+        assert_eq!(shown.label.as_deref(), None);
     }
 
     #[test]
     fn idle_shows_the_last_result() {
-        let shown = model(
-            view(TimerPhase::Idle),
-            Some(SolveResult::Time(time(12_345))),
-        );
+        let shown = model(view(TimerPhase::Idle), Some(timed(12_345)));
         assert_eq!(shown.digits, "12.34");
-        assert_eq!(
-            model(view(TimerPhase::Idle), Some(SolveResult::Dnf)).digits,
-            "DNF"
-        );
+        assert_eq!(model(view(TimerPhase::Idle), Some(dnf())).digits, "DNF");
+    }
+
+    /// The label of a `+2` outlives the stop: it is still shown once the
+    /// trigger is released and the timer is idle.
+    #[test]
+    fn idle_after_a_plus_two_keeps_the_time_and_the_plus_two_label() {
+        let shown = model(view(TimerPhase::Idle), Some(plus_two(10_000)));
+        assert_eq!(shown.digits, "12.00");
+        assert_eq!(shown.label.as_deref(), Some("+2"));
+        assert_eq!(shown.tone, TimerTone::Idle);
+    }
+
+    #[test]
+    fn idle_after_a_dnf_keeps_dnf_and_the_dnf_label() {
+        let shown = model(view(TimerPhase::Idle), Some(dnf()));
+        assert_eq!(shown.digits, "DNF");
+        assert_eq!(shown.label.as_deref(), Some("DNF"));
+    }
+
+    #[test]
+    fn idle_after_an_unpenalised_solve_has_no_label() {
+        let shown = model(view(TimerPhase::Idle), Some(timed(12_345)));
+        assert_eq!(shown.label.as_deref(), None);
     }
 
     #[test]
     fn holding_and_ready_carry_a_text_label_as_well_as_a_tone() {
         let holding = model(view(TimerPhase::Holding), None);
         assert_eq!(holding.tone, TimerTone::Holding);
-        assert_eq!(holding.label, Some("Hold"));
+        assert_eq!(holding.label.as_deref(), Some("Hold"));
         assert_eq!(holding.digits, "0.00");
 
         let ready = model(view(TimerPhase::Ready), None);
         assert_eq!(ready.tone, TimerTone::Ready);
-        assert_eq!(ready.label, Some("Ready"));
+        assert_eq!(ready.label.as_deref(), Some("Ready"));
         assert_eq!(ready.digits, "0.00");
     }
 
     #[test]
     fn holding_does_not_show_the_previous_result() {
-        let shown = model(
-            view(TimerPhase::Holding),
-            Some(SolveResult::Time(time(9_000))),
-        );
+        let shown = model(view(TimerPhase::Holding), Some(timed(9_000)));
         assert_eq!(shown.digits, "0.00");
     }
 
@@ -342,10 +410,10 @@ mod tests {
             elapsed: Some(time(7_891)),
             inspection: None,
         };
-        let shown = model(running, Some(SolveResult::Dnf));
+        let shown = model(running, Some(dnf()));
         assert_eq!(shown.digits, "7.89");
         assert_eq!(shown.tone, TimerTone::Running);
-        assert_eq!(shown.label, None);
+        assert_eq!(shown.label.as_deref(), None);
     }
 
     #[test]
@@ -392,7 +460,7 @@ mod tests {
             (-5_000, "12 seconds"),
         ] {
             assert_eq!(
-                model(inspecting(remaining_ms), None).label,
+                model(inspecting(remaining_ms), None).label.as_deref(),
                 Some(label),
                 "{remaining_ms} ms remaining"
             );
@@ -413,8 +481,49 @@ mod tests {
             let shown = model(during_inspection, None);
             assert_eq!(shown.digits, "10");
             assert_eq!(shown.tone, tone);
-            assert_eq!(shown.label, Some(label));
+            assert_eq!(shown.label.as_deref(), Some(label));
         }
+    }
+
+    /// WCA Regulations A3b3 and A3b4: holding or ready during inspection
+    /// keeps the warning that was reached in the label, as `Hold · 8 seconds`.
+    #[test]
+    fn holding_and_ready_during_inspection_name_the_warning_reached() {
+        for (remaining_ms, warning) in [
+            (15_000, None),
+            (7_001, None),
+            (7_000, Some("8 seconds")),
+            (3_001, Some("8 seconds")),
+            (3_000, Some("12 seconds")),
+            (-5_000, Some("12 seconds")),
+        ] {
+            for (phase, state) in [(TimerPhase::Holding, "Hold"), (TimerPhase::Ready, "Ready")] {
+                let view = TimerView {
+                    phase,
+                    elapsed: None,
+                    inspection: Some(inspection_view(remaining_ms)),
+                };
+                let expected = warning.map_or_else(
+                    || state.to_owned(),
+                    |warning| format!("{state} \u{b7} {warning}"),
+                );
+                assert_eq!(
+                    model(view, None).label,
+                    Some(expected),
+                    "{state} with {remaining_ms} ms remaining"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn holding_without_inspection_has_no_warning_in_its_label() {
+        assert_eq!(
+            model(view(TimerPhase::Holding), Some(timed(9_000)))
+                .label
+                .as_deref(),
+            Some("Hold")
+        );
     }
 
     fn stopped(raw: u32) -> TimerView {
@@ -427,40 +536,38 @@ mod tests {
 
     #[test]
     fn a_stopped_solve_without_a_penalty_shows_its_time_and_no_label() {
-        let shown = model(stopped(10_000), Some(SolveResult::Time(time(10_000))));
+        let shown = model(stopped(10_000), Some(timed(10_000)));
         assert_eq!(shown.digits, "10.00");
         assert_eq!(shown.tone, TimerTone::Idle);
-        assert_eq!(shown.label, None);
+        assert_eq!(shown.label.as_deref(), None);
     }
 
     #[test]
     fn a_stopped_plus_two_shows_the_time_with_its_two_seconds_and_a_label() {
-        let raw = RawTime::from_millis(10_000).unwrap();
-        let penalised = SolveResult::from_raw(raw, Penalty::PlusTwo);
-        let shown = model(stopped(10_000), Some(penalised));
+        let shown = model(stopped(10_000), Some(plus_two(10_000)));
         assert_eq!(shown.digits, "12.00");
-        assert_eq!(shown.label, Some("+2"));
+        assert_eq!(shown.label.as_deref(), Some("+2"));
     }
 
     #[test]
     fn a_stopped_dnf_shows_dnf_and_a_label() {
-        let shown = model(stopped(10_000), Some(SolveResult::Dnf));
+        let shown = model(stopped(10_000), Some(dnf()));
         assert_eq!(shown.digits, "DNF");
-        assert_eq!(shown.label, Some("DNF"));
+        assert_eq!(shown.label.as_deref(), Some("DNF"));
     }
 
     #[test]
     fn a_stopped_solve_too_long_to_record_shows_zero_and_no_label() {
         let shown = model(view(TimerPhase::Stopped), None);
         assert_eq!(shown.digits, "0.00");
-        assert_eq!(shown.label, None);
+        assert_eq!(shown.label.as_deref(), None);
     }
 
     #[test]
     fn thousandths_precision_reaches_the_digits() {
         let shown = display_model(
             view(TimerPhase::Idle),
-            Some(SolveResult::Time(time(12_345))),
+            Some(timed(12_345)),
             Precision::Thousandths,
         );
         assert_eq!(shown.digits, "12.345");
@@ -485,8 +592,9 @@ mod tests {
         #[component]
         fn Harness() -> Element {
             use_context_provider(|| Signal::new(crate::settings::Settings::default()));
+            let on_start = use_callback(|()| {});
             let on_finish = use_callback(|_| {});
-            let _ = super::super::controller::use_timer_controller(on_finish);
+            let _ = super::super::controller::use_timer_controller(on_start, on_finish);
             rsx! { TimerDisplay {} }
         }
 

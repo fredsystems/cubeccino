@@ -16,7 +16,9 @@ use cubeccino_core::{
     CubeId, Penalty, Puzzle, RawTime, ScrambleText, SessionId, Solve, SolveId, SolveResult,
     TimingSource, UtcMillis,
 };
-use cubeccino_timer::{MonotonicMillis, Timer, TimerConfig, TimerEvent, TimerPhase, TimerView};
+use cubeccino_timer::{
+    MonotonicMillis, Timer, TimerConfig, TimerEvent, TimerInput, TimerPhase, TimerView,
+};
 use dioxus::document;
 use dioxus::logger::tracing::warn;
 use dioxus::prelude::{
@@ -102,18 +104,73 @@ pub enum TimerActivity {
     Active,
 }
 
+/// The last finished solve, as the display shows it at rest.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LastSolve {
+    /// The result with its penalty applied.
+    pub result: SolveResult,
+    /// The penalty that was applied, so the display can label a `+2` or a DNF
+    /// for as long as the result is shown.
+    pub penalty: Penalty,
+}
+
+/// What the controller reports to the app for an input.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ControllerEvent {
+    /// An attempt began: inspection started, or the solve started with no
+    /// inspection before it. Exactly one per attempt, so the app can capture
+    /// the scramble the attempt is solved from.
+    AttemptStarted,
+    /// A solve finished and can be recorded.
+    Finished(FinishedSolve),
+}
+
+impl ControllerEvent {
+    /// The solve, if this is [`ControllerEvent::Finished`].
+    #[cfg(test)]
+    const fn finished(self) -> Option<FinishedSolve> {
+        match self {
+            Self::Finished(finished) => Some(finished),
+            Self::AttemptStarted => None,
+        }
+    }
+}
+
+/// Whether the attempt's start has been announced yet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Attempt {
+    /// No attempt is in progress, or its start has not been announced.
+    NotAnnounced,
+    /// Inspection started and was announced; the solve that follows is the
+    /// same attempt.
+    Announced,
+}
+
+/// Whether the last input left the trigger pressed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Trigger {
+    /// Nothing is pressed.
+    Up,
+    /// A press has been forwarded whose release has not.
+    Down,
+}
+
 /// The timer state machine plus what the app needs to turn its events into
 /// solves and to show the last result.
 #[derive(Clone, Debug)]
 pub struct TimerController {
     timer: Timer,
+    /// The configuration `timer` was built with.
+    config: TimerConfig,
     /// The adapter of the release that started the running solve.
     started_by: Option<TimingSource>,
-    /// The penalised result of the last finished solve, shown at rest.
-    last: Option<SolveResult>,
-    /// A configuration set while a solve was in progress, applied as soon as
-    /// the timer is at rest again.
+    /// The last finished solve, shown at rest.
+    last: Option<LastSolve>,
+    /// A configuration set while the timer was busy, applied as soon as it is
+    /// at rest again.
     pending: Option<TimerConfig>,
+    attempt: Attempt,
+    trigger: Trigger,
 }
 
 impl TimerController {
@@ -122,30 +179,44 @@ impl TimerController {
     pub const fn new(config: TimerConfig) -> Self {
         Self {
             timer: Timer::new(config),
+            config,
             started_by: None,
             last: None,
             pending: None,
+            attempt: Attempt::NotAnnounced,
+            trigger: Trigger::Up,
         }
     }
 
-    /// Whether the timer has nothing in progress: idle, or stopped with the
-    /// solve already reported. Neither phase depends on the clock, so any
-    /// reading will do.
+    /// Whether the timer has nothing in progress: idle or stopped, and no
+    /// press waiting for its release.
+    ///
+    /// The press that is outstanding in `Idle` with inspection on is the one
+    /// whose release starts inspection, and one outstanding after a stop is
+    /// the stop press; replacing the timer under either would swallow the
+    /// release. Neither phase depends on the clock, so any reading will do.
     fn at_rest(&self) -> bool {
-        matches!(
-            self.timer.view(MonotonicMillis::new(0)).phase,
-            TimerPhase::Idle | TimerPhase::Stopped
-        )
+        self.trigger == Trigger::Up
+            && matches!(
+                self.timer.view(MonotonicMillis::new(0)).phase,
+                TimerPhase::Idle | TimerPhase::Stopped
+            )
     }
 
     /// Changes the timer's configuration.
     ///
-    /// At rest it takes effect at once, with a fresh timer; the last result
-    /// is kept. A solve in progress, inspection or a hold is never disturbed:
-    /// the new configuration waits and is applied by [`TimerController::handle`]
-    /// as soon as an input brings the timer back to rest. A later call replaces
-    /// a waiting one.
+    /// A configuration equal to the one in force changes nothing, and drops a
+    /// different one that was waiting. Otherwise, at rest, it takes effect at
+    /// once with a fresh timer, keeping the last result. A solve, inspection,
+    /// a hold or an outstanding press is never disturbed: the new
+    /// configuration waits and is applied by [`TimerController::handle`] as
+    /// soon as an input brings the timer back to rest. A later call replaces a
+    /// waiting one.
     pub fn set_config(&mut self, config: TimerConfig) {
+        if config == self.config {
+            self.pending = None;
+            return;
+        }
         self.pending = Some(config);
         self.apply_pending();
     }
@@ -157,46 +228,67 @@ impl TimerController {
         }
         if let Some(config) = self.pending.take() {
             self.timer = Timer::new(config);
+            self.config = config;
             self.started_by = None;
+            self.attempt = Attempt::NotAnnounced;
         }
     }
 
-    /// Feeds one raw input to the timer. Returns the solve it finished, if any.
+    /// Feeds one raw input to the timer. Returns what the app should react to,
+    /// if anything.
     ///
-    /// The solve's source is the adapter whose release started it; the stop
-    /// press's adapter stands in only if no start was recorded. Its
-    /// `recorded_at` is the wall clock of the stop press. A discarded solve
-    /// clears the result being shown. A configuration that is waiting for the
-    /// timer to be at rest is applied once the input leaves it there.
-    pub fn handle(&mut self, input: RawTimerInput) -> Option<FinishedSolve> {
-        let finished = self.apply_event(input);
+    /// [`ControllerEvent::AttemptStarted`] is returned once per attempt: when
+    /// inspection starts, or when the solve starts if no inspection came
+    /// first. [`ControllerEvent::Finished`] carries the solve; its source is
+    /// the adapter whose release started it (the stop press's adapter stands
+    /// in only if no start was recorded) and its `recorded_at` is the wall
+    /// clock of the stop press. A discarded solve clears the result being
+    /// shown. A configuration that is waiting for the timer to be at rest is
+    /// applied once the input leaves it there.
+    pub fn handle(&mut self, input: RawTimerInput) -> Option<ControllerEvent> {
+        let event = self.apply_event(input);
         self.apply_pending();
-        finished
+        event
     }
 
     /// Feeds `input` to the timer and turns the event it causes into a
-    /// finished solve, if it finished one.
-    fn apply_event(&mut self, input: RawTimerInput) -> Option<FinishedSolve> {
+    /// controller event, if it causes one.
+    fn apply_event(&mut self, input: RawTimerInput) -> Option<ControllerEvent> {
+        self.trigger = match input.kind {
+            TimerInput::Press => Trigger::Down,
+            TimerInput::Release | TimerInput::Cancel => Trigger::Up,
+        };
         match self.timer.handle(input.kind, input.at)? {
+            TimerEvent::InspectionStarted => {
+                self.attempt = Attempt::Announced;
+                Some(ControllerEvent::AttemptStarted)
+            }
             TimerEvent::SolveStarted => {
                 self.started_by = Some(input.source);
-                None
+                match std::mem::replace(&mut self.attempt, Attempt::Announced) {
+                    Attempt::NotAnnounced => Some(ControllerEvent::AttemptStarted),
+                    Attempt::Announced => None,
+                }
             }
             TimerEvent::SolveFinished { raw_time, penalty } => {
-                self.last = Some(SolveResult::from_raw(raw_time, penalty));
-                Some(FinishedSolve {
+                self.attempt = Attempt::NotAnnounced;
+                self.last = Some(LastSolve {
+                    result: SolveResult::from_raw(raw_time, penalty),
+                    penalty,
+                });
+                Some(ControllerEvent::Finished(FinishedSolve {
                     raw_time,
                     penalty,
                     source: self.started_by.take().unwrap_or(input.source),
                     recorded_at: input.wall_clock,
-                })
+                }))
             }
             TimerEvent::Discarded => {
+                self.attempt = Attempt::NotAnnounced;
                 self.started_by = None;
                 self.last = None;
                 None
             }
-            TimerEvent::InspectionStarted => None,
         }
     }
 
@@ -206,10 +298,10 @@ impl TimerController {
         self.timer.view(now)
     }
 
-    /// The penalised result of the last finished solve, `None` before the
-    /// first one and after a discard.
+    /// The last finished solve with its penalty, `None` before the first one
+    /// and after a discard.
     #[must_use]
-    pub const fn last_result(&self) -> Option<SolveResult> {
+    pub const fn last_solve(&self) -> Option<LastSolve> {
         self.last
     }
 
@@ -257,6 +349,9 @@ pub struct TimerHandle {
     controller: Signal<TimerController>,
     /// The latest tick or input timestamp.
     now: Signal<MonotonicMillis>,
+    /// Whether a solve is in progress. A memo, so a reader is only woken when
+    /// it changes, not on every tick of `now`.
+    activity: Memo<TimerActivity>,
 }
 
 impl TimerHandle {
@@ -267,16 +362,18 @@ impl TimerHandle {
         self.controller.read().view(*self.now.read())
     }
 
-    /// The last finished solve's penalised result. Subscribes the caller.
+    /// The last finished solve. Subscribes the caller to the controller.
     #[must_use]
-    pub fn last_result(self) -> Option<SolveResult> {
-        self.controller.read().last_result()
+    pub fn last_solve(self) -> Option<LastSolve> {
+        self.controller.read().last_solve()
     }
 
-    /// Whether a solve is in progress. Subscribes the caller.
+    /// Whether a solve is in progress. Subscribes the caller to a memo that
+    /// changes only when the timer enters or leaves activity, not on every
+    /// tick, so a component that reads only this does not redraw per frame.
     #[must_use]
     pub fn activity(self) -> TimerActivity {
-        self.controller.read().activity(*self.now.read())
+        *self.activity.read()
     }
 
     /// Changes the timer's configuration; see [`TimerController::set_config`]
@@ -285,25 +382,54 @@ impl TimerHandle {
         let mut controller = self.controller;
         controller.write().set_config(config);
     }
+
+    /// Feeds an input as the shim would, without calling any callback, so a
+    /// test can drive the timer.
+    #[cfg(test)]
+    pub fn handle_input(self, input: RawTimerInput) -> Option<ControllerEvent> {
+        let (mut controller, mut now) = (self.controller, self.now);
+        advance(&mut now, input.at);
+        controller.write().handle(input)
+    }
+}
+
+/// Builds the [`TimerHandle`] over a controller and a clock, with its
+/// activity memo.
+fn use_timer_handle(
+    controller: Signal<TimerController>,
+    now: Signal<MonotonicMillis>,
+) -> TimerHandle {
+    let activity = use_memo(move || controller.read().activity(*now.read()));
+    TimerHandle {
+        controller,
+        now,
+        activity,
+    }
 }
 
 /// Creates the timer controller, feeds it the keyboard and touch input, ticks
 /// it while it is active, and provides the [`TimerHandle`] through context.
 ///
-/// `on_finish` is called once per finished solve, in order.
-pub fn use_timer_controller(on_finish: Callback<FinishedSolve>) -> TimerHandle {
+/// `on_start` is called once per attempt when it begins, and `on_finish` once
+/// per finished solve, both in order.
+pub fn use_timer_controller(
+    on_start: Callback<()>,
+    on_finish: Callback<FinishedSolve>,
+) -> TimerHandle {
     let controller = use_signal(|| TimerController::new(TimerConfig::default()));
     let now = use_signal(|| MonotonicMillis::new(0));
-    let handle = TimerHandle { controller, now };
+    let handle = use_timer_handle(controller, now);
 
     let on_input = use_callback(move |input: RawTimerInput| {
         let (mut controller, mut now) = (controller, now);
         advance(&mut now, input.at);
         // The write guard is a temporary of this statement, so it is released
-        // before `on_finish` runs.
-        let finished = controller.write().handle(input);
-        if let Some(finished) = finished {
-            on_finish.call(finished);
+        // before a callback runs.
+        let event = controller.write().handle(input);
+        match event {
+            Some(ControllerEvent::AttemptStarted) => on_start.call(()),
+            Some(ControllerEvent::Finished(finished)) => on_finish.call(finished),
+            None => {}
         }
     });
     use_timer_input(on_input);
@@ -311,6 +437,31 @@ pub fn use_timer_controller(on_finish: Callback<FinishedSolve>) -> TimerHandle {
 
     use_context_provider(|| handle);
     handle
+}
+
+/// How many frame readings in a row may fail before the ticks give up.
+///
+/// One failure can be a hiccup in the webview, so it is retried; a document
+/// that is missing altogether, as in a headless test, fails every time, and
+/// this stops the loop after a few attempts instead of spinning.
+const MAX_CONSECUTIVE_FRAME_FAILURES: u32 = 3;
+
+/// What the frame ticks do after a failed reading.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FrameTicks {
+    /// Try the next frame.
+    Retry,
+    /// Stop ticking.
+    GiveUp,
+}
+
+/// Whether to go on after `consecutive` failed frame readings in a row.
+const fn after_frame_failure(consecutive: u32) -> FrameTicks {
+    if consecutive >= MAX_CONSECUTIVE_FRAME_FAILURES {
+        FrameTicks::GiveUp
+    } else {
+        FrameTicks::Retry
+    }
 }
 
 /// Keeps `handle`'s clock moving, one animation frame at a time, for as long
@@ -323,8 +474,10 @@ pub fn use_timer_controller(on_finish: Callback<FinishedSolve>) -> TimerHandle {
 /// new one. Entering [`Ticking::AtRest`] therefore stops the loop at once, and
 /// two loops can never run together.
 ///
-/// Without a document, such as a headless test, the frame script fails: the
-/// loop logs once and ends rather than spinning.
+/// A failed reading is logged and retried; after
+/// [`MAX_CONSECUTIVE_FRAME_FAILURES`] in a row the loop ends rather than
+/// spinning, which is what happens without a document, such as a headless
+/// test.
 fn use_frame_ticks(handle: TimerHandle) {
     let ticking: Memo<Ticking> =
         use_memo(move || handle.controller.read().ticking(*handle.now.read()));
@@ -336,12 +489,19 @@ fn use_frame_ticks(handle: TimerHandle) {
             return;
         }
         let mut now = handle.now;
+        let mut failures = 0_u32;
         while *ticking.peek() == Ticking::EveryFrame {
             match document::eval(FRAME_SCRIPT).join::<u64>().await {
-                Ok(reading) => advance(&mut now, MonotonicMillis::new(reading)),
+                Ok(reading) => {
+                    failures = 0;
+                    advance(&mut now, MonotonicMillis::new(reading));
+                }
                 Err(error) => {
-                    warn!("timer frame ticks are unavailable: {error}");
-                    break;
+                    failures = failures.saturating_add(1);
+                    warn!("timer frame reading failed ({failures} in a row): {error}");
+                    if after_frame_failure(failures) == FrameTicks::GiveUp {
+                        break;
+                    }
                 }
             }
         }
@@ -405,7 +565,16 @@ mod tests {
     /// `start`.
     fn start_solve(controller: &mut TimerController, source: TimingSource, start: u64) {
         assert_eq!(controller.handle(press(source, start - THRESHOLD_MS)), None);
-        assert_eq!(controller.handle(release(source, start)), None);
+        assert_eq!(
+            controller.handle(release(source, start)),
+            Some(ControllerEvent::AttemptStarted),
+            "a solve with no inspection starts its attempt at the release"
+        );
+    }
+
+    /// The result of the last finished solve.
+    fn last_result(controller: &TimerController) -> Option<SolveResult> {
+        controller.last_solve().map(|last| last.result)
     }
 
     fn raw(millis: u32) -> RawTime {
@@ -418,6 +587,7 @@ mod tests {
         start_solve(&mut controller, TimingSource::Keyboard, 5_000);
         let finished = controller
             .handle(press(TimingSource::Keyboard, 15_250))
+            .and_then(ControllerEvent::finished)
             .expect("the stop press finishes the solve");
         assert_eq!(finished.raw_time, raw(10_250));
         assert_eq!(finished.penalty, Penalty::None);
@@ -429,6 +599,7 @@ mod tests {
         start_solve(&mut controller, TimingSource::Keyboard, 5_000);
         let finished = controller
             .handle(press(TimingSource::Keyboard, 15_250))
+            .and_then(ControllerEvent::finished)
             .unwrap();
         assert_eq!(finished.recorded_at, UtcMillis::from_millis(1_015_250));
     }
@@ -439,6 +610,7 @@ mod tests {
         start_solve(&mut controller, TimingSource::Keyboard, 5_000);
         let finished = controller
             .handle(press(TimingSource::Touch, 15_250))
+            .and_then(ControllerEvent::finished)
             .unwrap();
         assert_eq!(finished.source, TimingSource::Keyboard);
 
@@ -450,6 +622,7 @@ mod tests {
         start_solve(&mut controller, TimingSource::Touch, 20_000);
         let finished = controller
             .handle(press(TimingSource::Keyboard, 21_000))
+            .and_then(ControllerEvent::finished)
             .unwrap();
         assert_eq!(finished.source, TimingSource::Touch);
     }
@@ -457,11 +630,11 @@ mod tests {
     #[test]
     fn the_last_result_is_the_penalised_result_of_the_finished_solve() {
         let mut controller = controller();
-        assert_eq!(controller.last_result(), None);
+        assert_eq!(last_result(&controller), None);
         start_solve(&mut controller, TimingSource::Keyboard, 5_000);
         let _ = controller.handle(press(TimingSource::Keyboard, 15_250));
         assert_eq!(
-            controller.last_result(),
+            last_result(&controller),
             Some(SolveResult::Time(raw(10_250).as_solve_time()))
         );
     }
@@ -474,7 +647,7 @@ mod tests {
         let _ = controller.handle(press(TimingSource::Keyboard, 900));
         assert_eq!(
             controller.handle(release(TimingSource::Keyboard, 1_000)),
-            None
+            Some(ControllerEvent::AttemptStarted)
         );
         // Inspection started at 1 000; the solve starts at 16 300, 15.3 s in.
         let _ = controller.handle(press(TimingSource::Keyboard, 16_000));
@@ -484,11 +657,12 @@ mod tests {
         );
         let finished = controller
             .handle(press(TimingSource::Keyboard, 26_300))
+            .and_then(ControllerEvent::finished)
             .unwrap();
         assert_eq!(finished.raw_time, raw(10_000));
         assert_eq!(finished.penalty, Penalty::PlusTwo);
         assert_eq!(
-            controller.last_result(),
+            last_result(&controller),
             Some(SolveResult::Time(raw(12_000).as_solve_time()))
         );
     }
@@ -505,10 +679,11 @@ mod tests {
         let _ = controller.handle(release(TimingSource::Keyboard, 18_800));
         let finished = controller
             .handle(press(TimingSource::Keyboard, 28_800))
+            .and_then(ControllerEvent::finished)
             .unwrap();
         assert_eq!(finished.raw_time, raw(10_000));
         assert_eq!(finished.penalty, Penalty::Dnf);
-        assert_eq!(controller.last_result(), Some(SolveResult::Dnf));
+        assert_eq!(last_result(&controller), Some(SolveResult::Dnf));
     }
 
     #[test]
@@ -516,7 +691,7 @@ mod tests {
         let mut controller = controller();
         start_solve(&mut controller, TimingSource::Keyboard, 5_000);
         let _ = controller.handle(press(TimingSource::Keyboard, 6_000));
-        assert!(controller.last_result().is_some());
+        assert!(last_result(&controller).is_some());
         assert_eq!(
             controller.handle(release(TimingSource::Keyboard, 6_100)),
             None
@@ -524,7 +699,7 @@ mod tests {
 
         start_solve(&mut controller, TimingSource::Keyboard, 10_000);
         assert_eq!(controller.handle(cancel(11_000)), None);
-        assert_eq!(controller.last_result(), None);
+        assert_eq!(last_result(&controller), None);
         assert_eq!(
             controller.view(at(11_000)).phase,
             TimerPhase::Idle,
@@ -540,6 +715,7 @@ mod tests {
         start_solve(&mut controller, TimingSource::Keyboard, 10_000);
         let finished = controller
             .handle(press(TimingSource::Touch, 11_000))
+            .and_then(ControllerEvent::finished)
             .unwrap();
         assert_eq!(finished.source, TimingSource::Keyboard);
     }
@@ -556,7 +732,7 @@ mod tests {
             None
         );
         assert_eq!(controller.view(at(2_000)).phase, TimerPhase::Idle);
-        assert_eq!(controller.last_result(), None);
+        assert_eq!(last_result(&controller), None);
     }
 
     /// The phases at which ticking and activity are decided, each reached by
@@ -653,7 +829,7 @@ mod tests {
         );
         assert_eq!(
             controller.handle(release(TimingSource::Keyboard, 1_100)),
-            None
+            Some(ControllerEvent::AttemptStarted)
         );
         assert_eq!(controller.view(at(2_000)).phase, TimerPhase::Inspecting);
     }
@@ -671,11 +847,12 @@ mod tests {
         let mut controller = controller();
         start_solve(&mut controller, TimingSource::Keyboard, 5_000);
         let _ = controller.handle(press(TimingSource::Keyboard, 6_000));
-        let shown = controller.last_result();
+        let _ = controller.handle(release(TimingSource::Keyboard, 6_100));
+        let shown = last_result(&controller);
         assert!(shown.is_some());
-        // The timer is stopped, which is at rest.
+        // The stop press has been released, so the timer is at rest.
         controller.set_config(wca());
-        assert_eq!(controller.last_result(), shown);
+        assert_eq!(last_result(&controller), shown);
         assert_eq!(controller.view(at(7_000)).phase, TimerPhase::Idle);
     }
 
@@ -704,6 +881,7 @@ mod tests {
 
         let finished = controller
             .handle(press(TimingSource::Keyboard, 15_250))
+            .and_then(ControllerEvent::finished)
             .expect("the stop press finishes the solve");
         assert_eq!(finished.raw_time, raw(10_250));
         assert_eq!(finished.penalty, Penalty::None, "no inspection ran");
@@ -784,6 +962,234 @@ mod tests {
         );
     }
 
+    /// The events an attempt reports, from a press at `first` onwards.
+    fn events(controller: &mut TimerController, inputs: &[RawTimerInput]) -> Vec<ControllerEvent> {
+        inputs
+            .iter()
+            .filter_map(|input| controller.handle(*input))
+            .collect()
+    }
+
+    fn attempt_started(events: &[ControllerEvent]) -> usize {
+        events
+            .iter()
+            .filter(|event| **event == ControllerEvent::AttemptStarted)
+            .count()
+    }
+
+    #[test]
+    fn an_attempt_without_inspection_starts_once_at_the_release_that_starts_the_solve() {
+        let mut controller = controller();
+        let key = TimingSource::Keyboard;
+        let seen = events(
+            &mut controller,
+            &[
+                press(key, 1_000),
+                release(key, 1_300),
+                press(key, 6_000),
+                release(key, 6_100),
+            ],
+        );
+        assert_eq!(attempt_started(&seen), 1);
+        assert!(matches!(
+            seen.first(),
+            Some(ControllerEvent::AttemptStarted)
+        ));
+        assert!(matches!(seen.get(1), Some(ControllerEvent::Finished(_))));
+        assert_eq!(seen.len(), 2);
+    }
+
+    #[test]
+    fn an_attempt_with_inspection_starts_once_at_the_inspection_not_again_at_the_solve() {
+        let mut controller = wca_controller();
+        let key = TimingSource::Keyboard;
+        let seen = events(
+            &mut controller,
+            &[
+                press(key, 900),
+                release(key, 1_000),
+                press(key, 5_000),
+                release(key, 5_300),
+                press(key, 15_000),
+                release(key, 15_100),
+            ],
+        );
+        assert_eq!(attempt_started(&seen), 1, "{seen:?}");
+        assert!(matches!(
+            seen.first(),
+            Some(ControllerEvent::AttemptStarted)
+        ));
+        assert!(matches!(seen.last(), Some(ControllerEvent::Finished(_))));
+    }
+
+    #[test]
+    fn each_attempt_starts_once_including_a_later_one() {
+        for mut controller in [controller(), wca_controller()] {
+            let key = TimingSource::Keyboard;
+            let inspecting = controller.config.inspection == InspectionMode::Wca;
+            let mut inputs = Vec::new();
+            for base in [1_000_u64, 100_000] {
+                if inspecting {
+                    inputs.extend([
+                        press(key, base),
+                        release(key, base + 100),
+                        press(key, base + 1_000),
+                        release(key, base + 1_300),
+                    ]);
+                } else {
+                    inputs.extend([press(key, base), release(key, base + 300)]);
+                }
+                inputs.extend([press(key, base + 9_000), release(key, base + 9_100)]);
+            }
+            let seen = events(&mut controller, &inputs);
+            assert_eq!(attempt_started(&seen), 2, "{seen:?}");
+        }
+    }
+
+    #[test]
+    fn a_cancelled_attempt_is_followed_by_a_new_one_that_starts_again() {
+        let mut controller = wca_controller();
+        let key = TimingSource::Keyboard;
+        let seen = events(
+            &mut controller,
+            &[
+                press(key, 900),
+                release(key, 1_000),
+                cancel(3_000),
+                press(key, 4_000),
+                release(key, 4_100),
+            ],
+        );
+        assert_eq!(attempt_started(&seen), 2, "{seen:?}");
+    }
+
+    #[test]
+    fn a_hold_released_too_early_starts_no_attempt() {
+        let mut controller = controller();
+        let key = TimingSource::Keyboard;
+        let seen = events(&mut controller, &[press(key, 1_000), release(key, 1_100)]);
+        assert_eq!(seen, Vec::<ControllerEvent>::new());
+    }
+
+    #[test]
+    fn the_last_solve_keeps_the_penalty_beside_the_result() {
+        let mut controller = wca_controller();
+        let key = TimingSource::Keyboard;
+        // A start 15.3 s into inspection takes a +2, 17.8 s a DNF.
+        for (start_offset, penalty) in [(15_300, Penalty::PlusTwo), (17_800, Penalty::Dnf)] {
+            let base = 100_000;
+            let _ = events(
+                &mut controller,
+                &[
+                    press(key, base - 900),
+                    release(key, base),
+                    press(key, base + start_offset - 300),
+                    release(key, base + start_offset),
+                    press(key, base + start_offset + 10_000),
+                    release(key, base + start_offset + 10_100),
+                ],
+            );
+            let last = controller.last_solve().expect("a solve finished");
+            assert_eq!(last.penalty, penalty);
+            assert_eq!(
+                last.result,
+                SolveResult::from_raw(raw(10_000), penalty),
+                "{penalty:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_discard_clears_the_last_penalty_with_the_result() {
+        let mut controller = controller();
+        start_solve(&mut controller, TimingSource::Keyboard, 5_000);
+        let _ = controller.handle(press(TimingSource::Keyboard, 6_000));
+        assert!(controller.last_solve().is_some());
+        let _ = controller.handle(release(TimingSource::Keyboard, 6_100));
+        start_solve(&mut controller, TimingSource::Keyboard, 10_000);
+        let _ = controller.handle(cancel(11_000));
+        assert_eq!(controller.last_solve(), None);
+    }
+
+    #[test]
+    fn an_unchanged_config_is_a_no_op_and_drops_a_waiting_change() {
+        let mut controller = controller();
+        start_solve(&mut controller, TimingSource::Keyboard, 5_000);
+        controller.set_config(wca());
+        // Back to the config in force: the waiting change is dropped.
+        controller.set_config(TimerConfig::default());
+        let _ = controller.handle(press(TimingSource::Keyboard, 6_000));
+        let _ = controller.handle(release(TimingSource::Keyboard, 6_100));
+        // Inspection is still off: a press holds straight away.
+        let _ = controller.handle(press(TimingSource::Keyboard, 7_000));
+        assert_eq!(controller.view(at(7_100)).phase, TimerPhase::Holding);
+    }
+
+    #[test]
+    fn an_unchanged_config_leaves_nothing_waiting_and_a_changed_one_waits_while_busy() {
+        let mut controller = controller();
+        start_solve(&mut controller, TimingSource::Keyboard, 5_000);
+        controller.set_config(TimerConfig::default());
+        assert_eq!(controller.pending, None, "the config in force is no change");
+        controller.set_config(wca());
+        assert_eq!(controller.pending, Some(wca()), "a real change waits");
+        controller.set_config(TimerConfig::default());
+        assert_eq!(
+            controller.pending, None,
+            "going back drops the waiting change"
+        );
+    }
+
+    #[test]
+    fn an_unchanged_config_keeps_a_press_that_is_waiting_for_its_release() {
+        let mut controller = wca_controller();
+        let key = TimingSource::Keyboard;
+        // With inspection on, this press is held in idle until its release.
+        let _ = controller.handle(press(key, 900));
+        controller.set_config(wca());
+        let started = controller.handle(release(key, 1_000));
+        assert_eq!(started, Some(ControllerEvent::AttemptStarted));
+        assert_eq!(controller.view(at(2_000)).phase, TimerPhase::Inspecting);
+    }
+
+    #[test]
+    fn a_change_between_the_inspection_press_and_its_release_still_starts_inspection() {
+        let mut controller = wca_controller();
+        let key = TimingSource::Keyboard;
+        let _ = controller.handle(press(key, 900));
+        // A different config arrives while the key is down.
+        controller.set_config(TimerConfig::default());
+        assert_eq!(
+            controller.handle(release(key, 1_000)),
+            Some(ControllerEvent::AttemptStarted),
+            "the release still starts inspection"
+        );
+        assert_eq!(controller.view(at(2_000)).phase, TimerPhase::Inspecting);
+        // The change applies once the attempt is over.
+        let _ = controller.handle(cancel(3_000));
+        let _ = controller.handle(press(key, 4_000));
+        assert_eq!(controller.view(at(4_100)).phase, TimerPhase::Holding);
+    }
+
+    #[test]
+    fn a_change_while_stopped_waits_for_the_stop_press_to_be_released() {
+        let mut controller = controller();
+        start_solve(&mut controller, TimingSource::Keyboard, 5_000);
+        let _ = controller.handle(press(TimingSource::Keyboard, 6_000));
+        controller.set_config(wca());
+        assert_eq!(
+            controller.view(at(6_100)).phase,
+            TimerPhase::Stopped,
+            "the stopped display stays while the key is still down"
+        );
+        let _ = controller.handle(release(TimingSource::Keyboard, 6_200));
+        assert_eq!(controller.view(at(6_300)).phase, TimerPhase::Idle);
+        // Inspection is on now.
+        let _ = controller.handle(press(TimingSource::Keyboard, 7_000));
+        let _ = controller.handle(release(TimingSource::Keyboard, 7_100));
+        assert_eq!(controller.view(at(7_200)).phase, TimerPhase::Inspecting);
+    }
+
     #[test]
     fn build_solve_copies_every_field() {
         let finished = FinishedSolve {
@@ -860,7 +1266,7 @@ mod tests {
             controller
         });
         let now = use_signal(|| at(6_000));
-        let handle = TimerHandle { controller, now };
+        let handle = use_timer_handle(controller, now);
         use_context::<HandleProbe>().0.set(Some(handle));
         use_frame_ticks(handle);
         rsx! {}
@@ -895,10 +1301,76 @@ mod tests {
     /// A root component that runs the whole controller hook.
     #[component]
     fn ControllerHarness() -> Element {
+        let on_start = use_callback(|()| {});
         let on_finish = use_callback(|_: FinishedSolve| {});
-        let handle = use_timer_controller(on_finish);
+        let handle = use_timer_controller(on_start, on_finish);
         use_context::<HandleProbe>().0.set(Some(handle));
         rsx! {}
+    }
+
+    /// How many times [`ActivityHarness`] has rendered.
+    #[derive(Clone, Default)]
+    struct RenderCount(Rc<Cell<usize>>);
+
+    /// A root component that reads only the activity, as the layout and the
+    /// scramble bar do, and counts its renders.
+    #[component]
+    fn ActivityHarness() -> Element {
+        let on_start = use_callback(|()| {});
+        let on_finish = use_callback(|_: FinishedSolve| {});
+        let handle = use_timer_controller(on_start, on_finish);
+        use_context::<HandleProbe>().0.set(Some(handle));
+        let renders = use_context::<RenderCount>().0;
+        renders.set(renders.get() + 1);
+        let _activity = handle.activity();
+        rsx! {}
+    }
+
+    #[test]
+    fn a_reader_of_the_activity_is_not_redrawn_by_ticks() {
+        let probe = HandleProbe::default();
+        let renders = RenderCount::default();
+        let mut dom = VirtualDom::new(ActivityHarness)
+            .with_root_context(probe.clone())
+            .with_root_context(renders.clone());
+        dom.rebuild_in_place();
+        settle(&mut dom);
+        let handle = probe.0.get().expect("the harness stores its handle");
+
+        // Holding is activity: the reader is woken once for the change.
+        dom.in_runtime(|| {
+            let _ = handle.handle_input(press(TimingSource::Keyboard, 1_000));
+        });
+        settle(&mut dom);
+        assert_eq!(dom.in_runtime(|| handle.activity()), TimerActivity::Active);
+        let after_the_change = renders.0.get();
+
+        // Sixty frames go by with the timer active: the clock moves, the
+        // activity does not, and the reader is not drawn again.
+        for frame in 1..=60 {
+            dom.in_runtime(|| {
+                let mut now = handle.now;
+                advance(&mut now, at(1_000 + frame * 16));
+            });
+            dom.render_immediate_to_vec();
+        }
+        assert_eq!(renders.0.get(), after_the_change);
+        assert_eq!(dom.in_runtime(|| handle.activity()), TimerActivity::Active);
+    }
+
+    #[test]
+    fn one_frame_failure_is_retried_and_three_in_a_row_end_the_ticks() {
+        assert_eq!(after_frame_failure(1), FrameTicks::Retry);
+        assert_eq!(after_frame_failure(2), FrameTicks::Retry);
+        assert_eq!(
+            after_frame_failure(MAX_CONSECUTIVE_FRAME_FAILURES),
+            FrameTicks::GiveUp
+        );
+        assert_eq!(
+            after_frame_failure(MAX_CONSECUTIVE_FRAME_FAILURES + 1),
+            FrameTicks::GiveUp
+        );
+        assert_eq!(MAX_CONSECUTIVE_FRAME_FAILURES, 3);
     }
 
     #[test]
@@ -912,7 +1384,7 @@ mod tests {
         dom.in_runtime(|| {
             assert_eq!(handle.view().phase, TimerPhase::Idle);
             assert_eq!(handle.activity(), TimerActivity::AtRest);
-            assert_eq!(handle.last_result(), None);
+            assert_eq!(handle.last_solve(), None);
         });
     }
 }
