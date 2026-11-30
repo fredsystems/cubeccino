@@ -464,8 +464,8 @@ const MAX_CONSECUTIVE_FRAME_FAILURES: u32 = 3;
 /// of the attempt's own script, so it passes whether or not the attempt works.
 const SLOW_FRAME_RETRY_MS: u32 = 250;
 
-/// How many failures in a row end the ticks even though each could be a
-/// hiccup.
+/// How many communication failures in a row end the ticks even though each
+/// could be a hiccup.
 ///
 /// A broken evaluator can fail at once, every time, and a retry loop that
 /// never waits would then keep the page from drawing. This is far beyond a
@@ -480,21 +480,39 @@ enum FailureKind {
     /// There is no evaluator to ask: no document at all, whose evaluator is
     /// never usable, or an evaluation that has already finished.
     NoEvaluator,
-    /// A failure that may pass: a problem communicating with the page, say.
+    /// A failure that may pass: a problem communicating with the page.
     Transient,
+    /// A failure that the fixed frame script would meet every time, so
+    /// retrying cannot help: the script is not valid JavaScript, or its result
+    /// cannot be read as a number.
+    Permanent,
 }
 
 /// Classifies a failed frame reading.
 ///
-/// A missing document gives [`EvalError::Finished`], not
-/// [`EvalError::Unsupported`], even though its evaluator reports the latter:
-/// `NoOpDocument::eval` drops the box that holds its evaluator before it
-/// returns, so `Eval::join` finds it gone (`dioxus-document-0.7.10/src/
-/// document.rs` and `eval.rs`). Both are treated as no evaluator.
+/// Every [`EvalError`] of dioxus-document 0.7.10 is accounted for:
+///
+/// - `Unsupported` and `Finished` mean there is no evaluator. A missing
+///   document gives `Finished`, not `Unsupported`, even though its evaluator
+///   reports the latter: `NoOpDocument::eval` drops the box that holds its
+///   evaluator before it returns, so `Eval::join` finds it gone
+///   (`dioxus-document-0.7.10/src/document.rs` and `eval.rs`).
+/// - `InvalidJs` and `Serialization` are permanent: the script is a fixed
+///   string and its reply a plain number, so what failed once fails every
+///   time.
+/// - `Communication` is the one that may pass.
+///
+/// The enum is `#[non_exhaustive]`, so the compiler requires a wildcard arm,
+/// and clippy rejects a separate arm with the same result. The wildcard
+/// therefore carries `InvalidJs` and `Serialization` together with any variant
+/// a later version adds, and a test pins both known ones: a failure not known
+/// to pass is not retried.
 const fn failure_kind(error: &EvalError) -> FailureKind {
     match error {
         EvalError::Unsupported | EvalError::Finished => FailureKind::NoEvaluator,
-        _ => FailureKind::Transient,
+        EvalError::Communication(_) => FailureKind::Transient,
+        // `InvalidJs` and `Serialization`, and any variant added later.
+        _ => FailureKind::Permanent,
     }
 }
 
@@ -513,7 +531,7 @@ enum FrameTicks {
 /// the given `kind`.
 const fn after_frame_failure(consecutive: u32, kind: FailureKind) -> FrameTicks {
     match kind {
-        FailureKind::NoEvaluator => FrameTicks::GiveUp,
+        FailureKind::NoEvaluator | FailureKind::Permanent => FrameTicks::GiveUp,
         FailureKind::Transient if consecutive >= GIVE_UP_AFTER_FAILURES => FrameTicks::GiveUp,
         FailureKind::Transient if consecutive >= MAX_CONSECUTIVE_FRAME_FAILURES => {
             FrameTicks::RetrySlowly
@@ -1473,14 +1491,31 @@ mod tests {
     }
 
     #[test]
-    fn other_failures_are_transient() {
+    fn only_a_communication_failure_is_transient() {
+        assert_eq!(
+            failure_kind(&EvalError::Communication("lost".to_owned())),
+            FailureKind::Transient
+        );
+    }
+
+    #[test]
+    fn a_script_that_cannot_run_or_be_read_is_a_permanent_failure() {
         let bad_number = serde_json::from_str::<u64>("\"x\"").unwrap_err();
         for error in [
-            EvalError::Communication("lost".to_owned()),
             EvalError::InvalidJs("oops".to_owned()),
             EvalError::Serialization(bad_number),
         ] {
-            assert_eq!(failure_kind(&error), FailureKind::Transient, "{error}");
+            assert_eq!(failure_kind(&error), FailureKind::Permanent, "{error}");
+        }
+    }
+
+    #[test]
+    fn a_permanent_failure_ends_the_ticks_at_the_first_failure() {
+        for consecutive in [1, 2, 50] {
+            assert_eq!(
+                after_frame_failure(consecutive, FailureKind::Permanent),
+                FrameTicks::GiveUp
+            );
         }
     }
 

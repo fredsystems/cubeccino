@@ -20,7 +20,9 @@ use dioxus::logger::tracing::warn;
 use dioxus::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use crate::storage::{LoadOutcome, LocalStore, SaveStatus, StorageBackend, save_in_background};
+use crate::storage::{
+    LoadOutcome, LocalStore, SaveStatus, StorageBackend, clear_stale_failure, save_in_background,
+};
 use crate::timer::controller::TimerHandle;
 
 /// The name the settings are saved under (`cubeccino.v1.settings`).
@@ -327,6 +329,10 @@ pub fn use_persisted_settings<B: StorageBackend + Clone + 'static>() -> Signal<S
                 pending_settings(settings, restore),
                 confirmed_settings(restore),
             );
+        } else {
+            // The settings are back to what storage holds, so a failed write
+            // that was waiting to be retried no longer matters.
+            clear_stale_failure(status);
         }
     });
     settings
@@ -868,6 +874,42 @@ mod tests {
         assert_eq!(memory.writes.attempts(), 3);
         assert_eq!(save_status(&dom, save), SaveStatus::Saved);
         assert_eq!(stored_precision(&memory), Some(Precision::Thousandths));
+    }
+
+    #[test]
+    fn an_unsaved_notice_goes_when_the_settings_return_to_the_baseline() {
+        let memory = Memory::new();
+        let (mut dom, settings, save) = start_with_save(&memory);
+        settle(&mut dom);
+        memory.writes.set_mode(WriteMode::Fail);
+        dom.in_runtime(|| change_settings(settings, |s| s.precision = Precision::Thousandths));
+        settle(&mut dom);
+        assert_eq!(
+            save_status(&dom, save),
+            SaveStatus::Unsaved(SaveFailure::Storage)
+        );
+
+        // Back to the defaults, which is what storage holds: nothing.
+        dom.in_runtime(|| change_settings(settings, |s| s.precision = Precision::Hundredths));
+        settle(&mut dom);
+        assert_eq!(save_status(&dom, save), SaveStatus::Saved);
+        assert_eq!(memory.writes.attempts(), 1, "clearing it writes nothing");
+    }
+
+    #[test]
+    fn a_settings_failure_stays_while_the_settings_still_differ_from_storage() {
+        let memory = Memory::new();
+        let (mut dom, settings, save) = start_with_save(&memory);
+        settle(&mut dom);
+        memory.writes.set_mode(WriteMode::Fail);
+        dom.in_runtime(|| change_settings(settings, |s| s.precision = Precision::Thousandths));
+        settle(&mut dom);
+        dom.in_runtime(|| change_settings(settings, |s| s.timer.inspection = InspectionMode::Wca));
+        settle(&mut dom);
+        assert_eq!(
+            save_status(&dom, save),
+            SaveStatus::Unsaved(SaveFailure::Storage)
+        );
     }
 
     #[test]

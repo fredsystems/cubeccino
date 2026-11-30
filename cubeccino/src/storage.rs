@@ -67,10 +67,17 @@ pub trait StorageBackend {
     async fn set(&self, key: &str, value: String) -> Result<(), StorageError>;
 
     /// Writes `value` under `key` only if the text stored there is `expected`
-    /// (`None` for no value), as one step that nothing can interleave with.
+    /// (`None` for no value).
     ///
-    /// Several tabs share one `localStorage`; this is how one that holds a
-    /// stale copy finds out, instead of overwriting what another wrote.
+    /// The check and the write are one step within this tab. Across tabs they
+    /// are not atomic: `localStorage` has no lock between tabs (the HTML
+    /// specification dropped its storage mutex, and Chromium caches each
+    /// renderer's storage area), so a write by another tab can still land
+    /// between this tab's check and its write, or not have reached this tab's
+    /// process yet. What the check does is narrow the window in which a stale
+    /// copy overwrites another tab's write to the time a write takes to reach
+    /// the other tab's process; the `storage` event, which makes the log
+    /// read-only, covers the rest.
     async fn compare_and_set(
         &self,
         key: &str,
@@ -115,8 +122,11 @@ const WRITTEN_REPLY: &str = "written";
 /// Builds the script that stores `value` under `key` only if `key` holds
 /// `expected` now.
 ///
-/// The read, the comparison and the write are one synchronous script, so no
-/// other tab's write can fall between them. No stored value is `null` in
+/// The read, the comparison and the write are one synchronous script, so
+/// nothing in this tab can fall between them. Another tab can: `localStorage`
+/// is not atomic across tabs, and the check narrows the window for losing
+/// that race to the time a write takes to reach the other tab's process (see
+/// [`StorageBackend::compare_and_set`]). No stored value is `null` in
 /// JavaScript, which is what `expected: None` is compared with. It returns
 /// [`CHANGED_REPLY`] or [`WRITTEN_REPLY`] and nothing else; an exception from
 /// `setItem` fails the evaluation.
@@ -304,8 +314,11 @@ pub const RETRY_SAVE_LABEL: &str = "Retry saving";
 /// Where saving a value to storage stands.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SaveStatus {
-    /// Storage holds what the app last asked it to hold, or nothing needs
-    /// saving.
+    /// No write is in flight and none has failed: storage holds what the app
+    /// last asked it to hold, or nothing needs saving. It is also what a log
+    /// that stopped saving is left at, for a reason of its own: whatever
+    /// governs from then on, such as a read-only phase, says why nothing more
+    /// is written.
     Saved,
     /// A write is in flight. Changes made meanwhile are saved after it, in
     /// order.
@@ -347,6 +360,33 @@ pub const fn save_request(status: SaveStatus) -> SaveRequest {
     match status {
         SaveStatus::Saving => SaveRequest::Coalesce,
         SaveStatus::Saved | SaveStatus::Unsaved(_) => SaveRequest::Begin,
+    }
+}
+
+/// The status when a look at what to save finds nothing to save.
+///
+/// A failure is cleared: the change that could not be written has since been
+/// undone, so storage already holds what the app holds and a notice about it
+/// would be stale. A write in flight is left alone, as its loop settles the
+/// status itself.
+#[must_use]
+pub const fn status_when_nothing_to_save(status: SaveStatus) -> SaveStatus {
+    match status {
+        SaveStatus::Unsaved(_) => SaveStatus::Saved,
+        SaveStatus::Saved | SaveStatus::Saving => status,
+    }
+}
+
+/// Applies [`status_when_nothing_to_save`] to `status`, writing only if it
+/// differs.
+///
+/// The status is read with `peek`, so an effect that calls this does not
+/// subscribe to it: a write to the status would otherwise rerun the effect.
+pub fn clear_stale_failure(mut status: Signal<SaveStatus>) {
+    let now = *status.peek();
+    let next = status_when_nothing_to_save(now);
+    if next != now {
+        status.set(next);
     }
 }
 
@@ -1180,6 +1220,25 @@ mod tests {
         assert_eq!(
             SaveStatus::Unsaved(SaveFailure::Storage).failure(),
             Some(SaveFailure::Storage)
+        );
+    }
+
+    #[test]
+    fn a_failure_is_cleared_when_there_is_nothing_left_to_save_and_nothing_else_is() {
+        let failed = SaveStatus::Unsaved(SaveFailure::Storage);
+        assert_eq!(status_when_nothing_to_save(failed), SaveStatus::Saved);
+        assert_eq!(
+            status_when_nothing_to_save(SaveStatus::Unsaved(SaveFailure::Encoding)),
+            SaveStatus::Saved
+        );
+        assert_eq!(
+            status_when_nothing_to_save(SaveStatus::Saving),
+            SaveStatus::Saving,
+            "a write in flight settles its own status"
+        );
+        assert_eq!(
+            status_when_nothing_to_save(SaveStatus::Saved),
+            SaveStatus::Saved
         );
     }
 }

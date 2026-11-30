@@ -2026,8 +2026,15 @@ format times itself.
   realistic v0.1 user reaches 17 000 solves before then.
 - Partly fixed in Task 7 (7.C10): a failed write is reported, the solves
   stay unsaved in memory with a visible notice and a one-shot "Retry
-  saving", and the baseline does not advance. Still open for Task 16: the
-  quota itself, since the whole log is rewritten on every change.
+  saving", and the baseline does not advance. Still open for Task 16:
+  - the quota itself, since the whole log is rewritten on every change;
+  - P2: the compare-and-write embeds the whole stored text next to the new
+    text, so each save sends the log through `eval` twice. Measured at
+    10 001 solves: a 2.98 MB log gives a 6.6 MB script, and about 9.8 ms to
+    build it in release. A revision key beside the log would compare a short
+    token instead;
+  - P8: a write whose eval never settles leaves the status at `Saving` with
+    no notice. A write timeout would cover it.
 
 ##### 7.C5 — Components with props trip `clippy::empty_enums`
 
@@ -2161,18 +2168,33 @@ format times itself.
     in flight.
   - 4734571887: the solve log saves with `compare_and_set` in one
     synchronous script (read, compare with this tab's exact baseline text,
-    then write or report "changed"). A changed store switches the tab to
+    then write or report "changed"). That step is atomic within this tab.
+    Across tabs `localStorage` has no lock, so it narrows the overwrite
+    window to the time a write takes to reach the other tab's process, and
+    the `storage` event covers the rest. A changed store switches the tab to
     `ReadOnly(ChangedElsewhere)` and keeps its solves in memory. Two headless
     tabs over one backend show the stale tab cannot overwrite the other's
     save.
   - 4734571874: a `storage` event during the first read marks it stale. It
-    is discarded and read again, and only a quiet read is merged with the
-    pending in-memory solves. Three stale reads in a row end in
+    is discarded and read again before saves are enabled, and the pending
+    in-memory solves are kept. A stale read never becomes a write: an event
+    that reaches Rust only after the read's reply makes the log read-only,
+    and the compare-and-write refuses the stale baseline anyway. Three stale reads in a row end in
     `ReadOnly(ChangedElsewhere)`.
+- Review of these fixes (P1–P8):
+  - P1 and P6: the docs state the real guarantees (atomic within a tab; a
+    stale read never becomes a write), and a test covers an event that
+    arrives after the read.
+  - P3: only `Communication` eval errors retry. `InvalidJs`,
+    `Serialization` and future variants give up at once.
+  - P4: an `Unsaved` notice clears when nothing is left to save.
+  - P5: the `Saved` doc covers a tab that has gone read-only.
+  - P2 and P8 go to 7.C4 (Task 16), and P7 to 7.C7 (Task 12).
 - Scope of fix: `cubeccino/src/`, `cubeccino/assets/timer_input.js`.
 - Verification: each fix has a test shown to fail without it (the JS rules
   by source assertion until 7.C7); `cargo xtask ci`.
 - Scheduling: Task 7, before merge.
+- **Done** in 27b178b, efd2179 and the following commit.
 
 ##### 7.C7 — The input shim's rules have no behavioural tests
 
@@ -2195,6 +2217,10 @@ format times itself.
   - F6: checks of static attributes and `key`s that remain source
     assertions could move to rendered HTML (for example through
     `dioxus-ssr`).
+  - P7 (PR fix review): the modifier filter also blocks a Space press that
+    should stop a running solve. The shim cannot know the timer's state, so
+    the fix forwards modified presses with a flag and lets the controller
+    decide.
 - Scheduling: Task 12 (StackMat app integration), which adds the third input
   adapter and reworks the adapter layer next to this shim.
 
