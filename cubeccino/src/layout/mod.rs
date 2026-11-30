@@ -18,6 +18,7 @@ use sidebar::Sidebar;
 
 use crate::scramble::bar::ScrambleBar;
 use crate::scramble::preview::ScramblePreview;
+use crate::solves::detail::{DetailState, SolveDetail};
 use crate::timer::controller::{TimerActivity, TimerHandle};
 use crate::timer::display::TimerDisplay;
 
@@ -44,21 +45,72 @@ const fn inert_while(activity: TimerActivity) -> Option<&'static str> {
     }
 }
 
-/// The page layout: the header on top, then the timer area beside the sidebar.
+/// Whether a modal dialog is open over the page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Modal {
+    /// No dialog is open.
+    None,
+    /// The solve dialog is open.
+    Dialog,
+}
+
+/// The `inert` value for the header: inert while a solve is in progress, and
+/// while a dialog is open.
+///
+/// The dialog's focus trap and its backdrop already keep the header out of
+/// reach; this takes it out of the tab order and away from assistive
+/// technology too, so a toggle cannot open a menu behind the dialog.
+const fn header_inert(activity: TimerActivity, modal: Modal) -> Option<&'static str> {
+    match (activity, modal) {
+        (TimerActivity::Active, _) | (_, Modal::Dialog) => Some("true"),
+        (TimerActivity::AtRest, Modal::None) => None,
+    }
+}
+
+/// The `inert` value for the timer area: inert while a dialog is open, so no
+/// key or press reaches the timer behind it.
+///
+/// It is never inert for a solve in progress: it is the timer.
+const fn timer_area_inert(modal: Modal) -> Option<&'static str> {
+    match modal {
+        Modal::Dialog => Some("true"),
+        Modal::None => None,
+    }
+}
+
+/// The page layout: the header on top, then the timer area beside the sidebar,
+/// and the solve dialog above all of them.
 ///
 /// The timer area is the timer surface: the input shim reads presses on it as
 /// touch input, and `touch-none` stops the browser scrolling or zooming under
 /// a finger that is timing a solve. The wrappers around the header and the
 /// sidebar use `contents` so they add no box to the layout.
 ///
-/// It reads the [`TimerHandle`] that the app provides.
+/// The dialog is drawn here, at the end of the page, and not by the solve list
+/// inside the sidebar: below the `md` breakpoint the sidebar is a `z-10`
+/// stacking context, and nothing inside it can rise above the header's
+/// toggles. Drawn here its `z-40` competes with them in the page's own context.
+/// While it is open the header and the timer area are inert. The sidebar is
+/// not: focus returns to a list row, or to the undo button, when the dialog
+/// closes, and a focus request on an inert element is dropped.
+///
+/// It reads the [`TimerHandle`] that the app provides, and the
+/// [`DetailState`] that the list and the dialog share.
 #[component]
 pub fn Layout() -> Element {
     let timer = use_context::<TimerHandle>();
+    let detail = use_context::<DetailState>();
+    let modal = if detail.current().is_some() {
+        Modal::Dialog
+    } else {
+        Modal::None
+    };
     let inert = inert_while(timer.activity());
+    let header_inert = header_inert(timer.activity(), modal);
+    let timer_inert = timer_area_inert(modal);
     rsx! {
         div { class: "min-h-dvh flex flex-col bg-base text-text",
-            div { class: "contents", inert,
+            div { class: "contents", inert: header_inert,
                 Header {}
             }
             div { class: "flex flex-1",
@@ -67,6 +119,7 @@ pub fn Layout() -> Element {
                 main {
                     class: "flex flex-1 flex-col items-center justify-center gap-4 p-4 pb-16 md:pb-4 touch-none select-none",
                     "data-timer-surface": "true",
+                    inert: timer_inert,
                     TimerDisplay {}
                     ScrambleBar {}
                     ScramblePreview {}
@@ -74,6 +127,11 @@ pub fn Layout() -> Element {
                 div { class: "contents", inert,
                     Sidebar {}
                 }
+            }
+            // Keyed by the solve, so another solve is a fresh dialog with its
+            // own comment draft.
+            if let Some(id) = detail.current() {
+                SolveDetail { key: "{id}" }
             }
         }
     }
@@ -933,21 +991,28 @@ mod tests {
 
     // ---- the layout, rendered headlessly ----
 
-    use cubeccino_core::{TimingSource, UtcMillis};
+    use cubeccino_core::{SolveId, TimingSource, UtcMillis};
     use cubeccino_timer::{MonotonicMillis, TimerInput};
     use dioxus::prelude::*;
 
-    use super::Layout;
+    use super::{Layout, Modal, header_inert, inert_while, timer_area_inert};
     use crate::scramble::{ActivePuzzle, use_scramble};
     use crate::settings::{use_persisted_settings, use_timer_config};
-    use crate::solves::use_solve_log;
+    use crate::solves::detail::DetailState;
+    use crate::solves::{SolveLogHandle, use_solve_log};
     use crate::storage::{EvalStorage, LocalStore};
     use crate::theme::ThemeSettings;
-    use crate::timer::controller::{TimerHandle, use_timer_controller};
+    use crate::timer::controller::{
+        FinishedSolve, TimerActivity, TimerHandle, use_timer_controller,
+    };
     use crate::timer::input::RawTimerInput;
 
     #[derive(Clone, Default)]
     struct TimerProbe(std::rc::Rc<std::cell::Cell<Option<TimerHandle>>>);
+
+    /// The solve log and the dialog state of the layout harness.
+    #[derive(Clone, Default)]
+    struct ModalProbe(std::rc::Rc<std::cell::Cell<Option<(SolveLogHandle, DetailState)>>>);
 
     /// The layout with everything the app provides it, over the evaluator
     /// backend, which has no document in a headless test and so reads nothing.
@@ -961,6 +1026,10 @@ mod tests {
         use_context_provider(|| scramble);
         let solves = use_solve_log::<EvalStorage>();
         use_context_provider(|| solves);
+        let detail = use_context_provider(DetailState::new);
+        if let Some(probe) = try_consume_context::<ModalProbe>() {
+            probe.0.set(Some((solves, detail)));
+        }
         let on_start = use_callback(|()| {});
         let on_finish = use_callback(|_| {});
         let timer = use_timer_controller(on_start, on_finish);
@@ -1096,5 +1165,131 @@ mod tests {
         let production = production_part(include_str!("mod.rs"));
         assert!(production.contains("\"data-timer-surface\": \"true\""));
         assert!(production.contains("touch-none select-none"));
+    }
+
+    /// The layout with one solve recorded, and the dialog state to open it.
+    fn start_with_a_solve() -> (VirtualDom, SolveLogHandle, DetailState, SolveId) {
+        let probe = TimerProbe::default();
+        let modal = ModalProbe::default();
+        let mut dom = VirtualDom::new(LayoutHarness)
+            .with_root_context(LocalStore::new(EvalStorage))
+            .with_root_context(probe)
+            .with_root_context(modal.clone());
+        dom.rebuild_in_place();
+        for _ in 0..8 {
+            dom.render_immediate_to_vec();
+        }
+        let (solves, detail) = modal.0.get().expect("the harness stores its handles");
+        dom.in_runtime(|| {
+            solves.record_finished(
+                FinishedSolve {
+                    raw_time: cubeccino_core::RawTime::from_millis(9_870).unwrap(),
+                    penalty: cubeccino_core::Penalty::None,
+                    source: TimingSource::Keyboard,
+                    recorded_at: UtcMillis::from_millis(0),
+                },
+                cubeccino_core::Puzzle::Cube3x3,
+                cubeccino_core::ScrambleText::new("R U R' U'").unwrap(),
+            );
+        });
+        for _ in 0..8 {
+            dom.render_immediate_to_vec();
+        }
+        let id = dom.in_runtime(|| {
+            solves.with_log(|log| log.solves_for(cubeccino_core::Puzzle::Cube3x3)[0].id)
+        });
+        (dom, solves, detail, id)
+    }
+
+    #[test]
+    fn the_layout_draws_the_dialog_for_an_open_solve_and_stops_when_it_closes() {
+        let (mut dom, _, detail, id) = start_with_a_solve();
+        dom.in_runtime(|| detail.open(id));
+        let open = drawn_after(&mut dom);
+        assert!(open.contains("Solve 1"), "{open}");
+        assert!(open.contains("R U R"), "{open}");
+        dom.in_runtime(|| detail.close());
+        let closed = drawn_after(&mut dom);
+        assert!(!closed.contains("Solve 1"), "{closed}");
+    }
+
+    #[test]
+    fn the_header_and_the_timer_area_are_inert_while_the_dialog_is_open() {
+        let (mut dom, _, detail, id) = start_with_a_solve();
+        dom.in_runtime(|| detail.open(id));
+        let open = drawn_after(&mut dom);
+        assert_eq!(
+            open.matches("name: \"inert\", ns: None, value: Text(\"true\")")
+                .count(),
+            2,
+            "the header wrapper and the timer area, not the sidebar: {open}"
+        );
+        dom.in_runtime(|| detail.close());
+        let closed = drawn_after(&mut dom);
+        assert_eq!(
+            closed
+                .matches("name: \"inert\", ns: None, value: None")
+                .count(),
+            2,
+            "both lose it again: {closed}"
+        );
+    }
+
+    #[test]
+    fn what_is_inert_for_each_activity_and_modal() {
+        for activity in [TimerActivity::Active, TimerActivity::AtRest] {
+            assert_eq!(
+                header_inert(activity, Modal::Dialog),
+                Some("true"),
+                "{activity:?}"
+            );
+        }
+        assert_eq!(
+            header_inert(TimerActivity::Active, Modal::None),
+            Some("true")
+        );
+        assert_eq!(header_inert(TimerActivity::AtRest, Modal::None), None);
+        assert_eq!(timer_area_inert(Modal::Dialog), Some("true"));
+        assert_eq!(timer_area_inert(Modal::None), None);
+        // The sidebar follows the timer alone: focus returns into it when the
+        // dialog closes.
+        assert_eq!(inert_while(TimerActivity::AtRest), None);
+    }
+
+    #[test]
+    fn the_dialog_is_drawn_outside_the_sidebar_and_every_inert_wrapper() {
+        let strip = |source: &str| {
+            source
+                .split("#[cfg(test)]\nmod tests")
+                .next()
+                .expect("a production part")
+                .to_owned()
+        };
+        for (name, source) in [
+            ("layout/sidebar.rs", include_str!("sidebar.rs")),
+            ("solves/list.rs", include_str!("../solves/list.rs")),
+        ] {
+            assert!(
+                !strip(source).contains("SolveDetail"),
+                "{name} still draws the dialog inside the sidebar's stacking context"
+            );
+        }
+        let layout = strip(include_str!("mod.rs"));
+        let sidebar = layout
+            .find("Sidebar {}")
+            .expect("the layout draws the sidebar");
+        let dialog = layout
+            .find("SolveDetail { key")
+            .expect("the layout draws the dialog");
+        assert!(sidebar < dialog);
+        let between = &layout[sidebar..dialog];
+        assert!(
+            !between.contains("inert"),
+            "the dialog is not inside an inert wrapper: {between}"
+        );
+        assert!(
+            between.matches('}').count() >= 3,
+            "the sidebar's wrapper and the page row are closed before the dialog: {between}"
+        );
     }
 }

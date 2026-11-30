@@ -11,6 +11,7 @@ use dioxus::prelude::*;
 use crate::layout;
 use crate::scramble::{ActivePuzzle, CurrentScramble, use_scramble};
 use crate::settings::{use_persisted_settings, use_timer_config};
+use crate::solves::detail::DetailState;
 use crate::solves::{record_attempt, use_solve_log};
 use crate::storage::{EvalStorage, LocalStore, SaveStatus, StorageBackend, save_in_background};
 use crate::theme::ThemeSettings;
@@ -289,6 +290,9 @@ pub fn App() -> Element {
 
     let solves = use_solve_log::<EvalStorage>();
     use_context_provider(|| solves);
+    // Shared by the solve list, which opens the dialog, and the layout, which
+    // draws it at the page layer.
+    use_context_provider(DetailState::new);
 
     // The scramble is captured when the attempt starts. The solve is recorded
     // against that one, so a scramble drawn mid-attempt, or a puzzle switched,

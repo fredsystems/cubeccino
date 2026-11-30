@@ -2296,6 +2296,25 @@ format times itself.
     precisely in the code and in 7.C8, which keeps it for Task 16. A test
     shows both tabs stop saving and the earlier one keeps its solves.
   - 4734862306: the 7.C8 text now states the cross-tab limit.
+- UI (second commit):
+  - 4734862263: the Settings panel could start at x ≤ −18 px at 320 px.
+    Below `sm`, both panels now span the `relative` header between 8 px
+    margins (`absolute inset-x-2 top-full`); from `sm`, each stays
+    right-aligned to its toggle (`w-72`). A test checks both edges at
+    widths from 320 to 1920 px. Found along the way: the header's items
+    (about 349 px) overflowed its 288 px content box at 320 px, so it now
+    wraps, with the two toggles kept together on the right.
+  - 4734862268: below `md` the sidebar's `z-10` stacking context trapped the
+    solve dialog under the header toggles. `Layout` now draws the dialog at
+    the page layer, last in the root, with `DetailState` provided by `App`.
+    While the dialog is open the header and the timer area are `inert`; the
+    sidebar is not, because focus returns to its row or its Undo button.
+  - 4734862272 and 4734862278: a retry no longer unmounts the focused
+    button. `SaveStatus::Retrying` keeps the notice up, and the button is
+    `aria-disabled` and ignores activation while the retry is in flight.
+    If the notice goes while the button held focus, focus moves to a stable
+    target (the list container, or the first inspection radio). A retry
+    that fails again leaves focus on the button.
 - 7.1 manual checks, revised:
   - Space in a text field, or with a dialog open, does nothing.
   - Tab to a button such as Retry saving or Undo and press Space: the

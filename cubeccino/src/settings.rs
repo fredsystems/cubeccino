@@ -994,6 +994,7 @@ mod tests {
         let puzzle = use_signal(|| Puzzle::Cube3x3);
         use_context_provider(|| ActivePuzzle(puzzle));
         use_highlighted_solves();
+        use_context_provider(crate::solves::detail::DetailState::new);
         let on_start = use_callback(|()| {});
         let on_finish = use_callback(|_: FinishedSolve| {});
         let _timer = use_timer_controller(on_start, on_finish);

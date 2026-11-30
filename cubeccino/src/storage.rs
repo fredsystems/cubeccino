@@ -365,14 +365,20 @@ pub enum SaveStatus {
     /// still holds the last text it confirmed. Nothing retries by itself: the
     /// next change makes one new attempt, and so does a retry by the user.
     Unsaved(SaveFailure),
+    /// A write is in flight after a failed one, so the notice about the
+    /// failure stays up, with its retry control mounted but inactive, until
+    /// the write ends: in [`SaveStatus::Saved`] if it took, back in
+    /// [`SaveStatus::Unsaved`] if it did not. Holds the failure being retried.
+    Retrying(SaveFailure),
 }
 
 impl SaveStatus {
-    /// Why the last save failed, if it did.
+    /// The failure a notice should be showing: the last save's, or while it
+    /// is being retried, the one being retried.
     #[must_use]
     pub const fn failure(self) -> Option<SaveFailure> {
         match self {
-            Self::Unsaved(failure) => Some(failure),
+            Self::Unsaved(failure) | Self::Retrying(failure) => Some(failure),
             Self::Saved | Self::Saving => None,
         }
     }
@@ -396,8 +402,23 @@ pub enum SaveRequest {
 #[must_use]
 pub const fn save_request(status: SaveStatus) -> SaveRequest {
     match status {
-        SaveStatus::Saving => SaveRequest::Coalesce,
+        SaveStatus::Saving | SaveStatus::Retrying(_) => SaveRequest::Coalesce,
         SaveStatus::Saved | SaveStatus::Unsaved(_) => SaveRequest::Begin,
+    }
+}
+
+/// The status while a write that begins at `status` is in flight.
+///
+/// A write that follows a failure keeps its notice, as
+/// [`SaveStatus::Retrying`], instead of dropping it for the moment the write
+/// takes: a control the user is using must not vanish under them.
+#[must_use]
+pub const fn status_while_saving(status: SaveStatus) -> SaveStatus {
+    match status {
+        SaveStatus::Unsaved(failure) | SaveStatus::Retrying(failure) => {
+            SaveStatus::Retrying(failure)
+        }
+        SaveStatus::Saved | SaveStatus::Saving => SaveStatus::Saving,
     }
 }
 
@@ -411,7 +432,7 @@ pub const fn save_request(status: SaveStatus) -> SaveRequest {
 pub const fn status_when_nothing_to_save(status: SaveStatus) -> SaveStatus {
     match status {
         SaveStatus::Unsaved(_) => SaveStatus::Saved,
-        SaveStatus::Saved | SaveStatus::Saving => status,
+        SaveStatus::Saved | SaveStatus::Saving | SaveStatus::Retrying(_) => status,
     }
 }
 
@@ -428,12 +449,13 @@ pub fn clear_stale_failure(mut status: Signal<SaveStatus>) {
     }
 }
 
-/// Applies [`save_request`] to `status`: marks it `Saving` if a write may
-/// begin.
+/// Applies [`save_request`] to `status`: marks it as saving (see
+/// [`status_while_saving`]) if a write may begin.
 pub fn begin_save(mut status: Signal<SaveStatus>) -> SaveRequest {
-    let request = save_request(*status.peek());
+    let now = *status.peek();
+    let request = save_request(now);
     if request == SaveRequest::Begin {
-        status.set(SaveStatus::Saving);
+        status.set(status_while_saving(now));
     }
     request
 }
@@ -1461,6 +1483,30 @@ mod tests {
         assert!(
             !backend.contains(".map(|_| ())"),
             "a reply is not thrown away: {backend}"
+        );
+    }
+
+    #[test]
+    fn a_write_after_a_failure_keeps_the_notice_up_and_does_not_overlap() {
+        let failed = SaveStatus::Unsaved(SaveFailure::Storage);
+        assert_eq!(
+            status_while_saving(failed),
+            SaveStatus::Retrying(SaveFailure::Storage)
+        );
+        assert_eq!(status_while_saving(SaveStatus::Saved), SaveStatus::Saving);
+        assert_eq!(
+            save_request(SaveStatus::Retrying(SaveFailure::Storage)),
+            SaveRequest::Coalesce,
+            "activating the control during a retry starts nothing"
+        );
+        assert_eq!(
+            SaveStatus::Retrying(SaveFailure::Encoding).failure(),
+            Some(SaveFailure::Encoding)
+        );
+        assert_eq!(
+            status_when_nothing_to_save(SaveStatus::Retrying(SaveFailure::Storage)),
+            SaveStatus::Retrying(SaveFailure::Storage),
+            "a write in flight settles its own status"
         );
     }
 }

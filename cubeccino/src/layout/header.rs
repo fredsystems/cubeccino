@@ -21,6 +21,7 @@ use dioxus::prelude::*;
 
 use super::FOCUS_RING;
 use crate::focus::{blur_element, focus_element};
+use crate::save_notice::{ButtonFocus, retry_aria_disabled, use_focus_return};
 use crate::scramble::ActivePuzzle;
 use crate::settings::{
     HOLD_THRESHOLD_MAX_MS, HOLD_THRESHOLD_STEP_MS, change_settings, hold_threshold_from_input,
@@ -53,13 +54,40 @@ const PRECISION_CHOICES: [(Precision, &str); 2] = [
     (Precision::Thousandths, "0.001 s"),
 ];
 
-/// Classes for a menu's panel, positioned below its toggle button.
+/// Classes for a menu's panel, positioned below the header.
+///
+/// Below `sm` the panel is positioned against the header ([`HEADER_CLASS`] is
+/// `relative`, and [`MENU_WRAPPER_CLASS`] is not positioned there), spanning it
+/// between `inset-x-2` margins, so it is always inside the viewport however
+/// wide the header's items are. From `sm` it is `w-72` (288 px) and right-aligned
+/// to its toggle's wrapper, which `sm:relative` makes the positioned parent;
+/// there the toggle is always far enough from the left edge for it to fit.
 ///
 /// `z-30` puts it above the dismiss layer (`z-20`) and the bottom sheet
 /// (`z-10`). The display class comes from
 /// [`MenuState::panel_visibility_class`], so it is not set here.
-const PANEL_CLASS: &str = "absolute right-0 top-full z-30 mt-2 w-72 flex-col gap-3 \
-                                 rounded border border-overlay0 bg-surface0 p-3";
+const PANEL_CLASS: &str = "absolute inset-x-2 top-full z-30 mt-2 flex-col gap-3 \
+                           rounded border border-overlay0 bg-surface0 p-3 \
+                           sm:inset-x-auto sm:right-0 sm:w-72";
+
+/// Classes for the page header. `relative` makes it the positioned parent of
+/// the panels below `sm`, without a stacking context of its own.
+///
+/// `flex-wrap` lets the items that do not fit on one row, as at 320 px, drop to
+/// a second one instead of overflowing past the viewport's right edge, with
+/// `gap-y-2` between the rows. The header grows taller and pushes the page
+/// down: it is in the flow, above the timer area, so nothing is covered. The
+/// panels' `top-full` is a share of the header's own height, so they sit
+/// directly under it on one row or two.
+const HEADER_CLASS: &str = "relative flex flex-wrap items-center gap-x-4 gap-y-2 border-b border-surface0 bg-mantle px-4 py-2";
+
+/// Classes for the group holding both menu toggles. `ml-auto` keeps it at the
+/// right, on whichever row it falls; its two toggles never separate.
+const TOGGLE_GROUP_CLASS: &str = "ml-auto flex items-center gap-2";
+
+/// Classes for a menu's wrapper. It is positioned only from `sm`: below it the
+/// panel is positioned against the header instead.
+const MENU_WRAPPER_CLASS: &str = "outline-none sm:relative";
 
 /// Classes for the transparent layer behind the open panel that closes it
 /// when the user clicks anywhere outside it. It carries no colour.
@@ -290,7 +318,7 @@ fn menu_chrome(
         div {
             id: kind.wrapper_id(),
             tabindex: "-1",
-            class: "relative outline-none",
+            class: MENU_WRAPPER_CLASS,
             onkeydown: move |event| {
                 if event.key() == Key::Escape && open().state_of(kind) == MenuState::Open {
                     open.set(open().closed(kind));
@@ -434,7 +462,7 @@ pub fn Header() -> Element {
     let mut selector = use_signal(|| None::<Rc<MountedData>>);
     let mut select_input = use_signal(SelectInput::default);
     rsx! {
-        header { class: "flex items-center gap-4 border-b border-surface0 bg-mantle px-4 py-2",
+        header { class: HEADER_CLASS,
             h1 { class: "border-b-2 border-accent text-lg font-semibold text-text", "Cubeccino" }
             select {
                 aria_label: "Puzzle",
@@ -460,7 +488,7 @@ pub fn Header() -> Element {
                     }
                 }
             }
-            div { class: "ml-auto flex items-center gap-2",
+            div { class: TOGGLE_GROUP_CLASS,
                 SettingsMenu {}
                 ThemeMenu {}
             }
@@ -473,6 +501,7 @@ pub fn Header() -> Element {
 fn SettingsMenu() -> Element {
     let open = use_context::<Signal<OpenMenu>>();
     let toggle_button = use_signal(|| None::<Rc<MountedData>>);
+    use_context_provider(FirstSettingsControl::new);
     menu_chrome(
         MenuKind::Settings,
         "Settings",
@@ -487,16 +516,53 @@ fn SettingsMenu() -> Element {
     )
 }
 
+/// The first control of the Settings panel, which focus moves to when the
+/// save notice goes away while its button held it. Provided by
+/// [`SettingsMenu`]; the first inspection choice registers itself.
+#[derive(Clone, Copy)]
+struct FirstSettingsControl(Signal<Option<Rc<MountedData>>>);
+
+impl FirstSettingsControl {
+    /// A target with nothing registered yet.
+    fn new() -> Self {
+        Self(Signal::new(None))
+    }
+
+    /// Registers `element` if it is the choice at `index`, the first.
+    fn register(self, index: usize, element: Rc<MountedData>) {
+        if index == 0 {
+            let mut target = self.0;
+            target.set(Some(element));
+        }
+    }
+}
+
 /// The notice that recent settings changes are not saved, with the button that
-/// tries once more. Draws nothing while the settings are saved or being saved.
+/// tries once more. Draws nothing while the settings are saved or being saved
+/// for the first time.
 ///
 /// The settings keep working in memory, and storage still holds what it last
 /// confirmed. Nothing retries by itself, so this is how a user whose storage
 /// has since freed up gets the changes saved without making another.
+///
+/// The button stays mounted while a retry runs, inactive and `aria-disabled`,
+/// so a keyboard user who activated it keeps their place. If the retry takes
+/// while the button holds focus, focus moves to the panel's first control: see
+/// [`use_focus_return`]. The component is always mounted, so that it can see
+/// the notice go.
 #[component]
 fn SettingsSaveNotice() -> Element {
     let save = use_settings_save();
-    let Some(failure) = save.status().failure() else {
+    let first = use_context::<FirstSettingsControl>();
+    let mut held = use_signal(ButtonFocus::default);
+    use_focus_return(
+        move || save.status(),
+        held,
+        first.0,
+        "first settings control",
+    );
+    let status = save.status();
+    let Some(failure) = status.failure() else {
         return rsx! {};
     };
     let notice = failure.notice("Recent settings changes");
@@ -506,6 +572,9 @@ fn SettingsSaveNotice() -> Element {
             button {
                 r#type: "button",
                 class: "rounded border border-overlay0 bg-base px-2 py-1 text-sm text-text hover:bg-mantle {FOCUS_RING}",
+                aria_disabled: retry_aria_disabled(status),
+                onfocus: move |_| held.set(ButtonFocus::Held),
+                onblur: move |_| held.set(ButtonFocus::Away),
                 onclick: move |_| save.retry(),
                 "{RETRY_SAVE_LABEL}"
             }
@@ -537,13 +606,14 @@ fn ThemeMenu() -> Element {
 #[component]
 fn InspectionPicker() -> Element {
     let settings = use_settings();
+    let first_control = use_context::<FirstSettingsControl>();
     let current = settings().timer.inspection;
 
     rsx! {
         fieldset {
             legend { class: LEGEND_CLASS, "Inspection" }
             div { class: "flex flex-wrap gap-2",
-                for (mode , label) in INSPECTION_CHOICES {
+                for (index , (mode , label)) in INSPECTION_CHOICES.into_iter().enumerate() {
                     label {
                         key: "{label}",
                         class: "relative inline-flex cursor-pointer items-center gap-1 rounded border border-overlay0 bg-base px-2 py-1 text-sm text-text hover:bg-mantle has-checked:border-accent {FOCUS_RING_WITHIN}",
@@ -552,6 +622,7 @@ fn InspectionPicker() -> Element {
                             name: INSPECTION_RADIO_NAME,
                             checked: mode == current,
                             class: "peer sr-only",
+                            onmounted: move |event| first_control.register(index, event.data()),
                             onchange: move |_| {
                                 change_settings(settings, |s| s.timer.inspection = mode);
                             },
@@ -1220,6 +1291,7 @@ mod tests {
     fn NoticeHarness() -> Element {
         let status = use_context::<SaveStatus>();
         use_context_provider(|| crate::settings::SettingsSaveHandle::with_status(status));
+        use_context_provider(FirstSettingsControl::new);
         rsx! { SettingsSaveNotice {} }
     }
 
@@ -1271,5 +1343,245 @@ mod tests {
             assert!(!drawn.contains("not saved"), "{status:?}: {drawn}");
             assert!(!drawn.contains(RETRY_SAVE_LABEL), "{status:?}: {drawn}");
         }
+    }
+
+    // ---- where the panels sit ----
+
+    /// Tailwind's `sm` breakpoint in pixels.
+    const SM_BREAKPOINT: u32 = 640;
+
+    /// The classes of `classes` that apply at a viewport `width`: the ones
+    /// with no prefix, and from `sm` the `sm:` ones, which win.
+    fn active_classes(classes: &str, width: u32) -> Vec<String> {
+        let mut active: Vec<String> = classes
+            .split_whitespace()
+            .filter(|class| !class.contains(':'))
+            .map(str::to_owned)
+            .collect();
+        if width >= SM_BREAKPOINT {
+            for class in classes.split_whitespace() {
+                if let Some(plain) = class.strip_prefix("sm:") {
+                    // `inset-x-auto` takes back what `inset-x-2` set.
+                    if plain == "inset-x-auto" {
+                        active.retain(|set| !set.starts_with("inset-x-"));
+                    }
+                    active.push(plain.to_owned());
+                }
+            }
+        }
+        active
+    }
+
+    /// The horizontal span `(left, right)` in pixels of a menu's panel at a
+    /// viewport `width`, for the layout of the header: 16 px of padding at each
+    /// side, the Settings toggle then the Theme toggle at the right with an 8 px
+    /// gap, `theme_toggle` px wide, the Settings toggle ending where the gap
+    /// before it begins.
+    ///
+    /// `inset-x-2` is 8 px on each side, against the viewport (the header is
+    /// as wide as it, and is the positioned parent). `w-72` is 288 px, and
+    /// `right-0` aligns the panel's right edge to its toggle's.
+    fn panel_span(classes: &str, width: u32, menu: MenuKind, theme_toggle: u32) -> (i64, i64) {
+        let width_px = i64::from(width);
+        let active = active_classes(classes, width);
+        let has = |class: &str| active.iter().any(|set| set == class);
+        if has("inset-x-2") {
+            return (8, width_px - 8);
+        }
+        assert!(
+            has("right-0") && has("w-72"),
+            "a panel with no inset is right-aligned and 288 px wide"
+        );
+        let toggle_right = match menu {
+            MenuKind::Theme => width_px - 16,
+            MenuKind::Settings => width_px - 16 - i64::from(theme_toggle) - 8,
+        };
+        (toggle_right - 288, toggle_right)
+    }
+
+    /// The Theme toggle's width: 12 px of padding and a 1 px border each side
+    /// around the label, so at least 26 px, and no more than 120 px for any
+    /// face and size the page could use.
+    const THEME_TOGGLE_RANGE: [u32; 2] = [26, 120];
+
+    #[test]
+    fn the_old_panel_ran_past_the_left_edge_below_the_sm_breakpoint() {
+        // The classes before the fix: always 288 px, right-aligned to the
+        // toggle. When the header's items fit in 320 px, the toggles end at
+        // the right padding, so the Settings toggle ends at 296 - Theme's
+        // width and the left edge is at 8 - Theme's width: below 0 for any
+        // Theme toggle, which is at least 26 px wide. (If the items do not fit
+        // the toggles are pushed right instead, and the Theme panel runs off
+        // the right edge; the spans below cover both sides.)
+        let old = "absolute right-0 top-full z-30 mt-2 w-72 flex-col gap-3 \
+                   rounded border border-overlay0 bg-surface0 p-3";
+        for theme_toggle in THEME_TOGGLE_RANGE {
+            let (left, _) = panel_span(old, 320, MenuKind::Settings, theme_toggle);
+            assert_eq!(left, 8 - i64::from(theme_toggle));
+            assert!(left < 0, "{left}");
+        }
+        // The Theme panel did fit: its right edge is at 304.
+        assert_eq!(panel_span(old, 320, MenuKind::Theme, 66).0, 16);
+    }
+
+    #[test]
+    fn both_panels_stay_inside_the_viewport_at_every_width() {
+        for width in [320, 360, 390, 480, 639, 640, 768, 1024, 1280, 1920] {
+            for menu in [MenuKind::Settings, MenuKind::Theme] {
+                for theme_toggle in THEME_TOGGLE_RANGE {
+                    let (left, right) = panel_span(PANEL_CLASS, width, menu, theme_toggle);
+                    assert!(
+                        left >= 8,
+                        "{menu:?} at {width} px with a {theme_toggle} px Theme toggle: left {left}"
+                    );
+                    assert!(
+                        right <= i64::from(width) - 8,
+                        "{menu:?} at {width} px: right {right}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn below_sm_the_panel_spans_the_header_and_from_sm_it_is_288_px() {
+        assert_eq!(
+            panel_span(PANEL_CLASS, 320, MenuKind::Settings, 120),
+            (8, 312)
+        );
+        assert_eq!(panel_span(PANEL_CLASS, 639, MenuKind::Theme, 120), (8, 631));
+        let (left, right) = panel_span(PANEL_CLASS, 640, MenuKind::Theme, 120);
+        assert_eq!(right - left, 288);
+        let (left, right) = panel_span(PANEL_CLASS, 1280, MenuKind::Settings, 66);
+        assert_eq!(right - left, 288);
+    }
+
+    #[test]
+    fn the_fixed_width_and_right_alignment_apply_only_from_sm() {
+        for class in PANEL_CLASS.split_whitespace() {
+            if class.ends_with("w-72") || class.ends_with("right-0") {
+                assert!(class.starts_with("sm:"), "{class} applies below sm too");
+            }
+        }
+    }
+
+    #[test]
+    fn the_header_is_the_positioned_parent_below_sm_and_the_menu_wrapper_from_sm() {
+        assert!(
+            HEADER_CLASS
+                .split_whitespace()
+                .any(|class| class == "relative")
+        );
+        assert!(
+            !MENU_WRAPPER_CLASS
+                .split_whitespace()
+                .any(|class| class == "relative"),
+            "an unprefixed relative would anchor the panel to its toggle below sm"
+        );
+        assert!(
+            MENU_WRAPPER_CLASS
+                .split_whitespace()
+                .any(|class| class == "sm:relative")
+        );
+        // A positioned header with no z-index makes no stacking context, so
+        // the toggles, layer and panels keep their order among themselves and
+        // against the sidebar.
+        assert!(
+            !HEADER_CLASS
+                .split_whitespace()
+                .any(|class| class.starts_with("z-"))
+        );
+    }
+
+    #[test]
+    fn the_stacking_order_of_the_toggle_layer_and_panel_is_unchanged() {
+        assert!(z_level(DISMISS_LAYER_CLASS) < z_level(TOGGLE_STACKING));
+        assert!(z_level(TOGGLE_STACKING) < z_level(PANEL_CLASS));
+    }
+
+    #[test]
+    fn a_retrying_save_keeps_the_notice_and_marks_the_button_inactive() {
+        let drawn = draw_notice(SaveStatus::Retrying(SaveFailure::Storage));
+        assert!(
+            drawn
+                .contains("Recent settings changes are not saved: storage is full or unavailable."),
+            "{drawn}"
+        );
+        assert!(drawn.contains(RETRY_SAVE_LABEL), "{drawn}");
+        assert_eq!(
+            drawn
+                .matches("name: \"aria-disabled\", ns: None, value: Text(\"true\")")
+                .count(),
+            1,
+            "{drawn}"
+        );
+        let idle = draw_notice(SaveStatus::Unsaved(SaveFailure::Storage));
+        assert!(
+            idle.contains("name: \"aria-disabled\", ns: None, value: None"),
+            "{idle}"
+        );
+        assert!(!idle.contains("value: Text(\"true\")"), "{idle}");
+    }
+
+    #[test]
+    fn only_the_first_inspection_choice_is_the_focus_target_of_the_panel() {
+        let production = include_str!("header.rs")
+            .split("#[cfg(test)]\nmod tests")
+            .next()
+            .unwrap();
+        assert!(production.contains("first_control.register(index, event.data())"));
+        let flat = production.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(flat.contains(
+            "use_focus_return( move || save.status(), held, first.0, \"first settings control\", );"
+        ));
+        assert!(production.contains("onfocus: move |_| held.set(ButtonFocus::Held)"));
+        assert!(production.contains("onblur: move |_| held.set(ButtonFocus::Away)"));
+    }
+
+    #[test]
+    fn the_header_wraps_and_keeps_both_toggles_in_one_group_at_the_right() {
+        let classes: Vec<&str> = HEADER_CLASS.split_whitespace().collect();
+        assert!(classes.contains(&"flex-wrap"), "{HEADER_CLASS}");
+        assert!(classes.contains(&"gap-y-2"), "{HEADER_CLASS}");
+        assert!(classes.contains(&"gap-x-4"), "{HEADER_CLASS}");
+        assert!(
+            !classes.contains(&"gap-4"),
+            "a shorthand gap would set the row gap too: {HEADER_CLASS}"
+        );
+        let group: Vec<&str> = TOGGLE_GROUP_CLASS.split_whitespace().collect();
+        assert!(group.contains(&"ml-auto") && group.contains(&"flex"));
+
+        // Both toggles are the only children of one group, so a wrap moves
+        // them together.
+        let production = include_str!("header.rs")
+            .split("#[cfg(test)]\nmod tests")
+            .next()
+            .unwrap();
+        let flat = production.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert_eq!(flat.matches("class: TOGGLE_GROUP_CLASS").count(), 1);
+        assert!(flat.contains("div { class: TOGGLE_GROUP_CLASS, SettingsMenu {} ThemeMenu {} }"));
+        // The panels hang from the header's bottom edge, whatever its height.
+        assert!(
+            PANEL_CLASS
+                .split_whitespace()
+                .any(|class| class == "top-full")
+        );
+    }
+
+    #[test]
+    fn at_320_px_every_header_row_fits_once_the_header_wraps() {
+        // Generous upper bounds for the items, in pixels: the app name, the
+        // puzzle select, and the Settings and Theme toggles (about 85 and 68
+        // by estimate, bounded by the toggles' own padding and a label).
+        let (name, select, settings, theme, toggle_gap) = (120, 100, 140, 120, 8);
+        let content = 320 - 2 * 16;
+        let group = settings + toggle_gap + theme;
+        // Each item is alone on a row at worst, so the widest item must fit.
+        for item in [name, select, group] {
+            assert!(item <= content, "{item} px in {content} px");
+        }
+        // And on one row they would not, which is why the header wraps.
+        let one_row = name + 16 + select + 16 + group;
+        assert!(one_row > content, "{one_row} px would fit without wrapping");
     }
 }

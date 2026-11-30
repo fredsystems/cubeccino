@@ -7,17 +7,19 @@
 //! averages, and the undo toast for a deleted solve.
 
 use std::collections::HashSet;
+use std::rc::Rc;
 
 use cubeccino_core::{Penalty, Precision, Solve, SolveId, format_result};
 use cubeccino_stats::{AverageResult, Window, rolling_averages};
 use dioxus::prelude::*;
 
-use super::detail::{DetailState, SolveDetail};
+use super::detail::DetailState;
 use super::{HighlightedSolves, SolveLogHandle, SolveLogPhase, recorded_results};
 use crate::layout::FOCUS_RING;
+use crate::save_notice::{ButtonFocus, retry_aria_disabled, use_focus_return};
 use crate::scramble::ActivePuzzle;
 use crate::settings::use_settings;
-use crate::storage::{RETRY_SAVE_LABEL, SaveFailure};
+use crate::storage::RETRY_SAVE_LABEL;
 
 /// The averages each row shows: the average of 5 and of 12.
 const SHORT_WINDOW: Window = Window::AverageOf(5);
@@ -165,14 +167,27 @@ fn UndoToast() -> Element {
 }
 
 /// The notice that recent solves are not saved, with the button that tries
-/// once more.
+/// once more. It draws nothing while the solves are saved, being saved, or the
+/// log is read-only (whose notice the list shows instead).
 ///
 /// The solves are kept in memory, and storage still holds what it last
 /// confirmed. Nothing retries by itself, so this is how a user whose storage
 /// has since freed up gets the solves saved without recording another.
+///
+/// The button stays mounted while a retry runs, inactive and `aria-disabled`,
+/// so a keyboard user who activated it is not dropped. If the retry takes
+/// while the button holds focus, focus moves to `target`, the list's own
+/// container: see [`use_focus_return`].
 #[component]
-fn SaveFailureNotice(failure: SaveFailure) -> Element {
+fn SaveFailureNotice(target: Signal<Option<Rc<MountedData>>>) -> Element {
     let solves = use_context::<SolveLogHandle>();
+    let mut held = use_signal(ButtonFocus::default);
+    use_focus_return(move || solves.save_status(), held, target, "solve list");
+    let status = solves.save_status();
+    let read_only = matches!(solves.phase(), SolveLogPhase::ReadOnly(_));
+    let Some(failure) = status.failure().filter(|_| !read_only) else {
+        return rsx! {};
+    };
     let notice = failure.notice("Recent solves");
     rsx! {
         div { role: "status", class: "mb-2 flex flex-wrap items-center gap-2 text-sm text-subtext1",
@@ -180,6 +195,9 @@ fn SaveFailureNotice(failure: SaveFailure) -> Element {
             button {
                 r#type: "button",
                 class: "rounded border border-overlay0 bg-base px-2 py-1 text-sm text-text hover:bg-crust {FOCUS_RING}",
+                aria_disabled: retry_aria_disabled(status),
+                onfocus: move |_| held.set(ButtonFocus::Held),
+                onblur: move |_| held.set(ButtonFocus::Away),
                 onclick: move |_| solves.retry_save(),
                 "{RETRY_SAVE_LABEL}"
             }
@@ -207,11 +225,10 @@ pub fn SolveList() -> Element {
         let precision = settings.read().precision;
         solves.with_log(|log| list_rows(&log.solves_for(puzzle), precision))
     });
-    // A state provided by an ancestor is shared; otherwise the list makes its
-    // own and provides it to the dialog below.
-    let detail = use_hook(|| {
-        try_consume_context::<DetailState>().unwrap_or_else(|| provide_context(DetailState::new()))
-    });
+    // Shared with the dialog, which the page layer draws: see [`Layout`].
+    let detail = use_context::<DetailState>();
+    // Where focus goes when the save notice goes while its button held it.
+    let mut list_target = use_signal(|| None::<Rc<MountedData>>);
     // Prune the remembered row buttons to the rows on screen. It is an effect
     // because it writes: nothing may be written while rendering.
     use_effect(move || {
@@ -220,11 +237,14 @@ pub fn SolveList() -> Element {
     });
 
     rsx! {
+      div {
+        tabindex: "-1",
+        class: "outline-none",
+        onmounted: move |event| list_target.set(Some(event.data())),
         if let SolveLogPhase::ReadOnly(reason) = solves.phase() {
             p { role: "status", class: "mb-2 text-sm text-subtext1", "{reason.notice()}" }
-        } else if let Some(failure) = solves.save_status().failure() {
-            SaveFailureNotice { failure }
         }
+        SaveFailureNotice { target: list_target }
         UndoToast {}
         if rows.read().is_empty() {
             p { class: "text-subtext1", "No solves yet." }
@@ -270,11 +290,7 @@ pub fn SolveList() -> Element {
                 }
             }
         }
-        // Keyed by the solve, so another solve is a fresh dialog with its own
-        // comment draft.
-        if let Some(id) = detail.current() {
-            SolveDetail { key: "{id}" }
-        }
+      }
     }
 }
 

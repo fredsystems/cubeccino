@@ -1481,6 +1481,7 @@ mod tests {
         let puzzle = use_signal(|| Puzzle::Cube3x3);
         use_context_provider(|| crate::scramble::ActivePuzzle(puzzle));
         use_highlighted_solves();
+        use_context_provider(detail::DetailState::new);
         use_context::<Probe>().0.set(Some(handle));
         rsx! { list::SolveList {} }
     }
@@ -1726,6 +1727,7 @@ mod tests {
         let puzzle = use_signal(|| Puzzle::Cube3x3);
         use_context_provider(|| crate::scramble::ActivePuzzle(puzzle));
         let scramble = crate::scramble::use_scramble(puzzle);
+        use_context_provider(detail::DetailState::new);
         let highlight = use_highlighted_solves();
         *use_context::<StatsProbe>().0.borrow_mut() = Some(StatsSignals {
             handle,
@@ -2918,5 +2920,89 @@ mod tests {
         settle(&mut dom_b);
         assert_eq!(memory.writes.attempts(), attempts);
         assert_eq!(stored_times(&memory), [1_000, 3_000]);
+    }
+
+    #[test]
+    fn the_list_opens_the_dialog_but_does_not_draw_it() {
+        // The page layer draws the dialog: inside the sidebar it would sit in
+        // the sheet's stacking context, under the header's toggles.
+        let probe = PruneProbe::default();
+        let mut dom = VirtualDom::new(PruneHarness)
+            .with_root_context(LocalStore::new(Memory::new()))
+            .with_root_context(probe.clone());
+        dom.rebuild_in_place();
+        settle(&mut dom);
+        let (handle, state, _) = probe.0.get().unwrap();
+        record(&dom, handle, 9_870);
+        let id = dom.in_runtime(|| handle.with_log(|log| log.solves_for(Puzzle::Cube3x3)[0].id));
+        dom.in_runtime(|| state.open(id));
+        let drawn = settled_output(&mut dom);
+        assert_eq!(dom.in_runtime(|| state.current()), Some(id));
+        assert!(!drawn.contains("Solve 1"), "{drawn}");
+    }
+
+    const ARIA_DISABLED_SET: &str = "name: \"aria-disabled\", ns: None, value: Text(\"true\")";
+
+    #[test]
+    fn the_retry_button_stays_mounted_and_inactive_while_a_retry_runs() {
+        let memory = Memory::new();
+        let (mut dom, handle) = list_over(&memory);
+        memory.writes.set_mode(WriteMode::Fail);
+        record(&dom, handle, 1_000);
+        let first = settled_output(&mut dom);
+        assert!(first.contains(RETRY_SAVE_LABEL), "{first}");
+        assert!(!first.contains(ARIA_DISABLED_SET), "{first}");
+
+        // A retry begins and is held in flight.
+        memory.writes.set_mode(WriteMode::Hold);
+        dom.in_runtime(|| handle.retry_save());
+        let retrying = settled_output(&mut dom);
+        assert_eq!(
+            status_of(&dom, handle),
+            SaveStatus::Retrying(SaveFailure::Storage)
+        );
+        assert!(
+            retrying.contains(ARIA_DISABLED_SET),
+            "the button is marked inactive: {retrying}"
+        );
+        assert!(
+            !retrying.contains("ReplaceWith") && !retrying.contains("Remove {"),
+            "nothing is taken out of the page, so the focused button stays: {retrying}"
+        );
+
+        // Activating it again starts nothing.
+        let attempts = memory.writes.attempts();
+        dom.in_runtime(|| handle.retry_save());
+        settle(&mut dom);
+        assert_eq!(memory.writes.attempts(), attempts);
+
+        // The retry fails again: the same button, active again.
+        memory.writes.set_mode(WriteMode::Fail);
+        let failed = settled_output(&mut dom);
+        assert_eq!(
+            status_of(&dom, handle),
+            SaveStatus::Unsaved(SaveFailure::Storage)
+        );
+        assert!(
+            failed.contains("name: \"aria-disabled\", ns: None, value: None"),
+            "{failed}"
+        );
+        assert!(
+            !failed.contains("ReplaceWith") && !failed.contains("Remove {"),
+            "{failed}"
+        );
+    }
+
+    #[test]
+    fn the_list_container_that_takes_focus_when_the_notice_goes_is_registered_on_mount() {
+        let production = include_str!("list.rs")
+            .split("#[cfg(test)]\nmod tests")
+            .next()
+            .unwrap();
+        assert!(production.contains("onmounted: move |event| list_target.set(Some(event.data()))"));
+        assert!(production.contains("tabindex: \"-1\""));
+        assert!(production.contains("use_focus_return(move || solves.save_status(), held, target"));
+        assert!(production.contains("onfocus: move |_| held.set(ButtonFocus::Held)"));
+        assert!(production.contains("onblur: move |_| held.set(ButtonFocus::Away)"));
     }
 }

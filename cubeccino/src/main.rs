@@ -30,6 +30,7 @@ mod app;
 mod eval_reply;
 mod focus;
 mod layout;
+mod save_notice;
 mod scramble;
 mod settings;
 mod solves;
