@@ -48,7 +48,7 @@ with. Android precedes iOS because it builds on the Linux dev shell.
 | 4  | Scramble generation and cube model        | v0.1.0  | Complete      | 2          |
 | 5  | Statistics engine                         | v0.1.0  | Complete      | 2          |
 | 6  | App shell, theming and asset pipeline     | v0.1.0  | Complete      | 1          |
-| 7  | Timer screen                              | v0.1.0  | In progress   | 3, 4, 5, 6 |
+| 7  | Timer screen                              | v0.1.0  | Pending merge | 3, 4, 5, 6 |
 | 8  | Cube management                           | v0.1.0  | Planned       | 7          |
 | 9  | Fixture capture and protocol verification | v0.2.0  | Stub          | 8          |
 | 10 | Decoder core                              | v0.2.0  | Stub          | 9          |

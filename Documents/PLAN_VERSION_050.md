@@ -38,6 +38,15 @@ PWA, and tagged releases.
 - **Releases**: `cargo xtask bump-version` (workspace `Cargo.toml` + flake)
   and a tag-triggered workflow, following freminal's `deploy.yaml` pattern.
 
+## Scheduled cleanup entries
+
+All in `PLAN_VERSION_010.md`:
+
+- **6.C15** (Task 21): a fresh local clone fails the clippy pre-commit hook
+  until the stylesheet exists.
+- **6.C9** (Task 23): a brief flash of the default theme on load.
+- **7.C3** (Task 23): Tailwind compiles class names that appear only in tests.
+
 ## Open questions (decide at activation)
 
 - Whether `dx bundle` can run in the Nix sandbox, or the web bundle is built
