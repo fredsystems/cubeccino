@@ -25,7 +25,7 @@ use serde::de::DeserializeOwned;
 const KEY_PREFIX: &str = "cubeccino.v1.";
 
 /// The `localStorage` key under which the value called `name` is stored.
-fn storage_key(name: &str) -> String {
+pub fn storage_key(name: &str) -> String {
     format!("{KEY_PREFIX}{name}")
 }
 
@@ -57,7 +57,7 @@ pub trait StorageBackend {
 /// A JSON string is a valid JavaScript string literal, so quotes,
 /// backslashes and control characters in `text` can never end the literal
 /// early or inject script.
-fn js_string(text: &str) -> String {
+pub fn js_string(text: &str) -> String {
     serde_json::Value::String(text.to_owned()).to_string()
 }
 

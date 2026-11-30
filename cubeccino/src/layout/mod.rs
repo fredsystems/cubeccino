@@ -979,22 +979,59 @@ mod tests {
         assert!(!rest.contains("value: Text(\"true\")"), "{rest}");
     }
 
+    /// The classes of the "New scramble" button, which the header's two menu
+    /// buttons share: they are unchanged by an attempt, so in a diff of one
+    /// the match is the scramble button. The stand-in that replaces it while
+    /// active is a `div` with a literal class, which lives in its template
+    /// and is not printed.
+    const BUTTON_CLASS_SEEN: &str = "bg-base px-3 py-1 text-text hover:bg-crust";
+
     #[test]
-    fn the_new_scramble_button_is_disabled_while_a_solve_is_active_and_enabled_at_rest() {
+    fn the_new_scramble_button_is_absent_while_a_solve_is_active_and_present_at_rest() {
         let (active, rest) = active_then_rest();
         assert_eq!(
-            active
-                .matches("name: \"disabled\", ns: None, value: Bool(true)")
-                .count(),
+            active.matches("ReplaceWith").count(),
             1,
-            "{active}"
+            "one node, the button, is replaced: {active}"
+        );
+        assert!(
+            !active.contains(BUTTON_CLASS_SEEN) && !active.contains("name: \"click\""),
+            "no button or click listener is drawn while active: {active}"
+        );
+        assert!(!active.contains("name: \"disabled\""), "{active}");
+        assert_eq!(
+            rest.matches(BUTTON_CLASS_SEEN).count(),
+            1,
+            "the button comes back at rest: {rest}"
         );
         assert_eq!(
-            rest.matches("name: \"disabled\", ns: None, value: Bool(false)")
-                .count(),
+            rest.matches("NewEventListener { name: \"click\"").count(),
             1,
-            "{rest}"
+            "and it is live again: {rest}"
         );
+    }
+
+    /// The stand-in is not a button and carries no opt-out of the timer
+    /// surface, so the input shim treats a tap on it as a tap on the timer.
+    /// It is a literal element, so the source is checked.
+    #[test]
+    fn the_stand_in_for_the_button_is_not_something_the_shim_ignores() {
+        let production = include_str!("../scramble/bar.rs")
+            .split("#[cfg(test)]\nmod tests")
+            .next()
+            .unwrap();
+        let stand_in = production
+            .split("if in_attempt {")
+            .nth(1)
+            .and_then(|rest| rest.split("} else {").next())
+            .expect("the bar has a stand-in branch");
+        assert!(stand_in.contains("div {"));
+        for ignored in [
+            "button", "a {", "input", "select", "textarea", "label", "summary",
+        ] {
+            assert!(!stand_in.contains(ignored), "the stand-in uses {ignored}");
+        }
+        assert!(!stand_in.contains("data-timer-ignore"));
     }
 
     /// Static attributes live in the element template, which a mutation list

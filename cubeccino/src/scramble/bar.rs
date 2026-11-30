@@ -16,9 +16,13 @@ use crate::timer::controller::{TimerActivity, TimerHandle};
 /// The text area keeps a minimum height before the first scramble is drawn,
 /// so the timer below does not jump when it appears. The button is disabled
 /// while an attempt is in progress: drawing another scramble then would
-/// replace the one being solved. A tap on the scramble text is a tap on the
-/// timer surface and drives the timer like any other; the input shim already
-/// leaves buttons to themselves.
+/// replace the one being solved. So the button is not drawn at all then: a
+/// disabled one still matches the input shim's "leave buttons alone" filter,
+/// and some browsers deliver no pointer events to a disabled control, so a tap
+/// on it would not stop the timer. An invisible stand-in of the same size
+/// keeps the layout still, and is a `div` the shim does not ignore. A tap on
+/// the scramble text is a tap on the timer surface and drives the timer like
+/// any other.
 ///
 /// It reads the [`ScrambleHandle`] and the [`TimerHandle`] that the app
 /// provides.
@@ -36,12 +40,19 @@ pub fn ScrambleBar() -> Element {
             p { class: "min-h-16 text-center font-mono text-lg break-words text-text md:text-xl",
                 "{text}"
             }
-            button {
-                class: "rounded border border-overlay0 bg-base px-3 py-1 text-text hover:bg-crust disabled:cursor-not-allowed disabled:opacity-50 {FOCUS_RING}",
-                r#type: "button",
-                disabled: in_attempt,
-                onclick: move |_| scramble.regenerate(),
-                "New scramble"
+            if in_attempt {
+                div {
+                    class: "invisible rounded border border-overlay0 px-3 py-1",
+                    aria_hidden: "true",
+                    "New scramble"
+                }
+            } else {
+                button {
+                    class: "rounded border border-overlay0 bg-base px-3 py-1 text-text hover:bg-crust {FOCUS_RING}",
+                    r#type: "button",
+                    onclick: move |_| scramble.regenerate(),
+                    "New scramble"
+                }
             }
         }
     }

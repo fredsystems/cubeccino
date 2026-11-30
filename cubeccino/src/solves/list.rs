@@ -190,10 +190,8 @@ pub fn SolveList() -> Element {
     });
 
     rsx! {
-        if solves.phase() == SolveLogPhase::ReadOnly {
-            p { role: "status", class: "mb-2 text-sm text-subtext1",
-                "Saved solves could not be read; new solves are not being saved."
-            }
+        if let SolveLogPhase::ReadOnly(reason) = solves.phase() {
+            p { role: "status", class: "mb-2 text-sm text-subtext1", "{reason.notice()}" }
         }
         UndoToast {}
         if rows.read().is_empty() {

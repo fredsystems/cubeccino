@@ -22,17 +22,18 @@ pub mod store;
 use cubeccino_core::{
     Penalty, Precision, Puzzle, ScrambleText, SessionId, Solve, SolveId, SolveResult,
 };
-use dioxus::logger::tracing::warn;
+use dioxus::document;
+use dioxus::logger::tracing::{debug, warn};
 use dioxus::prelude::{
-    ReadableExt, Signal, WritableExt, spawn, use_context, use_context_provider, use_effect,
-    use_hook, use_signal,
+    ReadableExt, Signal, WritableExt, spawn, use_context, use_context_provider, use_drop,
+    use_effect, use_hook, use_signal,
 };
 use stats_panel::{Highlight, StatKey};
 use store::{DeletedSolve, SolveLog, SolveLogError};
 
 use crate::scramble::{ActivePuzzle, CurrentScramble};
 use crate::settings::use_settings;
-use crate::storage::{LoadOutcome, LocalStore, StorageBackend};
+use crate::storage::{LoadOutcome, LocalStore, StorageBackend, js_string, storage_key};
 use crate::timer::controller::{FinishedSolve, SolveContext, build_solve};
 
 /// The name the solve log is saved under (`cubeccino.v1.solves`).
@@ -46,10 +47,30 @@ pub enum SolveLogPhase {
     Loading,
     /// The stored log was read, or there was none. Every change is saved.
     Ready,
-    /// Something is stored that could not be read. Solves work in memory but
-    /// are never saved: writing would replace the unreadable data, which may
-    /// be recoverable, with a log that lacks it.
-    ReadOnly,
+    /// Solves work in memory but are never saved, for the given reason.
+    ReadOnly(ReadOnlyReason),
+}
+
+/// Why the solve log is read-only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReadOnlyReason {
+    /// Something is stored that could not be read. Writing would replace it,
+    /// and it may be recoverable, with a log that lacks it.
+    Unreadable,
+    /// Another tab changed the stored log. This tab's copy is out of date, so
+    /// saving it would erase that tab's solves.
+    ChangedElsewhere,
+}
+
+impl ReadOnlyReason {
+    /// The one-line notice the list shows.
+    #[must_use]
+    pub const fn notice(self) -> &'static str {
+        match self {
+            Self::Unreadable => "Saved solves could not be read; new solves are not being saved.",
+            Self::ChangedElsewhere => "Solves were changed in another tab; reload to continue.",
+        }
+    }
 }
 
 /// Whether the log should be written to storage now.
@@ -76,8 +97,88 @@ fn apply_load(
             (SolveLogPhase::Ready, Some(baseline))
         }
         LoadOutcome::Absent => (SolveLogPhase::Ready, Some(SolveLog::default())),
-        LoadOutcome::Unreadable => (SolveLogPhase::ReadOnly, None),
+        LoadOutcome::Unreadable => (SolveLogPhase::ReadOnly(ReadOnlyReason::Unreadable), None),
     }
+}
+
+/// The phase after another tab changed the stored log.
+///
+/// A log that is being saved is no longer safe to save, so it goes read-only.
+/// A log still loading is left alone: its read is about to settle what is
+/// stored. One that is already read-only stays so, with its own reason.
+const fn phase_after_storage_event(phase: SolveLogPhase) -> SolveLogPhase {
+    match phase {
+        SolveLogPhase::Ready => SolveLogPhase::ReadOnly(ReadOnlyReason::ChangedElsewhere),
+        SolveLogPhase::Loading | SolveLogPhase::ReadOnly(_) => phase,
+    }
+}
+
+/// Handles a `storage` event for the solve log's key: stops saving.
+///
+/// The receive loop of [`use_storage_listener`] calls this for every message.
+fn storage_changed(mut phase: Signal<SolveLogPhase>) {
+    let current = *phase.peek();
+    let next = phase_after_storage_event(current);
+    if next != current {
+        warn!("the saved solves were changed in another tab; this tab will not save");
+        phase.set(next);
+    }
+}
+
+/// The script that reports `storage` events for `key`, until it is told to stop.
+///
+/// Following the input shim, it runs for as long as the component is mounted:
+/// each event sends a message, and any message from Rust removes the listener
+/// and ends it. Only the events of `localStorage` are heard, and only for
+/// `key`, or for a `clear()` (key `null`), which removes it too. The key is
+/// embedded as a JSON string, a valid JavaScript literal. The browser fires
+/// the event in the other tabs only, never in the tab that wrote, so the app's
+/// own saves do not trigger it.
+fn storage_listener_script(key: &str) -> String {
+    let key = js_string(key);
+    format!(
+        "const key = {key};\n\
+         function onStorage(event) {{\n  \
+           if (event.storageArea === window.localStorage\n      \
+               && (event.key === null || event.key === key)) {{\n    \
+             dioxus.send(\"changed\");\n  \
+           }}\n\
+         }}\n\
+         window.addEventListener(\"storage\", onStorage);\n\
+         await dioxus.recv();\n\
+         window.removeEventListener(\"storage\", onStorage);\n\
+         return null;"
+    )
+}
+
+/// Listens for another tab changing the stored solve log, for as long as the
+/// calling component is mounted, and goes read-only when it does.
+///
+/// Without a document, such as a headless test, the script fails: the loop
+/// logs once and ends.
+fn use_storage_listener(phase: Signal<SolveLogPhase>) {
+    let eval = use_hook(|| {
+        let script = storage_listener_script(&storage_key(SOLVES_STORAGE_NAME));
+        let eval = document::eval(&script);
+        let mut messages = eval;
+        spawn(async move {
+            loop {
+                match messages.recv::<serde_json::Value>().await {
+                    Ok(_) => storage_changed(phase),
+                    Err(error) => {
+                        warn!("cannot watch for changes from other tabs: {error}");
+                        break;
+                    }
+                }
+            }
+        });
+        eval
+    });
+    use_drop(move || {
+        if let Err(error) = eval.send("stop") {
+            debug!("the storage listener was already gone at unmount: {error}");
+        }
+    });
 }
 
 /// Whether to write `log`, given the phase and the log as last stored.
@@ -86,7 +187,7 @@ fn apply_load(
 /// from what storage holds.
 fn save_decision(phase: SolveLogPhase, log: &SolveLog, stored: Option<&SolveLog>) -> SolveSave {
     match phase {
-        SolveLogPhase::Loading | SolveLogPhase::ReadOnly => SolveSave::Skip,
+        SolveLogPhase::Loading | SolveLogPhase::ReadOnly(_) => SolveSave::Skip,
         SolveLogPhase::Ready if stored == Some(log) => SolveSave::Skip,
         SolveLogPhase::Ready => SolveSave::Save,
     }
@@ -333,8 +434,9 @@ pub fn use_highlighted_solves() -> HighlightedSolves {
 /// Creates the solve log, loads it from the [`LocalStore`] over backend `B`
 /// in context, and saves it after every change once it is ready.
 ///
-/// A stored log that cannot be read puts the log in [`SolveLogPhase::ReadOnly`]
-/// and is logged once; it is never overwritten.
+/// A stored log that cannot be read puts the log in
+/// [`SolveLogPhase::ReadOnly`] and is logged once; it is never overwritten.
+/// Another tab changing the stored log does the same, from then on.
 pub fn use_solve_log<B: StorageBackend + Clone + 'static>() -> SolveLogHandle {
     let store = use_context::<LocalStore<B>>();
     let mut log = use_signal(SolveLog::default);
@@ -349,7 +451,7 @@ pub fn use_solve_log<B: StorageBackend + Clone + 'static>() -> SolveLogHandle {
                 .load_checked::<SolveLog>(SOLVES_STORAGE_NAME)
                 .await;
             let (next, baseline) = apply_load(&mut log.write(), outcome);
-            if next == SolveLogPhase::ReadOnly {
+            if next == SolveLogPhase::ReadOnly(ReadOnlyReason::Unreadable) {
                 warn!("saved solves could not be read; new solves will not be saved");
             }
             stored.set(baseline);
@@ -368,6 +470,8 @@ pub fn use_solve_log<B: StorageBackend + Clone + 'static>() -> SolveLogHandle {
             stored.set(Some(snapshot));
         }
     });
+
+    use_storage_listener(phase);
 
     SolveLogHandle { log, phase, undo }
 }
@@ -482,7 +586,7 @@ mod tests {
     fn an_unreadable_store_is_read_only_with_no_baseline_and_keeps_memory() {
         let mut memory = recorded_log(&[3_000]);
         let (phase, baseline) = apply_load(&mut memory, LoadOutcome::Unreadable);
-        assert_eq!(phase, SolveLogPhase::ReadOnly);
+        assert_eq!(phase, SolveLogPhase::ReadOnly(ReadOnlyReason::Unreadable));
         assert_eq!(baseline, None);
         assert_eq!(raw_times(&memory), [3_000]);
     }
@@ -492,7 +596,11 @@ mod tests {
         let log = recorded_log(&[1_000]);
         let other = recorded_log(&[2_000]);
         let empty = SolveLog::default();
-        for phase in [SolveLogPhase::Loading, SolveLogPhase::ReadOnly] {
+        for phase in [
+            SolveLogPhase::Loading,
+            SolveLogPhase::ReadOnly(ReadOnlyReason::Unreadable),
+            SolveLogPhase::ReadOnly(ReadOnlyReason::ChangedElsewhere),
+        ] {
             assert_eq!(
                 save_decision(phase, &log, None),
                 SolveSave::Skip,
@@ -732,7 +840,10 @@ mod tests {
         let memory = Memory::holding("{ this is not a solve log");
         let (mut dom, handle) = start(&memory);
         settle(&mut dom);
-        assert_eq!(dom.in_runtime(|| handle.phase()), SolveLogPhase::ReadOnly);
+        assert_eq!(
+            dom.in_runtime(|| handle.phase()),
+            SolveLogPhase::ReadOnly(ReadOnlyReason::Unreadable)
+        );
 
         record(&dom, handle, 1_000);
         dom.in_runtime(|| {
@@ -761,7 +872,10 @@ mod tests {
         settle(&mut dom);
         record(&dom, handle, 1_000);
         settle(&mut dom);
-        assert_eq!(dom.in_runtime(|| handle.phase()), SolveLogPhase::ReadOnly);
+        assert_eq!(
+            dom.in_runtime(|| handle.phase()),
+            SolveLogPhase::ReadOnly(ReadOnlyReason::Unreadable)
+        );
         assert_eq!(memory.stored(), None);
     }
 
@@ -776,7 +890,10 @@ mod tests {
         let memory = Memory::holding(&raw);
         let (mut dom, handle) = start(&memory);
         settle(&mut dom);
-        assert_eq!(dom.in_runtime(|| handle.phase()), SolveLogPhase::ReadOnly);
+        assert_eq!(
+            dom.in_runtime(|| handle.phase()),
+            SolveLogPhase::ReadOnly(ReadOnlyReason::Unreadable)
+        );
         record(&dom, handle, 3_000);
         settle(&mut dom);
         assert_eq!(memory.stored().as_deref(), Some(raw.as_str()));
@@ -798,7 +915,10 @@ mod tests {
         let memory = Memory::holding(&raw);
         let (mut dom, handle) = start(&memory);
         settle(&mut dom);
-        assert_eq!(dom.in_runtime(|| handle.phase()), SolveLogPhase::ReadOnly);
+        assert_eq!(
+            dom.in_runtime(|| handle.phase()),
+            SolveLogPhase::ReadOnly(ReadOnlyReason::Unreadable)
+        );
         assert_eq!(memory.stored().as_deref(), Some(raw.as_str()));
     }
 
@@ -958,12 +1078,18 @@ mod tests {
         let mut dom = VirtualDom::new(ListHarness)
             .with_root_context(LocalStore::new(memory.clone()))
             .with_root_context(probe.clone());
-        dom.rebuild_in_place();
-        settle(&mut dom);
+        // Everything drawn from the first render on: the notice appears when
+        // the read fails, before any solve.
+        let mut drawn = format!("{:?}", dom.rebuild_to_vec());
+        drawn.push_str(&settled_output(&mut dom));
         let handle = probe.0.get().unwrap();
         record(&dom, handle, 9_000);
-        let drawn = rendered(&mut dom);
+        drawn.push_str(&rendered(&mut dom));
         assert!(drawn.contains("9.00"), "{drawn}");
+        assert!(
+            drawn.contains("Saved solves could not be read; new solves are not being saved."),
+            "{drawn}"
+        );
         assert_eq!(memory.stored().as_deref(), Some("garbage"));
     }
 
@@ -1196,6 +1322,24 @@ mod tests {
 
     const MARKED: &str = "border-l-4 border-text";
 
+    /// The solves of the 3x3 list that the list highlights, by 1-based number.
+    fn highlighted_numbers(
+        dom: &VirtualDom,
+        handle: SolveLogHandle,
+        highlight: HighlightedSolves,
+    ) -> Vec<usize> {
+        dom.in_runtime(|| {
+            handle.with_log(|log| {
+                log.solves_for(Puzzle::Cube3x3)
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, solve)| highlight.contains(solve.id))
+                    .map(|(index, _)| index + 1)
+                    .collect()
+            })
+        })
+    }
+
     #[test]
     fn pressing_a_statistic_highlights_exactly_its_rows_in_the_list() {
         let (mut dom, probe) = stats_session(&[9_000, 8_000, 7_000, 10_000, 11_000, 9_500, 8_500]);
@@ -1205,49 +1349,24 @@ mod tests {
             (signals.handle, signals.highlight)
         };
         let best_single = row_highlight(&dom, handle, "best single");
-        assert_eq!(best_single.solves.len(), 1);
         let ao5 = row_highlight(&dom, handle, "ao5 current");
-        assert_eq!(ao5.solves.len(), 5);
 
+        // The best single is solve 3 (7.00), and the current ao5 is solves 3
+        // to 7. The state of every row is read back, not the redraw diff.
         dom.in_runtime(|| highlight.toggle(best_single.clone()));
-        let drawn = settled_output(&mut dom);
-        assert_eq!(drawn.matches(MARKED).count(), 1, "{drawn}");
-        assert_eq!(
-            drawn
-                .matches("name: \"aria-pressed\", ns: None, value: Text(\"true\")")
-                .count(),
-            1,
-            "the panel button reports it is pressed: {drawn}"
-        );
+        settle(&mut dom);
+        assert_eq!(highlighted_numbers(&dom, handle, highlight), [3]);
+        assert!(dom.in_runtime(|| highlight.is_pressed(best_single.key)));
 
-        // Another statistic replaces it: the five rows of the ao5 are marked.
+        // Another statistic replaces it.
         dom.in_runtime(|| highlight.toggle(ao5.clone()));
-        let drawn = settled_output(&mut dom);
-        for id in &ao5.solves {
-            assert!(dom.in_runtime(|| highlight.contains(*id)));
-        }
-        // The diff redraws only the rows whose mark changed: those the ao5
-        // adds, not the one the best single already had marked, and the one
-        // the best single loses is cleared.
+        settle(&mut dom);
         assert_eq!(
-            drawn.matches(MARKED).count(),
-            ao5.solves.difference(&best_single.solves).count(),
-            "{drawn}"
+            highlighted_numbers(&dom, handle, highlight),
+            [3, 4, 5, 6, 7]
         );
-        assert_eq!(
-            drawn.matches("border-l-4 border-mantle").count(),
-            best_single.solves.difference(&ao5.solves).count(),
-            "{drawn}"
-        );
-        let marked_now: usize = dom.in_runtime(|| {
-            handle.with_log(|log| {
-                log.solves_for(Puzzle::Cube3x3)
-                    .iter()
-                    .filter(|solve| highlight.contains(solve.id))
-                    .count()
-            })
-        });
-        assert_eq!(marked_now, 5, "exactly the ao5's solves are highlighted");
+        assert!(!dom.in_runtime(|| highlight.is_pressed(best_single.key)));
+        assert!(dom.in_runtime(|| highlight.is_pressed(ao5.key)));
     }
 
     #[test]
@@ -1570,5 +1689,127 @@ mod tests {
             after_setup + 1,
             "one new solve means one recomputation"
         );
+    }
+
+    // ---- another tab changing the stored log ----
+
+    #[test]
+    fn a_log_that_is_ready_goes_read_only_when_another_tab_changes_the_store() {
+        assert_eq!(
+            phase_after_storage_event(SolveLogPhase::Ready),
+            SolveLogPhase::ReadOnly(ReadOnlyReason::ChangedElsewhere)
+        );
+    }
+
+    #[test]
+    fn a_log_that_is_loading_or_already_read_only_keeps_its_phase_on_a_storage_event() {
+        for phase in [
+            SolveLogPhase::Loading,
+            SolveLogPhase::ReadOnly(ReadOnlyReason::Unreadable),
+            SolveLogPhase::ReadOnly(ReadOnlyReason::ChangedElsewhere),
+        ] {
+            assert_eq!(phase_after_storage_event(phase), phase, "{phase:?}");
+        }
+    }
+
+    #[test]
+    fn the_two_read_only_reasons_have_different_notices() {
+        assert_eq!(
+            ReadOnlyReason::Unreadable.notice(),
+            "Saved solves could not be read; new solves are not being saved."
+        );
+        assert_eq!(
+            ReadOnlyReason::ChangedElsewhere.notice(),
+            "Solves were changed in another tab; reload to continue."
+        );
+    }
+
+    #[test]
+    fn a_change_from_another_tab_stops_saving_and_shows_the_notice() {
+        let memory = Memory::new();
+        let probe = Probe::default();
+        let mut dom = VirtualDom::new(ListHarness)
+            .with_root_context(LocalStore::new(memory.clone()))
+            .with_root_context(probe.clone());
+        dom.rebuild_in_place();
+        settle(&mut dom);
+        let handle = probe.0.get().unwrap();
+        record(&dom, handle, 9_000);
+        settle(&mut dom);
+        assert_eq!(dom.in_runtime(|| handle.phase()), SolveLogPhase::Ready);
+        assert_eq!(raw_times(&memory.stored_log().unwrap()), [9_000]);
+
+        // What the receive loop does for a message from the script.
+        dom.in_runtime(|| storage_changed(handle.phase));
+        let drawn = rendered(&mut dom);
+        assert_eq!(
+            dom.in_runtime(|| handle.phase()),
+            SolveLogPhase::ReadOnly(ReadOnlyReason::ChangedElsewhere)
+        );
+        assert!(
+            drawn.contains("Solves were changed in another tab; reload to continue."),
+            "{drawn}"
+        );
+        assert!(
+            !drawn.contains("Saved solves could not be read"),
+            "the notice names the right reason: {drawn}"
+        );
+
+        // This tab still works in memory but no longer writes.
+        record(&dom, handle, 8_000);
+        settle(&mut dom);
+        assert_eq!(raw_times(&snapshot(&dom, handle)), [9_000, 8_000]);
+        assert_eq!(
+            raw_times(&memory.stored_log().unwrap()),
+            [9_000],
+            "the stored log is what the other tab left"
+        );
+    }
+
+    #[test]
+    fn a_storage_event_before_the_log_is_ready_changes_nothing() {
+        let memory = Memory::new().with_closed_reads();
+        let (mut dom, handle) = start(&memory);
+        settle(&mut dom);
+        assert_eq!(dom.in_runtime(|| handle.phase()), SolveLogPhase::Loading);
+        dom.in_runtime(|| storage_changed(handle.phase));
+        assert_eq!(dom.in_runtime(|| handle.phase()), SolveLogPhase::Loading);
+    }
+
+    #[test]
+    fn the_listener_script_hears_storage_events_for_the_solve_log_key_only() {
+        let script = storage_listener_script(&storage_key(SOLVES_STORAGE_NAME));
+        assert!(
+            script.starts_with("const key = \"cubeccino.v1.solves\";"),
+            "{script}"
+        );
+        assert!(script.contains("window.addEventListener(\"storage\", onStorage);"));
+        assert!(script.contains("event.key === key"), "the exact key");
+        assert!(
+            script.contains("event.key === null"),
+            "clear() removes it too"
+        );
+        assert!(script.contains("event.storageArea === window.localStorage"));
+        assert!(script.contains("dioxus.send(\"changed\");"));
+        assert!(script.contains("await dioxus.recv();"));
+        assert!(script.contains("window.removeEventListener(\"storage\", onStorage);"));
+        assert!(script.ends_with("return null;"));
+    }
+
+    #[test]
+    fn the_listener_script_embeds_the_key_as_a_json_string() {
+        let script = storage_listener_script("a\"; alert(1); (\"");
+        assert!(
+            script.starts_with("const key = \"a\\\"; alert(1); (\\\"\";"),
+            "{script}"
+        );
+    }
+
+    #[test]
+    fn the_listener_key_is_the_key_the_log_is_saved_under() {
+        assert_eq!(storage_key(SOLVES_STORAGE_NAME), "cubeccino.v1.solves");
+        let memory = Memory::new();
+        memory.set(&storage_key(SOLVES_STORAGE_NAME), "x".to_owned());
+        assert_eq!(memory.stored().as_deref(), Some("x"));
     }
 }

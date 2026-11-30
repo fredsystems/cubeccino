@@ -359,6 +359,39 @@ fn switch_puzzle(active: ActivePuzzle, value: &str) {
     }
 }
 
+/// How the user last worked the puzzle selector.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum SelectInput {
+    /// With a pointer: the native list was opened by a click or a tap.
+    Pointer,
+    /// With the keyboard, or with nothing seen: the default.
+    #[default]
+    Keyboard,
+}
+
+/// What the selector does with focus once its value has changed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FocusAfterChange {
+    /// Give focus back to the page.
+    Blur,
+    /// Leave focus on the selector.
+    Keep,
+}
+
+/// What to do with focus after a change made with `input`.
+///
+/// A pointer user is done with the selector once they have picked, and a
+/// focused select would keep the page's keys, Space among them, from the
+/// timer. A keyboard user is not: the arrow keys on a closed select change its
+/// value on every press, and blurring would end their selection after the
+/// first.
+const fn focus_after_change(input: SelectInput) -> FocusAfterChange {
+    match input {
+        SelectInput::Pointer => FocusAfterChange::Blur,
+        SelectInput::Keyboard => FocusAfterChange::Keep,
+    }
+}
+
 /// Closes whichever menu is open when an attempt starts.
 ///
 /// The header becomes inert while the timer is active, which would leave an
@@ -377,9 +410,10 @@ fn use_close_menus_when_active(mut open: Signal<OpenMenu>, timer: TimerHandle) {
 ///
 /// It reads the [`ActivePuzzle`] and the [`TimerHandle`] that the app
 /// provides. Choosing a puzzle in the selector writes the active puzzle, and
-/// the scramble, the solve list and the statistics follow it; the selector
-/// then gives up focus so the timer's Space works without a click elsewhere.
-/// It provides which menu is open to the two menus, and closes it when an
+/// the scramble, the solve list and the statistics follow it. A selector
+/// changed with a pointer then gives up focus so the timer's Space works
+/// without a click elsewhere; one changed with the keyboard keeps it. It
+/// provides which menu is open to the two menus, and closes it when an
 /// attempt starts.
 #[component]
 pub fn Header() -> Element {
@@ -388,6 +422,7 @@ pub fn Header() -> Element {
     let open = use_context_provider(|| Signal::new(OpenMenu::Neither));
     use_close_menus_when_active(open, timer);
     let mut selector = use_signal(|| None::<Rc<MountedData>>);
+    let mut select_input = use_signal(SelectInput::default);
     rsx! {
         header { class: "flex items-center gap-4 border-b border-surface0 bg-mantle px-4 py-2",
             h1 { class: "border-b-2 border-accent text-lg font-semibold text-text", "Cubeccino" }
@@ -395,11 +430,16 @@ pub fn Header() -> Element {
                 aria_label: "Puzzle",
                 class: "rounded border border-overlay0 bg-mantle px-2 py-1 text-text {FOCUS_RING}",
                 onmounted: move |event| selector.set(Some(event.data())),
+                onpointerdown: move |_| select_input.set(SelectInput::Pointer),
+                onkeydown: move |_| select_input.set(SelectInput::Keyboard),
                 onchange: move |event| {
                     switch_puzzle(active, &event.value());
-                    // A focused select keeps the page's keys, Space among
-                    // them, so focus goes back to the page.
-                    blur_element(selector(), "puzzle selector");
+                    if focus_after_change(select_input()) == FocusAfterChange::Blur {
+                        blur_element(selector(), "puzzle selector");
+                    }
+                    // The next change is a keyboard one until a pointer says
+                    // otherwise.
+                    select_input.set(SelectInput::Keyboard);
                 },
                 for puzzle in Puzzle::ALL {
                     option {
@@ -831,19 +871,17 @@ mod tests {
     }
 
     #[test]
-    fn both_menus_listen_for_escape_and_for_focus_leaving() {
+    fn both_menus_listen_for_focus_leaving() {
         let probe = PuzzleProbe::default();
         let mut dom = VirtualDom::new(SelectorHarness).with_root_context(probe);
         let drawn = format!("{:?}", dom.rebuild_to_vec());
-        for event in ["keydown", "focusout"] {
-            assert_eq!(
-                drawn
-                    .matches(&format!("NewEventListener {{ name: \"{event}\""))
-                    .count(),
-                2,
-                "one {event} listener on each menu's wrapper: {drawn}"
-            );
-        }
+        assert_eq!(
+            drawn
+                .matches("NewEventListener { name: \"focusout\"")
+                .count(),
+            2,
+            "one focusout listener on each menu's wrapper: {drawn}"
+        );
     }
 
     /// The range input's `max` and `step` are interpolated from the settings
@@ -1002,5 +1040,51 @@ mod tests {
             .next()
             .unwrap();
         assert!(!production.contains("disabled: true"));
+    }
+
+    #[test]
+    fn a_pointer_change_gives_focus_back_and_a_keyboard_change_keeps_it() {
+        assert_eq!(
+            focus_after_change(SelectInput::Pointer),
+            FocusAfterChange::Blur
+        );
+        assert_eq!(
+            focus_after_change(SelectInput::Keyboard),
+            FocusAfterChange::Keep
+        );
+    }
+
+    #[test]
+    fn the_selector_is_worked_by_keyboard_until_a_pointer_says_otherwise() {
+        assert_eq!(SelectInput::default(), SelectInput::Keyboard);
+        assert_eq!(
+            focus_after_change(SelectInput::default()),
+            FocusAfterChange::Keep,
+            "a change with no pointer seen never takes focus away"
+        );
+    }
+
+    /// Both listeners that set the input kind are rendered, so a pointer or a
+    /// key reaches the decision above.
+    #[test]
+    fn the_selector_listens_for_pointer_and_key_input() {
+        let probe = PuzzleProbe::default();
+        let mut dom = VirtualDom::new(SelectorHarness).with_root_context(probe);
+        let drawn = format!("{:?}", dom.rebuild_to_vec());
+        assert_eq!(
+            drawn
+                .matches("NewEventListener { name: \"pointerdown\"")
+                .count(),
+            1,
+            "{drawn}"
+        );
+        // One keydown listener on the selector, one on each menu's wrapper.
+        assert_eq!(
+            drawn
+                .matches("NewEventListener { name: \"keydown\"")
+                .count(),
+            3,
+            "{drawn}"
+        );
     }
 }

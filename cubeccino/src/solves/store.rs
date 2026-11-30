@@ -12,11 +12,11 @@
 //! hand-edited or imported text cannot smuggle in an out-of-range time or an
 //! over-long comment.
 
+use std::collections::{HashMap, HashSet};
+
 use cubeccino_core::{
     Comment, CoreError, Penalty, Puzzle, Session, SessionId, SessionName, Solve, SolveId, UtcMillis,
 };
-use std::collections::{HashMap, HashSet};
-
 use serde::{Deserialize, Serialize};
 
 /// Why a mutation of the log failed.
@@ -42,6 +42,8 @@ pub struct DeletedSolve {
     /// again even if the log has been rearranged, as a merge with the stored
     /// log does.
     after: Option<SolveId>,
+    /// The solve that came just after it, for when the one before is gone too.
+    before: Option<SolveId>,
 }
 
 impl DeletedSolve {
@@ -229,25 +231,29 @@ impl SolveLog {
             .ok_or(SolveLogError::UnknownSolve(id))?;
         let after = index
             .checked_sub(1)
-            .and_then(|before| self.solves.get(before))
+            .and_then(|previous| self.solves.get(previous))
             .map(|solve| solve.id);
+        let before = self.solves.get(index + 1).map(|solve| solve.id);
         Ok(DeletedSolve {
             solve: self.solves.remove(index),
             index,
             after,
+            before,
         })
     }
 
-    /// Puts a deleted solve back just after the solve that preceded it, which
-    /// stays right when the log was rearranged meanwhile. If that solve is
-    /// gone, or the deleted one was first, it goes back at the index it held,
-    /// or at the end if the log has fewer solves now. A solve that is already
-    /// in the log is left alone, so restoring twice does not duplicate it.
+    /// Puts a deleted solve back where it was among its neighbours, which stays
+    /// right when the log was rearranged meanwhile, as a merge with the stored
+    /// log does. It goes just after the solve that preceded it; if that one is
+    /// gone, just before the one that followed it; if both are gone, or it had
+    /// none, at the index it held, or at the end if the log has fewer solves
+    /// now. A solve that is already in the log is left alone, so restoring
+    /// twice does not duplicate it.
     ///
-    /// A merge with the stored log can fold the solve's session into another
-    /// one of the same puzzle while it is deleted. The solve is then pointed at
-    /// that puzzle's default session, so it never comes back belonging to a
-    /// session the log no longer has.
+    /// A merge can also fold the solve's session into another one of the same
+    /// puzzle while it is deleted. The solve is then pointed at that puzzle's
+    /// default session, so it never comes back belonging to a session the log
+    /// no longer has.
     pub fn restore(&mut self, deleted: DeletedSolve) {
         if self.solve(deleted.solve.id).is_some() {
             return;
@@ -266,13 +272,13 @@ impl SolveLog {
             };
             solve.session_id = session.id;
         }
-        let after_predecessor = deleted.after.and_then(|before| {
-            self.solves
-                .iter()
-                .position(|solve| solve.id == before)
-                .map(|position| position + 1)
-        });
-        let index = after_predecessor.unwrap_or_else(|| deleted.index.min(self.solves.len()));
+        let position_of = |wanted: SolveId| self.solves.iter().position(|other| other.id == wanted);
+        let index = deleted
+            .after
+            .and_then(position_of)
+            .map(|position| position + 1)
+            .or_else(|| deleted.before.and_then(position_of))
+            .unwrap_or_else(|| deleted.index.min(self.solves.len()));
         self.solves.insert(index, solve);
     }
 
@@ -746,23 +752,65 @@ mod tests {
     }
 
     #[test]
-    fn restoring_a_first_solve_after_a_merge_uses_its_old_index() {
+    fn restoring_a_first_solve_after_a_merge_goes_before_its_successor() {
         let (mut memory, _, ids) = log_with(Puzzle::Cube3x3, &[1_000, 2_000]);
         let deleted = memory.delete(ids[0]).unwrap();
         let (stored, _, _) = log_with(Puzzle::Cube3x3, &[7_000]);
         memory.merge_loaded(stored);
+        assert_eq!(times(&memory, Puzzle::Cube3x3), [7_000, 2_000]);
         memory.restore(deleted);
-        // It had no predecessor, so the old index, clamped, is the fallback.
-        assert_eq!(times(&memory, Puzzle::Cube3x3), [1_000, 7_000, 2_000]);
+        // It had no predecessor, so it goes before the solve that followed it,
+        // not at its old index 0, which is now the stored solve's.
+        assert_eq!(times(&memory, Puzzle::Cube3x3), [7_000, 1_000, 2_000]);
     }
 
     #[test]
-    fn restoring_falls_back_to_the_index_when_the_predecessor_is_gone_too() {
+    fn restoring_goes_before_the_successor_when_the_predecessor_is_gone_too() {
         let (mut log, _, ids) = log_with(Puzzle::Cube3x3, &[1_000, 2_000, 3_000, 4_000]);
         let deleted = log.delete(ids[2]).unwrap();
         log.delete(ids[1]).unwrap();
         log.restore(deleted);
-        assert_eq!(times(&log, Puzzle::Cube3x3), [1_000, 4_000, 3_000]);
+        assert_eq!(times(&log, Puzzle::Cube3x3), [1_000, 3_000, 4_000]);
+    }
+
+    #[test]
+    fn restoring_falls_back_to_the_index_when_both_neighbours_are_gone() {
+        let (mut log, _, ids) = log_with(Puzzle::Cube3x3, &[1_000, 2_000, 3_000, 4_000]);
+        let deleted = log.delete(ids[2]).unwrap();
+        // Its predecessor and its successor are deleted as well.
+        log.delete(ids[1]).unwrap();
+        log.delete(ids[3]).unwrap();
+        assert_eq!(times(&log, Puzzle::Cube3x3), [1_000]);
+        log.restore(deleted);
+        // The old index 2 is past the end, so it is clamped.
+        assert_eq!(times(&log, Puzzle::Cube3x3), [1_000, 3_000]);
+    }
+
+    /// The neighbours are tried in order, so when both are present but no
+    /// longer next to each other, the predecessor decides.
+    #[test]
+    fn restoring_prefers_the_predecessor_when_both_neighbours_are_present() {
+        let (mut log, _, ids) = log_with(Puzzle::Cube3x3, &[1_000, 2_000, 3_000]);
+        let deleted = log.delete(ids[1]).unwrap();
+        // A solve has since been put between the two former neighbours.
+        let session = log.sessions[0].id;
+        log.solves
+            .insert(1, solve_in(session, Puzzle::Cube3x3, 5_000));
+        assert_eq!(times(&log, Puzzle::Cube3x3), [1_000, 5_000, 3_000]);
+        log.restore(deleted);
+        assert_eq!(times(&log, Puzzle::Cube3x3), [1_000, 2_000, 5_000, 3_000]);
+    }
+
+    #[test]
+    fn a_deleted_last_solve_has_no_successor_and_uses_its_predecessor() {
+        let (mut log, _, ids) = log_with(Puzzle::Cube3x3, &[1_000, 2_000]);
+        let deleted = log.delete(ids[1]).unwrap();
+        assert_eq!(deleted.before, None);
+        assert_eq!(deleted.after, Some(ids[0]));
+        let (stored, _, _) = log_with(Puzzle::Cube3x3, &[7_000]);
+        log.merge_loaded(stored);
+        log.restore(deleted);
+        assert_eq!(times(&log, Puzzle::Cube3x3), [7_000, 1_000, 2_000]);
     }
 
     /// A log as JSON, with `change` applied to its parsed form.

@@ -2088,6 +2088,17 @@ format times itself.
   Static attributes (`role`, `data-timer-surface`, a literal `min`) are not
   visible to headless renders, so those checks stay source assertions, each
   with a comment saying why.
+- Follow-up review of the fixes, batch C:
+  - F1: the puzzle select gives up focus only after a pointer change, so
+    arrow keys still work.
+  - F2: the "New scramble" button is not rendered during an attempt (a
+    same-size stand-in keeps the layout), so a tap there stops the timer.
+  - F3: undo restores after the predecessor, else before the successor,
+    else at the clamped index.
+  - F5: the `Trigger` doc is clarified. F7: a test no longer depends on
+    the redraw count. F8: import order fixed.
+  - The 7.C8 stopgap.
+  - F4 and F6 join 7.C7.
 
 ##### 7.C7 — The input shim's rules have no behavioural tests
 
@@ -2102,6 +2113,14 @@ format times itself.
 - Approach: test the pure decision functions with fixture events, under a
   runtime from the dev shell, run by `cargo xtask test`.
 - Verification: each rule above has a failing-without-it test.
+- Also carries, from the follow-up review:
+  - F4: a window blur while holding during inspection cancels the whole
+    attempt (`Holding` with inspection plus `Cancel` is `Discarded`). An
+    abandoned hold should return to inspecting, which needs a distinct
+    input in `cubeccino-timer`; design it with 3.C4's StackMat input.
+  - F6: checks of static attributes and `key`s that remain source
+    assertions could move to rendered HTML (for example through
+    `dioxus-ssr`).
 - Scheduling: Task 12 (StackMat app integration), which adds the third input
   adapter and reworks the adapter layer next to this shim.
 
@@ -2118,6 +2137,12 @@ format times itself.
   solve.
 - Scheduling: Task 16 (sync and local-data import), which designs the merge
   rules for solves edited in more than one place.
+- Stopgap in Task 7 (7.C6, batch C): a `storage` event on
+  `cubeccino.v1.solves` from another tab puts the log in read-only mode with
+  "Solves were changed in another tab; reload to continue", so nothing is
+  overwritten silently. Merging stays with Task 16. Known gap, left to Task
+  16: a change in another tab while this tab's first read is still pending
+  is ignored, so that read may merge stale data.
 
 ##### 7.C9 — The active puzzle is not persisted
 

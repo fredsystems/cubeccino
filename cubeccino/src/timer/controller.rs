@@ -146,7 +146,15 @@ enum Attempt {
     Announced,
 }
 
-/// Whether the last input left the trigger pressed.
+/// The last edge the controller saw, from any adapter: a press or a release
+/// (a cancel counts as a release).
+///
+/// It is not whether something is physically held. The keyboard and a finger
+/// share it, so a press from one and a release from the other leave it as the
+/// later edge says. That is safe because it only ever delays a configuration
+/// change: [`TimerController::at_rest`] also needs the timer to be `Idle` or
+/// `Stopped`, so a stale `Down` merely keeps a change waiting, and a stray
+/// release in `Idle` is ignored by the timer and puts it back to `Up`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Trigger {
     /// Nothing is pressed.
