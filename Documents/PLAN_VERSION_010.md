@@ -592,6 +592,10 @@ after every input. `cargo deny check` passes with `proptest = "1.12.0"`.
 - Verification: `cargo xtask ci`; `Cargo.lock` unchanged apart from ordering.
 - Scheduling: Task 7, whose first subtask adds the app's dependency edges
   after Tasks 3–5 have merged.
+- **Done** with 5.C2: every member names `cubeccino-core` as
+  `{ workspace = true }`; `Cargo.lock` is unchanged. The other first-party
+  crates get a workspace entry when their first consumer, the app, adds them
+  in 7.1–7.3.
 
 ##### 3.C3 — `TimerConfig` has no serde support
 
@@ -992,6 +996,9 @@ and count, so a wrong count with an equal value fails.
 - Verification: `cargo xtask ci`; `cargo machete`.
 - Scheduling: Task 7, which merges after Tasks 3–6 and adds the app's edges
   to every library crate.
+- **Done** with 3.C2: one pattern, a `[workspace.dependencies]` entry with
+  `path` and `version`, and `{ workspace = true }` in members. `cargo
+  machete` is clean.
 
 ##### 5.C3 — Final review fixes
 
@@ -1587,9 +1594,11 @@ monospace digits).
   `url()` in `main.css` would not follow them. The licences ship as
   `<link rel="license">` assets. All four files appear in the web and desktop
   `dx build` bundles.
-- Deviation: `flake.nix` excludes the two licence files from the pre-commit
-  hooks. `OFL.txt` has upstream trailing white space, which the hook would
-  otherwise rewrite.
+- Deviation: `flake.nix` excludes the font files and the two licence files
+  from the pre-commit hooks. `trailing-whitespace` runs on every file type
+  and rewrote the font binaries on the first commit attempt, and `OFL.txt`
+  has upstream trailing white space. The committed blobs match the upstream
+  SHA-256s.
 - Manual checks for the maintainer: with neither family installed
   (`fc-match` falls back on this host), the UI shows Inter and the digits
   JetBrains Mono on web and desktop, per devtools' rendered-font panel. On
