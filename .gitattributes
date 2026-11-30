@@ -4,3 +4,7 @@
 # StackMat audio captures are exact sample streams -- never normalise them.
 *.wav binary
 cubeccino-stackmat/tests/fixtures/** binary
+
+# Bundled fonts are unmodified upstream files (SIL OFL 1.1) -- never normalise them.
+*.woff2 binary
+*.ttf binary

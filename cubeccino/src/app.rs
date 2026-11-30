@@ -26,6 +26,138 @@ use crate::theme::apply::apply_theme;
 )]
 const MAIN_CSS: Asset = asset!("/assets/main.css");
 
+/// Inter, the upright variable face, as published upstream (woff2).
+///
+/// Declared with `asset!` so the bundler copies it into every renderer's
+/// bundle and [`font_face_css`] can name the URL it ends up at.
+#[expect(
+    clippy::volatile_composites,
+    reason = "Dioxus 0.7's `asset!` (manganis) expands to a `read_volatile` of its `&[u8]` \
+              link-section data so the linker keeps the asset; the read is in third-party \
+              macro code this crate cannot change"
+)]
+const INTER_VARIABLE: Asset = asset!("/assets/fonts/InterVariable.woff2");
+
+/// `JetBrains Mono`, the upright variable face, as published upstream (TTF:
+/// upstream publishes no variable woff2, and converting the format would make
+/// a modified version under the font licence).
+#[expect(
+    clippy::volatile_composites,
+    reason = "Dioxus 0.7's `asset!` (manganis) expands to a `read_volatile` of its `&[u8]` \
+              link-section data so the linker keeps the asset; the read is in third-party \
+              macro code this crate cannot change"
+)]
+const JETBRAINS_MONO_VARIABLE: Asset = asset!("/assets/fonts/JetBrainsMono[wght].ttf");
+
+/// The licence text that covers [`INTER_VARIABLE`].
+///
+/// The SIL Open Font License 1.1 (clause 2) requires every copy of the font
+/// to carry the copyright notice and the licence, so the file is declared as
+/// an asset and referenced from [`App`], which is what makes the bundler ship
+/// it beside the font in every bundle.
+#[expect(
+    clippy::volatile_composites,
+    reason = "Dioxus 0.7's `asset!` (manganis) expands to a `read_volatile` of its `&[u8]` \
+              link-section data so the linker keeps the asset; the read is in third-party \
+              macro code this crate cannot change"
+)]
+const INTER_LICENSE: Asset = asset!("/assets/fonts/LICENSE.txt");
+
+/// The licence text that covers [`JETBRAINS_MONO_VARIABLE`]; see
+/// [`INTER_LICENSE`] for why it is an asset.
+#[expect(
+    clippy::volatile_composites,
+    reason = "Dioxus 0.7's `asset!` (manganis) expands to a `read_volatile` of its `&[u8]` \
+              link-section data so the linker keeps the asset; the read is in third-party \
+              macro code this crate cannot change"
+)]
+const JETBRAINS_MONO_LICENSE: Asset = asset!("/assets/fonts/OFL.txt");
+
+/// The font file formats the bundled faces use, as `@font-face` names them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FontFormat {
+    /// A woff2 file.
+    Woff2,
+    /// A TrueType file.
+    TrueType,
+}
+
+impl FontFormat {
+    /// The value inside `format("...")`.
+    const fn css_name(self) -> &'static str {
+        match self {
+            Self::Woff2 => "woff2",
+            Self::TrueType => "truetype",
+        }
+    }
+}
+
+/// One upright variable face to declare with `@font-face`.
+struct FontFace<'a> {
+    /// The family name, which must be the first name in the matching font
+    /// stack in `styles/main.css`.
+    family: &'a str,
+    /// The URL the bundler serves the file at.
+    url: &'a str,
+    /// The format of the file at `url`.
+    format: FontFormat,
+    /// The lowest and highest weight of the file's `wght` axis.
+    weights: (u16, u16),
+}
+
+impl FontFace<'_> {
+    /// The `@font-face` rule for this face.
+    ///
+    /// `font-display: swap` shows the fallback stack straight away and swaps
+    /// the bundled face in once it has loaded, so text is never held back.
+    ///
+    /// No `font-style` descriptor is written: its initial value in `@font-face`
+    /// is `normal` (CSS Fonts Level 4, the `font-style` descriptor), so the
+    /// rule declares an upright face.
+    fn css(&self) -> String {
+        let Self {
+            family,
+            url,
+            format,
+            weights: (lightest, heaviest),
+        } = self;
+        let format = format.css_name();
+        format!(
+            "@font-face {{\n  font-family: \"{family}\";\n  \
+             font-weight: {lightest} {heaviest};\n  font-display: swap;\n  \
+             src: url(\"{url}\") format(\"{format}\");\n}}\n"
+        )
+    }
+}
+
+/// The `@font-face` rules for the bundled fonts, given the URLs of the files.
+///
+/// The rules are emitted from Rust instead of living in the Tailwind-compiled
+/// `main.css` because the bundler renames each asset with a content hash: a
+/// relative `url()` in `main.css` would keep naming the unhashed file, which is
+/// not served, whereas the URL of an `asset!` is the final one. The family
+/// names are the first entries of `--font-sans` and `--font-mono` in
+/// `styles/main.css`, so the existing stacks pick the faces up and keep their
+/// system fallbacks.
+///
+/// The weight ranges are the files' own `wght` axes: Inter 100 to 900,
+/// `JetBrains Mono` 100 to 800.
+fn font_face_css(inter_url: &str, jetbrains_mono_url: &str) -> String {
+    let inter = FontFace {
+        family: "Inter Variable",
+        url: inter_url,
+        format: FontFormat::Woff2,
+        weights: (100, 900),
+    };
+    let jetbrains_mono = FontFace {
+        family: "JetBrains Mono Variable",
+        url: jetbrains_mono_url,
+        format: FontFormat::TrueType,
+        weights: (100, 800),
+    };
+    format!("{}{}", inter.css(), jetbrains_mono.css())
+}
+
 /// The name the theme is saved under in the [`LocalStore`].
 const THEME_STORAGE_NAME: &str = "theme";
 
@@ -129,7 +261,9 @@ fn should_save(restore: ThemeRestore, settings: ThemeSettings) -> ThemeSave {
 ///
 /// Provides the [`ThemeSettings`] signal and the [`LocalStore`] to the tree,
 /// restores the saved theme, saves each change to it, and keeps the document
-/// root's `data-flavor` / `data-accent` attributes in step with it.
+/// root's `data-flavor` / `data-accent` attributes in step with it. It also
+/// declares the bundled fonts and links their licences so the bundler ships
+/// them.
 #[component]
 pub fn App() -> Element {
     let theme = use_context_provider(|| Signal::new(ThemeSettings::default()));
@@ -141,8 +275,16 @@ pub fn App() -> Element {
     // are rewritten on every change as well as on first render.
     use_effect(move || apply_theme(theme()));
 
+    let font_faces = font_face_css(
+        &INTER_VARIABLE.to_string(),
+        &JETBRAINS_MONO_VARIABLE.to_string(),
+    );
+
     rsx! {
         document::Stylesheet { href: MAIN_CSS }
+        document::Style { "{font_faces}" }
+        document::Link { rel: "license", href: INTER_LICENSE }
+        document::Link { rel: "license", href: JETBRAINS_MONO_LICENSE }
         layout::Layout {}
     }
 }
@@ -206,6 +348,73 @@ mod tests {
     use super::*;
     use crate::storage::StorageError;
     use crate::theme::{Accent, Flavor};
+
+    /// The first family named in the `property` custom property of
+    /// `styles/main.css`.
+    fn first_family(property: &str) -> &'static str {
+        let css = include_str!("../styles/main.css");
+        let declaration = css
+            .split(&format!("{property}:"))
+            .nth(1)
+            .expect("main.css declares the font property");
+        let value = declaration
+            .split(';')
+            .next()
+            .expect("the declaration ends with a semicolon");
+        value
+            .split('"')
+            .nth(1)
+            .expect("the stack starts with a quoted family")
+    }
+
+    /// The `@font-face` rule that declares `family`.
+    fn rule_for(css: &str, family: &str) -> String {
+        let declaration = format!("font-family: \"{family}\";");
+        css.split("@font-face")
+            .find(|rule| rule.contains(&declaration))
+            .map(str::to_owned)
+            .expect("a rule declares the family")
+    }
+
+    #[test]
+    fn font_faces_are_named_after_the_first_family_of_each_stack() {
+        let css = font_face_css("/assets/inter.woff2", "/assets/mono.ttf");
+        let sans = first_family("--font-sans");
+        let mono = first_family("--font-mono");
+
+        assert_eq!(sans, "Inter Variable");
+        assert_eq!(mono, "JetBrains Mono Variable");
+        assert!(rule_for(&css, sans).contains("/assets/inter.woff2"));
+        assert!(rule_for(&css, mono).contains("/assets/mono.ttf"));
+    }
+
+    #[test]
+    fn font_faces_swap_and_declare_the_format_of_each_file() {
+        let css = font_face_css("/assets/inter.woff2", "/assets/mono.ttf");
+
+        let inter = rule_for(&css, first_family("--font-sans"));
+        assert!(inter.contains("font-display: swap;"));
+        assert!(inter.contains("format(\"woff2\")"));
+        assert!(!inter.contains("format(\"truetype\")"));
+
+        let mono = rule_for(&css, first_family("--font-mono"));
+        assert!(mono.contains("font-display: swap;"));
+        assert!(mono.contains("format(\"truetype\")"));
+        assert!(!mono.contains("format(\"woff2\")"));
+    }
+
+    #[test]
+    fn font_faces_are_upright_and_cover_each_files_weight_axis() {
+        let css = font_face_css("/assets/inter.woff2", "/assets/mono.ttf");
+
+        let inter = rule_for(&css, "Inter Variable");
+        assert!(!inter.contains("italic") && !inter.contains("oblique"));
+        assert!(inter.contains("font-weight: 100 900;"));
+
+        let mono = rule_for(&css, "JetBrains Mono Variable");
+        assert!(!mono.contains("italic") && !mono.contains("oblique"));
+        assert!(mono.contains("font-weight: 100 800;"));
+    }
 
     fn latte() -> ThemeSettings {
         ThemeSettings {

@@ -1558,6 +1558,15 @@ Approach (maintainer-approved):
   desktop and mobile resolve them offline; keep the existing fallback stacks.
   Upright faces only unless an italic is used.
 
+Revision (maintainer, 2026-11-29): JetBrains Mono `v2.304`, the latest tag,
+publishes its variable font only as TTF (`fonts/variable/JetBrainsMono[wght].ttf`);
+its `woff2` files are static single weights. Converting the TTF to `woff2` would
+make it a Modified Version, so the unmodified variable TTF ships with
+`format("truetype")`. Inter ships `web/InterVariable.woff2` from `v4.1`.
+Upright faces only. The orchestrator checked the `name` tables with fontTools:
+both fonts are variable, and their copyright (ID 0) and licence (IDs 13 and 14)
+strings match the licence files.
+
 Verification: the app renders Inter and JetBrains Mono with the system fonts
 absent (for example a browser profile with `font.system.whitelist` or a
 container without them; or `fc-match` evidence plus a devtools check that the
@@ -1565,6 +1574,27 @@ bundled face is used); `cargo xtask ci` green.
 
 Scheduling: Task 7, first, before 7.2 (the timer display depends on the
 monospace digits).
+
+**Done (2026-11-29).**
+
+- Files: `InterVariable.woff2` (`v4.1`) and `JetBrainsMono[wght].ttf`
+  (`v2.304`), unmodified, with `LICENSE.txt` and `OFL.txt` byte-identical to
+  their tags. URLs, archive and file SHA-256s, and the fontTools name-table
+  strings are in `cubeccino/assets/fonts/README.md`.
+- Loading: `@font-face` rules (weights 100–900 and 100–800, no `font-style`,
+  so upright) are emitted from `app.rs` through `document::Style` with
+  `asset!` URLs, because the bundler hashes asset names and a relative
+  `url()` in `main.css` would not follow them. The licences ship as
+  `<link rel="license">` assets. All four files appear in the web and desktop
+  `dx build` bundles.
+- Deviation: `flake.nix` excludes the two licence files from the pre-commit
+  hooks. `OFL.txt` has upstream trailing white space, which the hook would
+  otherwise rewrite.
+- Manual checks for the maintainer: with neither family installed
+  (`fc-match` falls back on this host), the UI shows Inter and the digits
+  JetBrains Mono on web and desktop, per devtools' rendered-font panel. On
+  desktop, also confirm that the bracketed `JetBrainsMono[wght]` URL loads;
+  the desktop asset handler does not percent-decode paths.
 
 ---
 
@@ -1668,6 +1698,36 @@ applied to the controller's `TimerConfig`. Time precision is
 `cubeccino_core::Precision`, and all time text goes through
 `cubeccino_core::format_result` and `format_average`. The app does not
 format times itself.
+
+#### Cleanup entries (Task 7)
+
+##### 7.C1 — Timer-state colours fail contrast in Latte
+
+- Surface point: Task 7 planning, before 7.2 (the first use of the
+  `text-timer-*` tokens).
+- Impact: `timer-ready` (green) and `timer-inspecting` (yellow) fall below
+  even the 3:1 large-text threshold on `base` in Latte, against the theming
+  skill's contrast rule. Contrast on `base`:
+
+  | Token                       | Latte | Frappé | Macchiato | Mocha |
+  | --------------------------- | ----- | ------ | --------- | ----- |
+  | `timer-holding` (red)       | 4.80  | 4.65   | 5.96      | 7.08  |
+  | `timer-ready` (green)       | 2.96  | 7.10   | 9.17      | 11.03 |
+  | `timer-inspecting` (yellow) | 2.31  | 7.62   | 10.20     | 12.91 |
+  | Latte `teal`                | 3.31  | —      | —         | —     |
+  | Latte `maroon`              | 3.48  | —      | —         | —     |
+
+- Decision (maintainer, 2026-11-29): the timer digits are large text (3:1,
+  WCAG 2.2 success criterion 1.4.3). In Latte only, `timer-ready` maps to
+  `teal` and `timer-inspecting` to `maroon`; the other flavours are
+  unchanged. Every state also carries a text label, so the state is not
+  conveyed by colour alone.
+- Scope of fix: `cubeccino/styles/main.css` (a Latte override of the two
+  semantic tokens), the contrast test in `cubeccino/src/layout/mod.rs`.
+- Verification: a large-text contrast check of every timer-state token on
+  `base` in all four flavours, resolving the Latte overrides; `cargo xtask
+  test`.
+- Scheduling: Task 7, with 7.2 (the timer display).
 
 ---
 

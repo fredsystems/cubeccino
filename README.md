@@ -38,3 +38,7 @@ access in the browser needs HTTPS (or `localhost`).
 ## License
 
 MIT. See [LICENSE](LICENSE).
+
+The exception is `cubeccino/assets/fonts/`, which contains Inter and
+JetBrains Mono under the SIL Open Font License 1.1 (see the licence files
+there), not the repository's MIT licence.
