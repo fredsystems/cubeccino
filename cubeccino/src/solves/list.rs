@@ -27,6 +27,19 @@ const LONG_WINDOW: Window = Window::AverageOf(12);
 pub(super) const ROW_FOCUS_RING: &str =
     "focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-accent";
 
+#[cfg(test)]
+thread_local! {
+    /// How many times [`list_rows`] has run on this thread: a seam so a test
+    /// can see how often the component recomputes its rows.
+    static ROW_COMPUTATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How many times [`list_rows`] has run on this thread.
+#[cfg(test)]
+pub fn row_computations() -> usize {
+    ROW_COMPUTATIONS.with(std::cell::Cell::get)
+}
+
 /// A mark beside a time that its penalty explains.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RowBadge {
@@ -60,6 +73,8 @@ pub struct ListRow {
 /// statistics crate's rolling pass, not once per row.
 #[must_use]
 pub fn list_rows(solves: &[&Solve], precision: Precision) -> Vec<ListRow> {
+    #[cfg(test)]
+    ROW_COMPUTATIONS.with(|count| count.set(count.get() + 1));
     let recorded = recorded_results(solves, precision);
     let text = |average: Option<AverageResult>| average.map(|average| average.format(precision));
     let ao5 = rolling_averages(&recorded, SHORT_WINDOW);
@@ -373,22 +388,11 @@ mod tests {
     }
 
     #[test]
-    fn the_list_renders_a_thousand_rows_with_one_rolling_pass_per_window() {
+    fn a_thousand_solves_make_a_thousand_rows_numbered_from_the_newest() {
         let solves = plain(&vec![9_876; 1_000]);
         let rows = rows_for(&solves, H);
         assert_eq!(rows.len(), 1_000);
         assert_eq!(rows[0].number, 1_000);
         assert_eq!(rows[999].number, 1);
-    }
-
-    #[test]
-    fn rows_are_not_computed_per_render_in_the_component() {
-        let production = include_str!("list.rs")
-            .split("#[cfg(test)]")
-            .next()
-            .unwrap();
-        // The memo is the only caller of `list_rows` besides its definition.
-        assert_eq!(production.matches("list_rows(").count(), 2);
-        assert!(production.contains("use_memo"));
     }
 }

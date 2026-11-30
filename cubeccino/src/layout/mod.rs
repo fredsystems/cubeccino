@@ -120,7 +120,8 @@ mod tests {
     /// The generated palette that defines every flavour's colours.
     const CATPPUCCIN_CSS: &str = include_str!("../../styles/catppuccin.css");
 
-    /// The stylesheet that maps the semantic timer tokens to palette colours.
+    /// The stylesheet that maps the semantic tokens (timer states and cube
+    /// stickers) to palette colours, with the Latte overrides.
     const MAIN_CSS: &str = include_str!("../../styles/main.css");
 
     /// The WCAG 2.2 AA minimum contrast ratio for normal-size text
@@ -154,11 +155,12 @@ mod tests {
     /// Every text and background token pair the layout renders, as
     /// `(what it styles, text token, background token)`.
     ///
-    /// This must list every text/background pair used in `layout/` and
-    /// `app.rs` and `timer/`, including hover states: a new pair that is not
+    /// This must list every text/background pair used in the files of
+    /// [`SCANNED_SOURCES`], including hover states: a new pair that is not
     /// listed here escapes the contrast check. The timer digits are not here:
     /// they are large text, checked against [`LARGE_TEXT_CONTRAST`] for every
-    /// timer state instead.
+    /// timer state instead, and the sticker colours are graphics, checked
+    /// against [`GRAPHICAL_CONTRAST`].
     const TEXT_BACKGROUND_PAIRS: [(&str, &str, &str); 19] = [
         ("page text", "text", "base"),
         ("timer label", "subtext1", "base"),
@@ -176,7 +178,7 @@ mod tests {
         ("selected flavour button", "text", "base"),
         ("sidebar handle label", "subtext1", "mantle"),
         ("sidebar headings", "text", "mantle"),
-        ("solves placeholder", "subtext1", "mantle"),
+        ("solve list muted text", "subtext1", "mantle"),
         ("statistic names", "subtext1", "mantle"),
         ("statistic values", "text", "mantle"),
     ];

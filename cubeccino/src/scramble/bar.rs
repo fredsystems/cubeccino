@@ -51,7 +51,9 @@ pub fn ScrambleBar() -> Element {
 mod tests {
     /// A tap on the scramble text is a tap on the timer surface, so the bar
     /// must not opt out of the input shim; the shim already leaves the button
-    /// itself alone.
+    /// itself alone. The attribute would be a literal, so it would sit in the
+    /// element template, which a mutation list does not print: the source is
+    /// checked.
     #[test]
     fn the_bar_does_not_opt_out_of_the_timer_surface() {
         let production = include_str!("bar.rs")

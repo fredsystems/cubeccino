@@ -2080,6 +2080,14 @@ format times itself.
 - Verification: a test per behaviour fix, shown to fail without it;
   `cargo xtask ci`.
 - Scheduling: Task 7, before the final report.
+- **Done.** Batch A is in 9525cdf. It also fixed a defect found while
+  testing R12: `restore` could bring back a solve owning a session that a
+  merge had folded away, which R9 would then refuse on the next load. Such a
+  solve now joins the puzzle's default session. Batch B followed in a
+  separate commit.
+  Static attributes (`role`, `data-timer-surface`, a literal `min`) are not
+  visible to headless renders, so those checks stay source assertions, each
+  with a comment saying why.
 
 ##### 7.C7 — The input shim's rules have no behavioural tests
 

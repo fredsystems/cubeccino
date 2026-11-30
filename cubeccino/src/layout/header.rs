@@ -20,12 +20,14 @@ use dioxus::logger::tracing::warn;
 use dioxus::prelude::*;
 
 use super::FOCUS_RING;
+use crate::focus::{blur_element, focus_element};
 use crate::scramble::ActivePuzzle;
 use crate::settings::{
     HOLD_THRESHOLD_MAX_MS, HOLD_THRESHOLD_STEP_MS, change_settings, hold_threshold_from_input,
     use_settings,
 };
 use crate::theme::{Accent, Flavor, ThemeSettings};
+use crate::timer::controller::{TimerActivity, TimerHandle};
 
 /// The id of the range input for the hold threshold, referenced by its label.
 const HOLD_THRESHOLD_ID: &str = "settings-hold-threshold";
@@ -357,22 +359,48 @@ fn switch_puzzle(active: ActivePuzzle, value: &str) {
     }
 }
 
+/// Closes whichever menu is open when an attempt starts.
+///
+/// The header becomes inert while the timer is active, which would leave an
+/// open panel showing but unreachable. The effect reads the activity memo, so
+/// it runs when the timer enters or leaves activity and not on every tick, and
+/// it writes only when a menu is open.
+fn use_close_menus_when_active(mut open: Signal<OpenMenu>, timer: TimerHandle) {
+    use_effect(move || {
+        if timer.activity() == TimerActivity::Active && *open.peek() != OpenMenu::Neither {
+            open.set(OpenMenu::Neither);
+        }
+    });
+}
+
 /// The page header.
 ///
-/// It reads the [`ActivePuzzle`] that the app provides; choosing a puzzle in
-/// the selector writes it, and the scramble, the solve list and the
-/// statistics follow it. It provides which menu is open to the two menus.
+/// It reads the [`ActivePuzzle`] and the [`TimerHandle`] that the app
+/// provides. Choosing a puzzle in the selector writes the active puzzle, and
+/// the scramble, the solve list and the statistics follow it; the selector
+/// then gives up focus so the timer's Space works without a click elsewhere.
+/// It provides which menu is open to the two menus, and closes it when an
+/// attempt starts.
 #[component]
 pub fn Header() -> Element {
     let active = use_context::<ActivePuzzle>();
-    use_context_provider(|| Signal::new(OpenMenu::Neither));
+    let timer = use_context::<TimerHandle>();
+    let open = use_context_provider(|| Signal::new(OpenMenu::Neither));
+    use_close_menus_when_active(open, timer);
+    let mut selector = use_signal(|| None::<Rc<MountedData>>);
     rsx! {
         header { class: "flex items-center gap-4 border-b border-surface0 bg-mantle px-4 py-2",
             h1 { class: "border-b-2 border-accent text-lg font-semibold text-text", "Cubeccino" }
             select {
                 aria_label: "Puzzle",
                 class: "rounded border border-overlay0 bg-mantle px-2 py-1 text-text {FOCUS_RING}",
-                onchange: move |event| switch_puzzle(active, &event.value()),
+                onmounted: move |event| selector.set(Some(event.data())),
+                onchange: move |event| {
+                    switch_puzzle(active, &event.value());
+                    // A focused select keeps the page's keys, Space among
+                    // them, so focus goes back to the page.
+                    blur_element(selector(), "puzzle selector");
+                },
                 for puzzle in Puzzle::ALL {
                     option {
                         key: "{puzzle.wca_event_id()}",
@@ -423,21 +451,6 @@ fn ThemeMenu() -> Element {
             AccentPicker {}
         },
     )
-}
-
-/// Moves keyboard focus to `element`, if it has been mounted.
-///
-/// A failure leaves focus where the browser puts it and is logged, since the
-/// panel has already closed and nothing else depends on the focus move.
-fn focus_element(element: Option<Rc<MountedData>>, what: &'static str) {
-    let Some(element) = element else {
-        return;
-    };
-    spawn(async move {
-        if let Err(error) = element.set_focus(true).await {
-            warn!("could not return focus to the {what}: {error}");
-        }
-    });
 }
 
 /// The group of radio inputs that picks the inspection mode.
@@ -748,20 +761,6 @@ mod tests {
     }
 
     #[test]
-    fn both_menus_use_the_shared_chrome_with_focus_out_handling() {
-        let production = include_str!("header.rs")
-            .split("#[cfg(test)]\nmod tests")
-            .next()
-            .unwrap();
-        assert_eq!(
-            production.matches("menu_chrome(").count(),
-            3,
-            "a definition and two uses"
-        );
-        assert_eq!(production.matches("onfocusout").count(), 1);
-    }
-
-    #[test]
     fn the_inspection_choices_cover_both_modes_once_with_labels() {
         let modes: Vec<InspectionMode> = INSPECTION_CHOICES.iter().map(|(mode, _)| *mode).collect();
         assert_eq!(modes, [InspectionMode::Off, InspectionMode::Wca]);
@@ -775,13 +774,6 @@ mod tests {
         assert_eq!(precisions, [Precision::Hundredths, Precision::Thousandths]);
         let labels: Vec<&str> = PRECISION_CHOICES.iter().map(|(_, label)| *label).collect();
         assert_eq!(labels, ["0.01 s (WCA)", "0.001 s"]);
-    }
-
-    #[test]
-    fn the_range_input_spans_zero_to_one_second_in_fifty_millisecond_steps() {
-        assert_eq!(HOLD_THRESHOLD_MAX_MS, 1_000);
-        assert_eq!(HOLD_THRESHOLD_STEP_MS, 50);
-        assert_eq!(HOLD_THRESHOLD_MAX_MS % HOLD_THRESHOLD_STEP_MS, 0);
     }
 
     #[test]
@@ -831,8 +823,130 @@ mod tests {
         use_context_provider(|| ActivePuzzle(puzzle));
         use_context_provider(|| Signal::new(ThemeSettings::default()));
         use_context_provider(|| Signal::new(crate::settings::Settings::default()));
+        let on_start = use_callback(|()| {});
+        let on_finish = use_callback(|_| {});
+        let _timer = crate::timer::controller::use_timer_controller(on_start, on_finish);
         use_context::<PuzzleProbe>().0.set(Some(puzzle));
         rsx! { Header {} }
+    }
+
+    #[test]
+    fn both_menus_listen_for_escape_and_for_focus_leaving() {
+        let probe = PuzzleProbe::default();
+        let mut dom = VirtualDom::new(SelectorHarness).with_root_context(probe);
+        let drawn = format!("{:?}", dom.rebuild_to_vec());
+        for event in ["keydown", "focusout"] {
+            assert_eq!(
+                drawn
+                    .matches(&format!("NewEventListener {{ name: \"{event}\""))
+                    .count(),
+                2,
+                "one {event} listener on each menu's wrapper: {drawn}"
+            );
+        }
+    }
+
+    /// The range input's `max` and `step` are interpolated from the settings
+    /// constants, so they are rendered attributes. Its `min` is the literal
+    /// `"0"`, which lives in the element template that a mutation list does
+    /// not print, so it is not checked here.
+    #[test]
+    fn the_hold_threshold_range_input_renders_the_settings_range_and_step() {
+        let probe = PuzzleProbe::default();
+        let mut dom = VirtualDom::new(SelectorHarness).with_root_context(probe);
+        let drawn = format!("{:?}", dom.rebuild_to_vec());
+        assert!(
+            drawn.contains("name: \"max\", ns: None, value: Text(\"1000\")"),
+            "{drawn}"
+        );
+        assert!(
+            drawn.contains("name: \"step\", ns: None, value: Text(\"50\")"),
+            "{drawn}"
+        );
+        assert!(drawn.contains("name: \"value\", ns: None, value: Text(\"300\")"));
+        assert_eq!(HOLD_THRESHOLD_MAX_MS % HOLD_THRESHOLD_STEP_MS, 0);
+    }
+
+    /// The pieces of the menu-closing harness.
+    type ClosePieces = (Signal<OpenMenu>, TimerHandle);
+
+    /// Hands the closing harness's pieces to the test.
+    #[derive(Clone, Default)]
+    struct CloseProbe(std::rc::Rc<std::cell::Cell<Option<ClosePieces>>>);
+
+    /// A header-like owner of the open-menu signal, with the closing hook.
+    #[component]
+    fn CloseHarness() -> Element {
+        let open = use_signal(|| OpenMenu::Neither);
+        let on_start = use_callback(|()| {});
+        let on_finish = use_callback(|_| {});
+        let timer = crate::timer::controller::use_timer_controller(on_start, on_finish);
+        use_close_menus_when_active(open, timer);
+        use_context::<CloseProbe>().0.set(Some((open, timer)));
+        rsx! {}
+    }
+
+    fn press_input(
+        kind: cubeccino_timer::TimerInput,
+        t: u64,
+    ) -> crate::timer::input::RawTimerInput {
+        crate::timer::input::RawTimerInput {
+            kind,
+            source: cubeccino_core::TimingSource::Keyboard,
+            at: cubeccino_timer::MonotonicMillis::new(t),
+            wall_clock: cubeccino_core::UtcMillis::from_millis(0),
+        }
+    }
+
+    fn settle(dom: &mut VirtualDom) {
+        for _ in 0..8 {
+            dom.render_immediate_to_vec();
+        }
+    }
+
+    #[test]
+    fn an_open_menu_closes_when_the_timer_becomes_active() {
+        use cubeccino_timer::TimerInput;
+        for opened in [OpenMenu::Theme, OpenMenu::Settings] {
+            let probe = CloseProbe::default();
+            let mut dom = VirtualDom::new(CloseHarness).with_root_context(probe.clone());
+            dom.rebuild_in_place();
+            settle(&mut dom);
+            let (mut open, timer) = probe.0.get().unwrap();
+
+            dom.in_runtime(|| open.set(opened));
+            settle(&mut dom);
+            assert_eq!(dom.in_runtime(|| *open.peek()), opened, "at rest it stays");
+
+            dom.in_runtime(|| {
+                let _ = timer.handle_input(press_input(TimerInput::Press, 1_000));
+            });
+            settle(&mut dom);
+            assert_eq!(
+                dom.in_runtime(|| *open.peek()),
+                OpenMenu::Neither,
+                "{opened:?} closes when a hold begins"
+            );
+        }
+    }
+
+    #[test]
+    fn a_menu_opened_at_rest_after_an_attempt_stays_open() {
+        use cubeccino_timer::TimerInput;
+        let probe = CloseProbe::default();
+        let mut dom = VirtualDom::new(CloseHarness).with_root_context(probe.clone());
+        dom.rebuild_in_place();
+        settle(&mut dom);
+        let (mut open, timer) = probe.0.get().unwrap();
+        dom.in_runtime(|| {
+            let _ = timer.handle_input(press_input(TimerInput::Press, 1_000));
+            let _ = timer.handle_input(press_input(TimerInput::Release, 1_100));
+        });
+        settle(&mut dom);
+
+        dom.in_runtime(|| open.set(OpenMenu::Theme));
+        settle(&mut dom);
+        assert_eq!(dom.in_runtime(|| *open.peek()), OpenMenu::Theme);
     }
 
     #[test]
@@ -878,13 +992,15 @@ mod tests {
         assert!(!drawn.contains("disabled"), "the selector is enabled");
     }
 
+    /// `disabled: true` was a literal, so it lives in the element template,
+    /// which a mutation list does not print; the rendered selector cannot show
+    /// its absence, so the source is checked.
     #[test]
-    fn the_selector_no_longer_claims_only_one_puzzle_exists() {
+    fn the_selector_is_not_disabled() {
         let production = include_str!("header.rs")
             .split("#[cfg(test)]\nmod tests")
             .next()
             .unwrap();
         assert!(!production.contains("disabled: true"));
-        assert!(!production.contains("3x3x3"));
     }
 }

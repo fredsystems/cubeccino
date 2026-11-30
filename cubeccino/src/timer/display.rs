@@ -20,16 +20,6 @@ use dioxus::prelude::*;
 use super::controller::{LastSolve, TimerHandle};
 use crate::settings::use_precision;
 
-/// Zero milliseconds, shown before the first solve and while holding.
-///
-/// `from_millis` only fails above [`SolveTime::MAX`], which zero never is, so
-/// the fallback is not reached; it is a value rather than a panic so no path
-/// in production code can panic. (A `const` would be cleaner, but a `Result`
-/// holding a `CoreError` cannot be matched in a constant.)
-fn zero_time() -> SolveTime {
-    SolveTime::from_millis(0).unwrap_or(SolveTime::MAX)
-}
-
 /// Milliseconds in a second, for the inspection countdown.
 const MILLIS_PER_SECOND: i64 = 1_000;
 
@@ -121,14 +111,14 @@ pub fn display_model(
 ) -> DisplayModel {
     let countdown_or_zero = || {
         view.inspection.map_or_else(
-            || time_text(zero_time(), precision),
+            || time_text(SolveTime::ZERO, precision),
             |inspection| inspection_digits(inspection, precision),
         )
     };
     let last_digits = || last.map(|last| format_result(last.result, precision));
     match view.phase {
         TimerPhase::Idle => DisplayModel {
-            digits: last_digits().unwrap_or_else(|| time_text(zero_time(), precision)),
+            digits: last_digits().unwrap_or_else(|| time_text(SolveTime::ZERO, precision)),
             tone: TimerTone::Idle,
             label: penalty_label(last).map(str::to_owned),
         },
@@ -152,13 +142,13 @@ pub fn display_model(
             ),
         },
         TimerPhase::Running => DisplayModel {
-            digits: time_text(view.elapsed.unwrap_or_else(zero_time), precision),
+            digits: time_text(view.elapsed.unwrap_or(SolveTime::ZERO), precision),
             tone: TimerTone::Running,
             label: None,
         },
         TimerPhase::Stopped => DisplayModel {
             digits: last_digits()
-                .unwrap_or_else(|| time_text(view.elapsed.unwrap_or_else(zero_time), precision)),
+                .unwrap_or_else(|| time_text(view.elapsed.unwrap_or(SolveTime::ZERO), precision)),
             tone: TimerTone::Idle,
             label: penalty_label(last).map(str::to_owned),
         },
@@ -191,7 +181,7 @@ fn inspection_digits(inspection: InspectionView, precision: Precision) -> String
         Penalty::Dnf => DNF_LABEL.to_owned(),
         // The penalty begins exactly when the remaining time reaches zero, so
         // this arm is not reached; it reads as the zero it is.
-        Penalty::None => time_text(zero_time(), precision),
+        Penalty::None => time_text(SolveTime::ZERO, precision),
     }
 }
 
@@ -339,11 +329,6 @@ mod tests {
             elapsed: None,
             inspection: Some(inspection_view(remaining_ms)),
         }
-    }
-
-    #[test]
-    fn zero_time_is_zero_milliseconds() {
-        assert_eq!(zero_time().millis(), 0);
     }
 
     #[test]

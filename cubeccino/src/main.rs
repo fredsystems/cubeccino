@@ -16,6 +16,7 @@
 //! `cubeccino-architecture` skill).
 
 mod app;
+mod focus;
 mod layout;
 mod scramble;
 mod settings;

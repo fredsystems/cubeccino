@@ -83,7 +83,9 @@ pub fn draw_scramble<R: Rng + ?Sized>(
 
 /// The puzzle being timed, shared through context.
 ///
-/// The header's puzzle selector will write it; until then it stays 3x3.
+/// The app starts it at 3x3 and the header's puzzle selector writes it. The
+/// scramble, the solve list and the statistics follow it. It is not saved
+/// between runs.
 #[derive(Clone, Copy)]
 pub struct ActivePuzzle(pub Signal<Puzzle>);
 

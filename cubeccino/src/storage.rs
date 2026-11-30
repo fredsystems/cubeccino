@@ -112,8 +112,10 @@ impl StorageBackend for EvalStorage {
 /// Decodes the stored text `raw` of the value under `key`.
 ///
 /// Text that is not valid JSON, or is valid JSON of another shape, is logged
-/// and treated as absent: a hand-edited or outdated value must not stop the
-/// app starting.
+/// and gives `None`. [`LocalStore::load`] reports that as nothing saved, so a
+/// hand-edited or outdated value does not stop the app starting;
+/// [`LocalStore::load_checked`] reports it as [`LoadOutcome::Unreadable`], so a
+/// caller that writes the value back can leave the stored text alone.
 fn decode<T: DeserializeOwned>(key: &str, raw: &str) -> Option<T> {
     match serde_json::from_str(raw) {
         Ok(value) => Some(value),

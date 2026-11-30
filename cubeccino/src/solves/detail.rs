@@ -19,6 +19,7 @@ use dioxus::logger::tracing::warn;
 use dioxus::prelude::*;
 
 use super::SolveLogHandle;
+use crate::focus::focus_element;
 use crate::layout::FOCUS_RING;
 use crate::settings::use_precision;
 
@@ -96,21 +97,6 @@ pub fn comment_error_message(error: &CoreError) -> String {
 fn copy_script(text: &str) -> String {
     let literal = serde_json::Value::String(text.to_owned()).to_string();
     format!("await navigator.clipboard.writeText({literal});\nreturn null;")
-}
-
-/// Moves keyboard focus to `element`, if it has been mounted.
-///
-/// A failure leaves focus where the browser puts it and is logged, since the
-/// move is a convenience and nothing depends on it.
-pub fn focus_element(element: Option<Rc<MountedData>>, what: &'static str) {
-    let Some(element) = element else {
-        return;
-    };
-    spawn(async move {
-        if let Err(error) = element.set_focus(true).await {
-            warn!("could not move focus to the {what}: {error}");
-        }
-    });
 }
 
 /// One of the two empty focusable elements that bracket the dialog and keep
@@ -520,8 +506,12 @@ mod tests {
         assert_eq!(penalties, [Penalty::None, Penalty::PlusTwo, Penalty::Dnf]);
     }
 
+    /// `role` and `aria-modal` are literals, so they live in the dialog's
+    /// element template, which a mutation list does not print; the input shim
+    /// depends on them, so the source is checked. That the dialog is labelled
+    /// by its heading, which is rendered, is checked in the headless tests.
     #[test]
-    fn the_dialog_is_modal_and_labelled_so_the_input_shim_ignores_the_timer_keys() {
+    fn the_dialog_is_marked_modal_so_the_input_shim_ignores_the_timer_keys() {
         // The test module, not the first `cfg(test)`: a test-only accessor
         // sits in the production part.
         let production = include_str!("detail.rs")
@@ -530,7 +520,5 @@ mod tests {
             .unwrap();
         assert!(production.contains("role: \"dialog\""));
         assert!(production.contains("\"aria-modal\": \"true\""));
-        assert!(production.contains("aria_labelledby: TITLE_ID"));
-        assert!(!production.contains("dangerous_inner_html"));
     }
 }

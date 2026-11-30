@@ -357,6 +357,10 @@ mod tests {
 
     /// The preview cube is computed when a scramble is drawn and only read by
     /// the components, so rendering never replays a scramble's moves.
+    ///
+    /// This is a check of the source: the function that would replay the moves
+    /// is in another crate, so a test cannot count its calls without a seam
+    /// there, and the guard is that the components never mention it.
     #[test]
     fn the_components_read_the_stored_preview_and_never_compute_one() {
         let sources = [

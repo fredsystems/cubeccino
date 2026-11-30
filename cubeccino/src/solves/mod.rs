@@ -95,7 +95,8 @@ fn save_decision(phase: SolveLogPhase, log: &SolveLog, stored: Option<&SolveLog>
 /// Records a finished solve of `puzzle` with the scramble it was solved from.
 ///
 /// The solve joins the puzzle's default session, which is created on demand
-/// with the id from `new_session`. No cube is selected yet.
+/// with the id from `new_session`. There is no cube selection, so the solve has
+/// no cube.
 ///
 /// # Errors
 ///
@@ -1211,9 +1212,12 @@ mod tests {
         dom.in_runtime(|| highlight.toggle(best_single.clone()));
         let drawn = settled_output(&mut dom);
         assert_eq!(drawn.matches(MARKED).count(), 1, "{drawn}");
-        assert!(
-            drawn.contains("aria-pressed"),
-            "the panel button reports it is pressed"
+        assert_eq!(
+            drawn
+                .matches("name: \"aria-pressed\", ns: None, value: Text(\"true\")")
+                .count(),
+            1,
+            "the panel button reports it is pressed: {drawn}"
         );
 
         // Another statistic replaces it: the five rows of the ao5 are marked.
@@ -1222,7 +1226,19 @@ mod tests {
         for id in &ao5.solves {
             assert!(dom.in_runtime(|| highlight.contains(*id)));
         }
-        assert!(drawn.matches(MARKED).count() >= 1, "{drawn}");
+        // The diff redraws only the rows whose mark changed: those the ao5
+        // adds, not the one the best single already had marked, and the one
+        // the best single loses is cleared.
+        assert_eq!(
+            drawn.matches(MARKED).count(),
+            ao5.solves.difference(&best_single.solves).count(),
+            "{drawn}"
+        );
+        assert_eq!(
+            drawn.matches("border-l-4 border-mantle").count(),
+            best_single.solves.difference(&ao5.solves).count(),
+            "{drawn}"
+        );
         let marked_now: usize = dom.in_runtime(|| {
             handle.with_log(|log| {
                 log.solves_for(Puzzle::Cube3x3)
@@ -1491,5 +1507,68 @@ mod tests {
         });
         settle(&mut dom);
         assert!(!dom.in_runtime(|| highlight.is_pressed(ao5.key)));
+    }
+
+    #[test]
+    fn the_dialog_is_labelled_by_its_heading() {
+        let probe = DetailProbe::default();
+        let mut dom = VirtualDom::new(DialogHarness)
+            .with_root_context(LocalStore::new(Memory::new()))
+            .with_root_context(probe.clone());
+        dom.rebuild_in_place();
+        settle(&mut dom);
+        let (handle, state) = probe.0.get().unwrap();
+        record(&dom, handle, 9_870);
+        let id = dom.in_runtime(|| handle.with_log(|log| log.solves_for(Puzzle::Cube3x3)[0].id));
+        dom.in_runtime(|| state.open(detail::OpenSolve { id, number: 1 }));
+
+        let drawn = rendered(&mut dom);
+        assert_eq!(
+            drawn
+                .matches("name: \"aria-labelledby\", ns: None, value: Text(\"solve-detail-title\")")
+                .count(),
+            1,
+            "{drawn}"
+        );
+        assert_eq!(
+            drawn
+                .matches("name: \"id\", ns: None, value: Text(\"solve-detail-title\")")
+                .count(),
+            1,
+            "the heading it names carries that id: {drawn}"
+        );
+    }
+
+    /// The list is recomputed once per change of the log, never per render:
+    /// toggling a highlight redraws the list but does not recompute its rows.
+    #[test]
+    fn the_list_computes_its_rows_once_per_change_and_not_per_render() {
+        let (mut dom, probe) = stats_session(&[9_000, 8_000, 7_000]);
+        let (handle, highlight) = {
+            let signals = probe.0.borrow();
+            let signals = signals.as_ref().unwrap();
+            (signals.handle, signals.highlight)
+        };
+        let after_setup = list::row_computations();
+        assert!(after_setup >= 1, "the rows were computed at least once");
+
+        let best = row_highlight(&dom, handle, "best single");
+        dom.in_runtime(|| highlight.toggle(best.clone()));
+        settle(&mut dom);
+        dom.in_runtime(|| highlight.toggle(best.clone()));
+        settle(&mut dom);
+        assert_eq!(
+            list::row_computations(),
+            after_setup,
+            "two highlight redraws recomputed no rows"
+        );
+
+        record(&dom, handle, 6_000);
+        settle(&mut dom);
+        assert_eq!(
+            list::row_computations(),
+            after_setup + 1,
+            "one new solve means one recomputation"
+        );
     }
 }

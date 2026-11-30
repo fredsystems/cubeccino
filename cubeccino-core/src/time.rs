@@ -25,6 +25,9 @@ use crate::{CoreError, Penalty};
 pub struct SolveTime(u32);
 
 impl SolveTime {
+    /// Zero milliseconds: the time shown before the first solve.
+    pub const ZERO: Self = Self(0);
+
     /// The longest accepted solve: 24 hours.
     ///
     /// The bound is far above any real solve and exists to reject malformed
@@ -250,6 +253,14 @@ mod tests {
     #[test]
     fn zero_milliseconds_is_accepted() {
         assert_eq!(time(0).millis(), 0);
+    }
+
+    #[test]
+    fn the_zero_constant_is_zero_milliseconds_and_the_shortest_time() {
+        assert_eq!(SolveTime::ZERO.millis(), 0);
+        assert_eq!(SolveTime::ZERO, time(0));
+        assert!(SolveTime::ZERO < time(1));
+        assert!(SolveTime::ZERO < SolveTime::MAX);
     }
 
     #[test]

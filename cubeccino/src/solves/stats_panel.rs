@@ -42,9 +42,25 @@ pub struct Highlight {
     pub solves: HashSet<SolveId>,
 }
 
+/// Which line of the panel a row is, whatever its label says.
+///
+/// The session mean's label carries the counts and changes with the log, so
+/// rows are told apart, and keyed in the page, by this and not by the text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum RowId {
+    /// The count of solves.
+    Solves,
+    /// The session mean.
+    Mean,
+    /// A statistic that can highlight its solves.
+    Stat(StatKey),
+}
+
 /// One line of the panel.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PanelRow {
+    /// Which line this is; it never changes with the data.
+    pub id: RowId,
     /// What the line is, such as `ao5 best`.
     pub label: String,
     /// The statistic as text, `None` when there is no value yet.
@@ -96,11 +112,13 @@ pub fn panel_model(solves: &[&Solve], precision: Precision) -> PanelModel {
 
     let mut rows = vec![
         PanelRow {
+            id: RowId::Solves,
             label: "solves".to_owned(),
             value: Some(summary.count.to_string()),
             highlight: None,
         },
         PanelRow {
+            id: RowId::Mean,
             label: format!(
                 "mean ({}/{})",
                 summary.count.saturating_sub(summary.dnf_count),
@@ -115,6 +133,7 @@ pub fn panel_model(solves: &[&Solve], precision: Precision) -> PanelModel {
         .best_single
         .and_then(|best| results.iter().position(|result| *result == best));
     rows.push(PanelRow {
+        id: RowId::Stat(StatKey::BestSingle),
         label: "best single".to_owned(),
         value: summary
             .best_single
@@ -133,6 +152,7 @@ pub fn panel_model(solves: &[&Solve], precision: Precision) -> PanelModel {
         let label = window_label(window);
         let size = window.size();
         rows.push(PanelRow {
+            id: RowId::Stat(StatKey::Current(window)),
             label: format!("{label} current"),
             value: current.map(|average| average.format(precision)),
             highlight: current.map(|_| Highlight {
@@ -141,6 +161,7 @@ pub fn panel_model(solves: &[&Solve], precision: Precision) -> PanelModel {
             }),
         });
         rows.push(PanelRow {
+            id: RowId::Stat(StatKey::Best(window)),
             label: format!("{label} best"),
             value: best.map(|(average, _)| average.format(precision)),
             highlight: best.map(|(_, end)| Highlight {
@@ -177,7 +198,7 @@ pub fn StatsPanel() -> Element {
     rsx! {
         ul {
             for row in model.read().rows.iter() {
-                li { key: "{row.label}",
+                li { key: "{row.id:?}",
                     if let Some(wanted) = row.highlight.clone() {
                         button {
                             r#type: "button",
@@ -336,8 +357,10 @@ mod tests {
     /// Count 12 with one DNF, so the session mean covers 11 of 12 solves. The
     /// recorded results of the finished solves sum to 130960 ms (12340,
     /// 11990, 15000, 10550, 12000, 9870, 14440, 10000, 11110, 12670 and
-    /// 10990), and 130960 / 11 = 11905.45 ms rounds to 11.91 s (WCA
-    /// Regulation 9f1: nearest hundredth).
+    /// 10990), and 130960 / 11 = 11905.45 ms, which rounds half up to the
+    /// nearest hundredth as `format_average` does: 11.91 s. The session mean
+    /// is a community convention (DNFs left out, as csTimer shows it), not a
+    /// WCA rule.
     #[test]
     fn the_count_and_the_session_mean_leave_the_dnf_out() {
         let model = model_of(&session(), H);
@@ -491,6 +514,39 @@ mod tests {
         ];
         let model = model_of(&solves, H);
         assert_eq!(highlighted(&model, "best single"), ids_of(&solves, &[2]));
+    }
+
+    #[test]
+    fn rows_have_distinct_ids_that_do_not_depend_on_the_data() {
+        let full = model_of(&session(), H);
+        let ids: HashSet<RowId> = full.rows.iter().map(|row| row.id).collect();
+        assert_eq!(ids.len(), full.rows.len(), "every row has its own id");
+
+        // The mean's label changes with the counts; its id does not.
+        let fewer = model_of(&session()[..6], H);
+        let empty = model_of(&[], H);
+        for other in [&fewer, &empty] {
+            let ids_of = |model: &PanelModel| -> Vec<RowId> {
+                model.rows.iter().map(|row| row.id).collect()
+            };
+            assert_eq!(ids_of(other), ids_of(&full));
+        }
+        assert_ne!(
+            full.rows[1].label, fewer.rows[1].label,
+            "the labels differ while the ids match"
+        );
+    }
+
+    /// The `key` of a list item is not in a mutation list, so the source is
+    /// checked: rows are keyed by their id, not by their changing label.
+    #[test]
+    fn rows_are_keyed_by_their_id_and_not_by_their_label() {
+        let production = include_str!("stats_panel.rs")
+            .split("#[cfg(test)]\nmod tests")
+            .next()
+            .unwrap();
+        assert!(production.contains("key: \"{row.id:?}\""));
+        assert!(!production.contains("key: \"{row.label}\""));
     }
 
     #[test]
