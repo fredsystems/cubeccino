@@ -2397,6 +2397,9 @@ format times itself.
     a deleted solve), then restore the reverted attribute rule.
 - Verification: the 7.1 manual checks for the chosen option.
 - Scheduling: Task 7, at the maintainer's review of PR #8.
+- **Done (2026-11-30).** Maintainer chose option 1: the skill stays as it
+  is, Space always drives the timer and Enter activates Retry saving and
+  Undo.
 
 ---
 
