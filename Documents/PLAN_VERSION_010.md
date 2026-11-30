@@ -1982,6 +1982,13 @@ format times itself.
   Latte.
 - Scheduling: Task 7, at the maintainer's review of the Task 7 pull request,
   with the 7.3 visual check.
+- **Done (maintainer decision, 2026-11-29): accepted in Latte.** The
+  preview only supplements the scramble text, and no neutral token reaches
+  3:1 against all six Latte stickers.
+  `LATTE_ACCEPTED_LOW_CONTRAST` (green, blue, red, orange) in the layout
+  tests documents the decision. A test requires the Latte stickers below
+  3:1 against the edge to be exactly that set, so a new regression or a
+  stale entry fails. White still has its own 3:1 check.
 
 ##### 7.C3 — Tailwind compiles class names that appear only in tests
 

@@ -868,6 +868,55 @@ mod tests {
         }
     }
 
+    /// The Latte stickers accepted at less than [`GRAPHICAL_CONTRAST`] against
+    /// the edge: green, blue, red and orange.
+    ///
+    /// This is the maintainer's decision. No single neutral palette token
+    /// reaches 3:1 against all six stickers on Latte's light page: `text`, the
+    /// best edge, gives white 7.06, yellow 3.05, green 2.39, blue 1.63, red
+    /// 1.47 and orange 2.68. The preview only supplements the scramble text,
+    /// which carries the whole scramble, so a sticker that is hard to tell from
+    /// the page costs nothing the text does not give. White and yellow, the two
+    /// that would otherwise vanish into the page, do reach it.
+    ///
+    /// The list is exact in both directions: a sticker that newly falls below
+    /// 3:1 fails the test, and so does one that now reaches it, so an entry
+    /// cannot go stale.
+    const LATTE_ACCEPTED_LOW_CONTRAST: [&str; 4] = ["green", "blue", "red", "orange"];
+
+    /// Latte's stickers below 3:1 against its edge are exactly the accepted
+    /// ones, computed from the stylesheet with the Latte overrides resolved.
+    #[test]
+    fn the_latte_stickers_below_graphical_contrast_are_exactly_the_accepted_ones() {
+        let palettes = parse_palettes(CATPPUCCIN_CSS);
+        let tables = sticker_tables(&palettes);
+        let latte = palettes.get("latte").expect("Latte is in the palette");
+        let tokens = resolved_semantic_tokens(MAIN_CSS, "sticker", "latte");
+        let colour = |token: &str| {
+            let palette_token = tokens.get(token).expect("the token resolves");
+            *latte.get(palette_token).expect("the palette has the token")
+        };
+        let edge = colour(STICKER_EDGE_TOKEN);
+        let mut below: Vec<&str> = STICKER_COLOUR_TOKENS
+            .into_iter()
+            .filter(|sticker| contrast_ratio(colour(sticker), edge) < GRAPHICAL_CONTRAST)
+            .collect();
+        below.sort_unstable();
+        let mut accepted = LATTE_ACCEPTED_LOW_CONTRAST.to_vec();
+        accepted.sort_unstable();
+        assert_eq!(
+            below, accepted,
+            "the Latte stickers below {GRAPHICAL_CONTRAST}:1 changed; update \
+             LATTE_ACCEPTED_LOW_CONTRAST if that is intended\n{tables}"
+        );
+        assert!(
+            LATTE_ACCEPTED_LOW_CONTRAST
+                .iter()
+                .all(|sticker| STICKER_COLOUR_TOKENS.contains(sticker)),
+            "every accepted entry is a real sticker"
+        );
+    }
+
     /// Reports the sticker contrast of every flavour; run with `--nocapture`.
     #[test]
     fn the_sticker_contrast_table_can_be_printed() {
