@@ -145,24 +145,32 @@ fn focus_from_sentinel(
     focus_element(target, "solve dialog control");
 }
 
-/// The solve whose dialog is open, and its place in the list.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct OpenSolve {
-    /// The solve.
-    pub id: SolveId,
-    /// The solve's 1-based number in its puzzle's list.
-    pub number: usize,
+/// Where focus goes when a control that mounts later is ready for it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum PendingFocus {
+    /// Nothing is waiting for focus.
+    #[default]
+    Nothing,
+    /// The toast's Undo button takes focus when it mounts: a solve was just
+    /// deleted from the dialog, whose row, the usual place focus returns to,
+    /// is gone.
+    UndoButton,
 }
 
 /// Which solve's dialog is open, and the rows to return focus to, shared by
 /// the list and the dialog through context.
 ///
+/// Only the solve's id is kept: its number in the list changes when history is
+/// merged in, so the dialog works the number out from the log each time it is
+/// drawn.
+///
 /// The dialog is a component with no props because every Dioxus props struct
 /// expands to empty enums that the workspace's `clippy::empty_enums` denies.
 #[derive(Clone, Copy)]
 pub struct DetailState {
-    open: Signal<Option<OpenSolve>>,
+    open: Signal<Option<SolveId>>,
     rows: Signal<HashMap<SolveId, Rc<MountedData>>>,
+    pending_focus: Signal<PendingFocus>,
 }
 
 impl DetailState {
@@ -171,12 +179,13 @@ impl DetailState {
         Self {
             open: Signal::new(None),
             rows: Signal::new(HashMap::new()),
+            pending_focus: Signal::new(PendingFocus::default()),
         }
     }
 
-    /// The open dialog, if any. Subscribes the caller.
+    /// The solve whose dialog is open, if any. Subscribes the caller.
     #[must_use]
-    pub fn current(self) -> Option<OpenSolve> {
+    pub fn current(self) -> Option<SolveId> {
         *self.open.read()
     }
 
@@ -206,10 +215,11 @@ impl DetailState {
         self.rows.peek().keys().copied().collect()
     }
 
-    /// Opens the dialog for `solve`.
-    pub fn open(self, solve: OpenSolve) {
-        let mut open = self.open;
-        open.set(Some(solve));
+    /// Opens the dialog for the solve `id`.
+    pub fn open(self, id: SolveId) {
+        let (mut open, mut pending) = (self.open, self.pending_focus);
+        pending.set(PendingFocus::Nothing);
+        open.set(Some(id));
     }
 
     /// Closes the dialog and returns focus to the row that opened it.
@@ -217,17 +227,31 @@ impl DetailState {
         let mut open = self.open;
         let closed = open.write().take();
         if let Some(closed) = closed {
-            let element = self.rows.peek().get(&closed.id).cloned();
+            let element = self.rows.peek().get(&closed).cloned();
             focus_element(element, "solve row");
         }
     }
 
     /// Closes the dialog after its solve was deleted. Its row is gone, so
-    /// focus is not returned, and its remembered button is dropped.
+    /// focus is not returned to it, and its remembered button is dropped.
+    /// Focus goes to the toast's Undo button instead, once that mounts: see
+    /// [`DetailState::undo_button_mounted`].
     pub fn close_after_delete(self) {
-        let (mut open, mut rows) = (self.open, self.rows);
+        let (mut open, mut rows, mut pending) = (self.open, self.rows, self.pending_focus);
         if let Some(closed) = open.write().take() {
-            rows.write().remove(&closed.id);
+            rows.write().remove(&closed);
+            pending.set(PendingFocus::UndoButton);
+        }
+    }
+
+    /// The toast's Undo button has mounted. If a delete is waiting for it,
+    /// focus moves there, so a keyboard user is not dropped onto the page;
+    /// otherwise the button is left alone.
+    pub fn undo_button_mounted(self, element: Rc<MountedData>) {
+        let mut pending = self.pending_focus;
+        let waiting = std::mem::take(&mut *pending.write());
+        if waiting == PendingFocus::UndoButton {
+            focus_element(Some(element), "undo button");
         }
     }
 }
@@ -247,13 +271,13 @@ pub fn SolveDetail() -> Element {
     let solves = use_context::<SolveLogHandle>();
     let state = use_context::<DetailState>();
     let precision = use_precision();
-    // The dialog is mounted only while a solve is open, and a different solve
-    // opens a freshly mounted dialog, so the id is read once.
-    let opened = use_hook(|| state.open.peek().as_ref().copied());
+    // The list mounts the dialog keyed by the solve's id, so a different solve
+    // is a freshly mounted dialog and the draft is read once, for this id.
+    let opened = use_hook(|| *state.open.peek());
     let mut draft = use_signal(|| {
         opened
-            .and_then(|open| {
-                solves.with_log(|log| log.solve(open.id).and_then(|solve| solve.comment.clone()))
+            .and_then(|id| {
+                solves.with_log(|log| log.solve(id).and_then(|solve| solve.comment.clone()))
             })
             .map(|comment| comment.as_str().to_owned())
             .unwrap_or_default()
@@ -263,12 +287,19 @@ pub fn SolveDetail() -> Element {
     let mut comment_status = use_signal(|| CommentStatus::Pending);
     let mut copy_status = use_signal(|| CopyStatus::Pending);
 
-    let Some(OpenSolve { id, number }) = state.current() else {
+    let Some(id) = state.current() else {
         return rsx! {};
     };
-    let Some(solve) = solves.with_log(|log| log.solve(id).cloned()) else {
+    // The number is worked out from the log now, not taken from when the
+    // dialog opened, so it follows history merged in meanwhile.
+    let Some((solve, number)) = solves.with_log(|log| {
+        log.solve(id)
+            .cloned()
+            .map(|solve| (solve, log.number_of(id)))
+    }) else {
         return rsx! {};
     };
+    let title = number.map_or_else(|| "Solve".to_owned(), |number| format!("Solve {number}"));
     let time = format_result(solve.result(), precision);
     let scramble = solve.scramble.as_str().to_owned();
     let copy_text = scramble.clone();
@@ -309,7 +340,7 @@ pub fn SolveDetail() -> Element {
                         state.close();
                     }
                 },
-                h2 { id: TITLE_ID, class: "text-lg font-semibold", "Solve {number}" }
+                h2 { id: TITLE_ID, class: "text-lg font-semibold", "{title}" }
                 p { class: "font-mono text-3xl tabular-nums", "{time}" }
                 section { class: "flex flex-col gap-2",
                     h3 { class: "text-sm", "Scramble" }
@@ -472,6 +503,117 @@ mod tests {
             copy_script(hostile),
             "await navigator.clipboard.writeText(\"x\\\"); alert(1); (\\\"\\\\\\n\");\nreturn null;"
         );
+    }
+
+    // ---- where focus goes when the dialog closes ----
+
+    /// An element backing that records every focus request.
+    #[derive(Clone, Default)]
+    struct Recorder(std::rc::Rc<std::cell::RefCell<Vec<bool>>>);
+
+    impl dioxus::prelude::RenderedElementBacking for Recorder {
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+
+        fn set_focus(
+            &self,
+            focus: bool,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = dioxus::prelude::MountedResult<()>>>>
+        {
+            self.0.borrow_mut().push(focus);
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    fn element(recorder: &Recorder) -> Rc<MountedData> {
+        Rc::new(MountedData::new(recorder.clone()))
+    }
+
+    /// A root component that runs `request` once, in its runtime.
+    #[component]
+    fn Harness() -> Element {
+        let request = use_context::<Rc<dyn Fn()>>();
+        use_hook(|| request());
+        rsx! {}
+    }
+
+    fn run(request: impl Fn() + 'static) {
+        let request: Rc<dyn Fn()> = Rc::new(request);
+        let mut dom = VirtualDom::new(Harness).with_root_context(request);
+        dom.rebuild_in_place();
+        for _ in 0..4 {
+            dom.render_immediate_to_vec();
+        }
+    }
+
+    #[test]
+    fn after_a_delete_the_undo_button_takes_focus_when_it_mounts() {
+        let (row, undo) = (Recorder::default(), Recorder::default());
+        let (row_seen, undo_seen) = (row.0.clone(), undo.0.clone());
+        run(move || {
+            let state = DetailState::new();
+            let id = SolveId::generate();
+            state.register_row(id, element(&row));
+            state.open(id);
+            state.close_after_delete();
+            // The toast's button mounts after the delete.
+            state.undo_button_mounted(element(&undo));
+        });
+        assert_eq!(*undo_seen.borrow(), [true], "the Undo button is focused");
+        assert!(
+            row_seen.borrow().is_empty(),
+            "the deleted solve's row is not"
+        );
+    }
+
+    #[test]
+    fn an_ordinary_close_returns_focus_to_the_row_and_not_to_undo() {
+        let (row, undo) = (Recorder::default(), Recorder::default());
+        let (row_seen, undo_seen) = (row.0.clone(), undo.0.clone());
+        run(move || {
+            let state = DetailState::new();
+            let id = SolveId::generate();
+            state.register_row(id, element(&row));
+            state.open(id);
+            state.close();
+            // A toast from some earlier deletion mounts, or remounts.
+            state.undo_button_mounted(element(&undo));
+        });
+        assert_eq!(*row_seen.borrow(), [true]);
+        assert!(undo_seen.borrow().is_empty());
+    }
+
+    #[test]
+    fn an_undo_button_that_mounts_with_no_delete_waiting_is_left_alone() {
+        let undo = Recorder::default();
+        let undo_seen = undo.0.clone();
+        run(move || {
+            let state = DetailState::new();
+            state.undo_button_mounted(element(&undo));
+        });
+        assert!(undo_seen.borrow().is_empty());
+    }
+
+    #[test]
+    fn the_delete_focus_is_used_once_and_forgotten_when_another_dialog_opens() {
+        let undo = Recorder::default();
+        let undo_seen = undo.0.clone();
+        run(move || {
+            let state = DetailState::new();
+            let id = SolveId::generate();
+            state.open(id);
+            state.close_after_delete();
+            state.undo_button_mounted(element(&undo));
+            // Remounting, as for a later delete's toast, does not refocus.
+            state.undo_button_mounted(element(&undo));
+            // A delete whose toast never mounted is forgotten by the next open.
+            state.open(id);
+            state.close_after_delete();
+            state.open(SolveId::generate());
+            state.undo_button_mounted(element(&undo));
+        });
+        assert_eq!(*undo_seen.borrow(), [true]);
     }
 
     /// The sentinels send focus round the dialog: Shift+Tab from the first

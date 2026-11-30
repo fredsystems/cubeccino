@@ -2115,6 +2115,45 @@ format times itself.
   - The 7.C8 stopgap.
   - F4 and F6 join 7.C7.
 
+##### 7.C10 — PR review fixes
+
+- Surface point: CodeRabbit's review of PR #8 (15 inline comments, each
+  verified against the code before it was fixed).
+- Quick wins:
+  - 4734571849: Shift+Space no longer starts a press. A release of a press
+    already forwarded is still sent.
+  - 4734571853: both menu toggles stack at `z-25`, above the dismiss layer
+    (`z-20`) and below the panels (`z-30`).
+  - 4734571856: the selector test asserts exactly which option is
+    selected.
+  - 4734571862: after a delete, focus moves to the toast's Undo button.
+  - 4734571865: the dialog reads the solve's number live, by id.
+  - 4734571868: the changed-elsewhere notice warns that reloading discards
+    this tab's unsaved solves.
+  - 4734571878: only a precision change clears the highlight (it reads a
+    precision memo).
+  - 4734571897: an undo pending when the stored history arrives is shifted
+    past the history.
+  - 4734571902: transient frame-read failures retry every 250 ms while the
+    timer is active. No evaluator (`Unsupported` or `Finished`, which is
+    what `NoOpDocument` yields) still ends the loop. A last-resort limit of
+    10 000 instant failures remains.
+  - 4734571906: the digit size depends on the string's length. Every glyph
+    is 0.6 em (`hmtx`: 600 of 1000 units), and `main` has 16 px padding each
+    side:
+    - at 320 px, `59:59.999` at 48 px is 5.4 × 48 = 259.2 + 32 = 291.2 px;
+    - at 320 px, `24:00:00.000` at 36 px is 7.2 × 36 = 259.2 + 32 = 291.2 px;
+    - at `md` (448 px beside the sidebar), 72 px and 48 px give 420.8 and
+      377.6 px;
+    - `lg` and `xl` fit likewise. A test encodes the arithmetic.
+  - 4734571909: a positional JSON array is rejected before deserialisation.
+- Persistence: 4734571860, 4734571874, 4734571887, 4734571892; see the
+  second batch below.
+- Scope of fix: `cubeccino/src/`, `cubeccino/assets/timer_input.js`.
+- Verification: each fix has a test shown to fail without it (the JS rules
+  by source assertion until 7.C7); `cargo xtask ci`.
+- Scheduling: Task 7, before merge.
+
 ##### 7.C7 — The input shim's rules have no behavioural tests
 
 - Surface point: final review (R6). The shim's decisions (repeat, form-field

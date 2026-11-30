@@ -64,7 +64,10 @@ function onKeyDown(event) {
   const wall = Date.now();
 
   if (event.code === "Space") {
-    if (event.ctrlKey || event.altKey || event.metaKey) {
+    // A press is admitted only without a modifier: Shift+Space, like Ctrl,
+    // Alt and Meta with Space, belongs to the page or the system. The release
+    // of a press already forwarded still goes out, below.
+    if (event.ctrlKey || event.altKey || event.metaKey || event.shiftKey) {
       return;
     }
     if (keyBelongsToPage(event)) {
@@ -107,6 +110,7 @@ function onKeyUp(event) {
     event.ctrlKey ||
     event.altKey ||
     event.metaKey ||
+    event.shiftKey ||
     keyBelongsToPage(event)
   ) {
     return;

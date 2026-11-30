@@ -47,6 +47,12 @@ pub struct DeletedSolve {
 }
 
 impl DeletedSolve {
+    /// Moves the remembered index later by `by`, for solves that have been put
+    /// in front of everything since: the stored history a merge prepends.
+    pub const fn shift_index(&mut self, by: usize) {
+        self.index = self.index.saturating_add(by);
+    }
+
     /// The deleted solve.
     #[must_use]
     pub const fn solve(&self) -> &Solve {
@@ -174,6 +180,12 @@ impl SolveLog {
         Ok(id)
     }
 
+    /// How many solves the log holds, of every puzzle.
+    #[must_use]
+    pub const fn solve_count(&self) -> usize {
+        self.solves.len()
+    }
+
     /// Appends a solve.
     pub fn record(&mut self, solve: Solve) {
         self.solves.push(solve);
@@ -280,6 +292,18 @@ impl SolveLog {
             .or_else(|| deleted.before.and_then(position_of))
             .unwrap_or_else(|| deleted.index.min(self.solves.len()));
         self.solves.insert(index, solve);
+    }
+
+    /// The 1-based place of the solve `id` in its puzzle's list, oldest first,
+    /// which is the number the list shows. `None` for an unknown solve, or one
+    /// outside the puzzle's default session.
+    #[must_use]
+    pub fn number_of(&self, id: SolveId) -> Option<usize> {
+        let solve = self.solve(id)?;
+        self.solves_for(solve.puzzle)
+            .iter()
+            .position(|listed| listed.id == id)
+            .map(|index| index + 1)
     }
 
     /// The solves of `puzzle`'s default session, oldest first.
@@ -924,5 +948,46 @@ mod tests {
             )),
             Err(StoredLogError::DuplicateSession(session))
         );
+    }
+
+    #[test]
+    fn a_solves_number_is_its_place_in_its_puzzles_list_and_follows_a_merge() {
+        let (mut memory, _, ids) = log_with(Puzzle::Cube3x3, &[1_000, 2_000]);
+        assert_eq!(memory.number_of(ids[0]), Some(1));
+        assert_eq!(memory.number_of(ids[1]), Some(2));
+        assert_eq!(memory.number_of(SolveId::generate()), None, "unknown");
+
+        let (stored, _, _) = log_with(Puzzle::Cube3x3, &[7_000, 8_000, 9_000]);
+        memory.merge_loaded(stored);
+        assert_eq!(memory.number_of(ids[0]), Some(4), "history now comes first");
+        assert_eq!(memory.number_of(ids[1]), Some(5));
+    }
+
+    #[test]
+    fn a_number_counts_only_the_solves_of_the_same_puzzle() {
+        let (mut log, _, ids) = log_with(Puzzle::Cube3x3, &[1_000]);
+        let two = log
+            .session_for(
+                Puzzle::Cube2x2,
+                UtcMillis::from_millis(0),
+                SessionId::generate,
+            )
+            .unwrap();
+        let other = solve_in(two, Puzzle::Cube2x2, 3_000);
+        let other_id = other.id;
+        log.record(other);
+        assert_eq!(log.number_of(ids[0]), Some(1));
+        assert_eq!(log.number_of(other_id), Some(1));
+    }
+
+    #[test]
+    fn a_deleted_solves_remembered_index_can_be_moved_later() {
+        let (mut log, _, ids) = log_with(Puzzle::Cube3x3, &[1_000]);
+        let mut deleted = log.delete(ids[0]).unwrap();
+        assert_eq!(deleted.index, 0);
+        deleted.shift_index(3);
+        assert_eq!(deleted.index, 3);
+        deleted.shift_index(usize::MAX);
+        assert_eq!(deleted.index, usize::MAX, "it saturates");
     }
 }

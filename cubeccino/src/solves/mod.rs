@@ -26,7 +26,7 @@ use dioxus::document;
 use dioxus::logger::tracing::{debug, warn};
 use dioxus::prelude::{
     ReadableExt, Signal, WritableExt, spawn, use_context, use_context_provider, use_drop,
-    use_effect, use_hook, use_signal,
+    use_effect, use_hook, use_memo, use_signal,
 };
 use stats_panel::{Highlight, StatKey};
 use store::{DeletedSolve, SolveLog, SolveLogError};
@@ -68,7 +68,10 @@ impl ReadOnlyReason {
     pub const fn notice(self) -> &'static str {
         match self {
             Self::Unreadable => "Saved solves could not be read; new solves are not being saved.",
-            Self::ChangedElsewhere => "Solves were changed in another tab; reload to continue.",
+            Self::ChangedElsewhere => {
+                "Solves were changed in another tab; new solves here are not being saved, \
+                 and reloading to continue discards them."
+            }
         }
     }
 }
@@ -411,7 +414,8 @@ impl HighlightedSolves {
 /// changes.
 ///
 /// A highlight comes from the statistics as the precision records them, so a
-/// change of precision can change which solves a statistic covers.
+/// change of precision can change which solves a statistic covers. A change of
+/// any other setting leaves it alone.
 ///
 /// Reads the [`SolveLogHandle`], the [`ActivePuzzle`] and the settings from
 /// context, so it is called below the components that provide them. The
@@ -420,11 +424,14 @@ pub fn use_highlighted_solves() -> HighlightedSolves {
     let solves = use_context::<SolveLogHandle>();
     let active = use_context::<ActivePuzzle>();
     let settings = use_settings();
+    // A memo of the one field that matters: the effect then wakes for a change
+    // of precision and not for any other setting, such as inspection.
+    let precision = use_memo(move || settings.read().precision);
     let highlighted = use_context_provider(|| HighlightedSolves(Signal::new(None)));
     // The reads subscribe the effect; none of the values is needed.
     use_effect(move || {
         let _puzzle = active.get();
-        let _precision = settings.read().precision;
+        let _precision = precision();
         solves.with_log(|_| ());
         highlighted.clear();
     });
@@ -442,7 +449,7 @@ pub fn use_solve_log<B: StorageBackend + Clone + 'static>() -> SolveLogHandle {
     let mut log = use_signal(SolveLog::default);
     let mut phase = use_signal(|| SolveLogPhase::Loading);
     let mut stored = use_signal(|| None::<SolveLog>);
-    let undo = use_signal(|| None::<DeletedSolve>);
+    let mut undo = use_signal(|| None::<DeletedSolve>);
 
     let load_store = store.clone();
     use_hook(move || {
@@ -451,6 +458,15 @@ pub fn use_solve_log<B: StorageBackend + Clone + 'static>() -> SolveLogHandle {
                 .load_checked::<SolveLog>(SOLVES_STORAGE_NAME)
                 .await;
             let (next, baseline) = apply_load(&mut log.write(), outcome);
+            // The stored solves now precede everything recorded in memory, so a
+            // deleted solve's remembered index moves with them. Without this an
+            // undo would put it before the history it is newer than.
+            if let Some(stored_log) = &baseline
+                && undo.peek().is_some()
+                && let Some(deleted) = undo.write().as_mut()
+            {
+                deleted.shift_index(stored_log.solve_count());
+            }
             if next == SolveLogPhase::ReadOnly(ReadOnlyReason::Unreadable) {
                 warn!("saved solves could not be read; new solves will not be saved");
             }
@@ -1106,7 +1122,7 @@ mod tests {
         let id = dom.in_runtime(|| handle.with_log(|log| log.solves_for(Puzzle::Cube3x3)[0].id));
         let comment = cubeccino_core::Comment::new("good <b>cross</b>").unwrap();
         dom.in_runtime(|| handle.set_comment(id, Some(comment)));
-        dom.in_runtime(|| state.open(detail::OpenSolve { id, number: 1 }));
+        dom.in_runtime(|| state.open(id));
 
         let drawn = rendered(&mut dom);
         assert!(drawn.contains("Solve 1"), "{drawn}");
@@ -1129,7 +1145,7 @@ mod tests {
         let (handle, state) = probe.0.get().unwrap();
         record(&dom, handle, 9_870);
         let id = dom.in_runtime(|| handle.with_log(|log| log.solves_for(Puzzle::Cube3x3)[0].id));
-        dom.in_runtime(|| state.open(detail::OpenSolve { id, number: 1 }));
+        dom.in_runtime(|| state.open(id));
         dom.in_runtime(|| handle.delete(id));
         let drawn = rendered(&mut dom);
         assert!(!drawn.contains("9.87"), "{drawn}");
@@ -1596,7 +1612,7 @@ mod tests {
         let (handle, state) = probe.0.get().unwrap();
         record(&dom, handle, 9_870);
         let id = dom.in_runtime(|| handle.with_log(|log| log.solves_for(Puzzle::Cube3x3)[0].id));
-        dom.in_runtime(|| state.open(detail::OpenSolve { id, number: 1 }));
+        dom.in_runtime(|| state.open(id));
 
         let drawn = rendered(&mut dom);
         assert_eq!(
@@ -1639,7 +1655,7 @@ mod tests {
         let (handle, state) = probe.0.get().unwrap();
         record(&dom, handle, 9_870);
         let id = dom.in_runtime(|| handle.with_log(|log| log.solves_for(Puzzle::Cube3x3)[0].id));
-        dom.in_runtime(|| state.open(detail::OpenSolve { id, number: 1 }));
+        dom.in_runtime(|| state.open(id));
 
         let drawn = rendered(&mut dom);
         assert_eq!(
@@ -1720,7 +1736,7 @@ mod tests {
         );
         assert_eq!(
             ReadOnlyReason::ChangedElsewhere.notice(),
-            "Solves were changed in another tab; reload to continue."
+            "Solves were changed in another tab; new solves here are not being saved, and reloading to continue discards them."
         );
     }
 
@@ -1747,7 +1763,7 @@ mod tests {
             SolveLogPhase::ReadOnly(ReadOnlyReason::ChangedElsewhere)
         );
         assert!(
-            drawn.contains("Solves were changed in another tab; reload to continue."),
+            drawn.contains("Solves were changed in another tab; new solves here are not being saved, and reloading to continue discards them."),
             "{drawn}"
         );
         assert!(
@@ -1811,5 +1827,122 @@ mod tests {
         let memory = Memory::new();
         memory.set(&storage_key(SOLVES_STORAGE_NAME), "x".to_owned());
         assert_eq!(memory.stored().as_deref(), Some("x"));
+    }
+
+    /// A dialog opened on a solve recorded in memory while the stored history
+    /// is still being read: the history arrives in front of it.
+    #[test]
+    fn the_dialog_number_follows_history_merged_in_while_it_is_open() {
+        let stored = recorded_log(&[1_000]);
+        let memory = Memory::holding(&serde_json::to_string(&stored).unwrap()).with_closed_reads();
+        let probe = DetailProbe::default();
+        let mut dom = VirtualDom::new(DialogHarness)
+            .with_root_context(LocalStore::new(memory.clone()))
+            .with_root_context(probe.clone());
+        dom.rebuild_in_place();
+        settle(&mut dom);
+        let (handle, state) = probe.0.get().unwrap();
+        record(&dom, handle, 9_870);
+        let id = dom.in_runtime(|| handle.with_log(|log| log.solves_for(Puzzle::Cube3x3)[0].id));
+        dom.in_runtime(|| state.open(id));
+        let opened = rendered(&mut dom);
+        assert!(opened.contains("Solve 1"), "{opened}");
+
+        memory.open_reads();
+        let after = settled_output(&mut dom);
+        assert!(
+            after.contains("Solve 2"),
+            "the stored solve is now first, so this is the second: {after}"
+        );
+    }
+
+    /// The deleted solve is newer than every stored solve, so undoing it after
+    /// the history arrives must put it after them, not at the index it held.
+    #[test]
+    fn undo_after_the_history_arrives_puts_the_only_in_memory_solve_after_it() {
+        let stored = recorded_log(&[1_000, 2_000, 3_000]);
+        let memory = Memory::holding(&serde_json::to_string(&stored).unwrap()).with_closed_reads();
+        let (mut dom, handle) = start(&memory);
+        settle(&mut dom);
+        assert_eq!(dom.in_runtime(|| handle.phase()), SolveLogPhase::Loading);
+
+        // The only solve in memory is recorded and deleted while loading.
+        record(&dom, handle, 9_000);
+        let id = dom.in_runtime(|| handle.with_log(|log| log.solves_for(Puzzle::Cube3x3)[0].id));
+        dom.in_runtime(|| handle.delete(id));
+
+        memory.open_reads();
+        settle(&mut dom);
+        assert_eq!(dom.in_runtime(|| handle.undoable()), Some(id));
+        assert_eq!(raw_times(&snapshot(&dom, handle)), [1_000, 2_000, 3_000]);
+
+        dom.in_runtime(|| handle.undo());
+        settle(&mut dom);
+        assert_eq!(
+            raw_times(&snapshot(&dom, handle)),
+            [1_000, 2_000, 3_000, 9_000],
+            "chronological: the history, then the newer solve"
+        );
+        assert_eq!(
+            raw_times(&memory.stored_log().unwrap()),
+            [1_000, 2_000, 3_000, 9_000]
+        );
+    }
+
+    #[test]
+    fn an_undo_with_nothing_stored_still_restores_in_place() {
+        let (mut dom, handle) = start(&Memory::new());
+        settle(&mut dom);
+        for millis in [1_000, 2_000, 3_000] {
+            record(&dom, handle, millis);
+        }
+        let ids: Vec<SolveId> = dom.in_runtime(|| {
+            handle.with_log(|log| {
+                log.solves_for(Puzzle::Cube3x3)
+                    .iter()
+                    .map(|s| s.id)
+                    .collect()
+            })
+        });
+        dom.in_runtime(|| handle.delete(ids[1]));
+        dom.in_runtime(|| handle.undo());
+        assert_eq!(raw_times(&snapshot(&dom, handle)), [1_000, 2_000, 3_000]);
+    }
+
+    #[test]
+    fn changing_a_setting_other_than_the_precision_keeps_the_highlight() {
+        let (mut dom, probe) = stats_session(&[9_000, 8_000, 7_000, 10_000, 11_000]);
+        let (handle, highlight, settings) = {
+            let signals = probe.0.borrow();
+            let signals = signals.as_ref().unwrap();
+            (signals.handle, signals.highlight, signals.settings)
+        };
+        let ao5 = row_highlight(&dom, handle, "ao5 current");
+        dom.in_runtime(|| highlight.toggle(ao5.clone()));
+        settle(&mut dom);
+        assert!(dom.in_runtime(|| highlight.is_pressed(ao5.key)));
+
+        dom.in_runtime(|| {
+            crate::settings::change_settings(settings, |s| {
+                s.timer.inspection = cubeccino_timer::InspectionMode::Wca;
+            });
+        });
+        settle(&mut dom);
+        assert!(
+            dom.in_runtime(|| highlight.is_pressed(ao5.key)),
+            "inspection does not change which solves a statistic covers"
+        );
+        dom.in_runtime(|| {
+            crate::settings::change_settings(settings, |s| s.timer.hold_threshold_ms = 500);
+        });
+        settle(&mut dom);
+        assert!(dom.in_runtime(|| highlight.is_pressed(ao5.key)));
+
+        // The precision does, and still clears it.
+        dom.in_runtime(|| {
+            crate::settings::change_settings(settings, |s| s.precision = Precision::Thousandths);
+        });
+        settle(&mut dom);
+        assert!(!dom.in_runtime(|| highlight.is_pressed(ao5.key)));
     }
 }

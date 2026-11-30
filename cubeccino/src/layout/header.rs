@@ -64,6 +64,15 @@ const PANEL_CLASS: &str = "absolute right-0 top-full z-30 mt-2 w-72 flex-col gap
 /// when the user clicks anywhere outside it. It carries no colour.
 const DISMISS_LAYER_CLASS: &str = "fixed inset-0 z-20";
 
+/// The stacking classes of a menu's toggle button: above the dismiss layer
+/// (`z-20`), below the panels (`z-30`).
+///
+/// The layer covers the whole viewport, so a toggle that is not stacked above
+/// it sits underneath: with one menu open, the first click on the other menu's
+/// button would only close the open one. `relative` is what lets `z-25` apply.
+/// The literal classes live here so Tailwind's source scanner emits them.
+const TOGGLE_STACKING: &str = "relative z-25";
+
 /// The shared `name` of the flavour radio inputs, which makes them one group.
 const FLAVOR_RADIO_NAME: &str = "theme-flavor";
 
@@ -292,7 +301,7 @@ fn menu_chrome(
             onfocusout: move |_| close_when_focus_leaves(open, kind),
             button {
                 r#type: "button",
-                class: "rounded border border-overlay0 bg-base px-3 py-1 text-text hover:bg-crust {FOCUS_RING}",
+                class: "{TOGGLE_STACKING} rounded border border-overlay0 bg-base px-3 py-1 text-text hover:bg-crust {FOCUS_RING}",
                 aria_expanded: state.aria_expanded(),
                 aria_controls: kind.panel_id(),
                 onmounted: move |event| toggle_button.set(Some(event.data())),
@@ -665,6 +674,8 @@ fn AccentPicker() -> Element {
 
 #[cfg(test)]
 mod tests {
+    use std::fmt::Write;
+
     use super::*;
 
     #[test]
@@ -1022,12 +1033,54 @@ mod tests {
             let value = format!("Text(\"{}\")", puzzle.wca_event_id());
             assert!(drawn.contains(&value), "no option {value} in {drawn}");
         }
-        assert_eq!(
-            drawn.matches("name: \"selected\"").count(),
-            Puzzle::ALL.len(),
-            "every option sets its selected state"
-        );
         assert!(!drawn.contains("disabled"), "the selector is enabled");
+    }
+
+    /// The `selected` states in the order the options are drawn, which is the
+    /// order of [`Puzzle::ALL`].
+    fn selected_states(drawn: &str) -> Vec<bool> {
+        drawn
+            .split("name: \"selected\", ns: None, value: Bool(")
+            .skip(1)
+            .map(|rest| rest.starts_with("true"))
+            .collect()
+    }
+
+    #[test]
+    fn only_the_active_puzzles_option_is_selected() {
+        let probe = PuzzleProbe::default();
+        let mut dom = VirtualDom::new(SelectorHarness).with_root_context(probe);
+        let drawn = format!("{:?}", dom.rebuild_to_vec());
+        let expected: Vec<bool> = Puzzle::ALL
+            .iter()
+            .map(|puzzle| *puzzle == Puzzle::Cube3x3)
+            .collect();
+        assert_eq!(
+            expected.iter().filter(|selected| **selected).count(),
+            1,
+            "the harness starts on 3x3, so one option is selected"
+        );
+        assert_eq!(selected_states(&drawn), expected, "{drawn}");
+    }
+
+    #[test]
+    fn after_a_switch_the_new_puzzles_option_is_the_selected_one() {
+        let probe = PuzzleProbe::default();
+        let mut dom = VirtualDom::new(SelectorHarness).with_root_context(probe.clone());
+        dom.rebuild_in_place();
+        let active = ActivePuzzle(probe.0.get().unwrap());
+        dom.in_runtime(|| switch_puzzle(active, "555"));
+        let mut drawn = String::new();
+        for _ in 0..4 {
+            write!(drawn, "{:?}", dom.render_immediate_to_vec())
+                .expect("writing to a String cannot fail");
+        }
+        let expected: Vec<bool> = Puzzle::ALL
+            .iter()
+            .map(|puzzle| *puzzle == Puzzle::Cube5x5)
+            .collect();
+        assert_eq!(selected_states(&drawn), expected, "{drawn}");
+        assert_eq!(dom.in_runtime(|| active.get()), Puzzle::Cube5x5);
     }
 
     /// `disabled: true` was a literal, so it lives in the element template,
@@ -1085,6 +1138,46 @@ mod tests {
                 .count(),
             3,
             "{drawn}"
+        );
+    }
+
+    /// The `z-<n>` level among `classes`.
+    fn z_level(classes: &str) -> u32 {
+        classes
+            .split_whitespace()
+            .find_map(|class| class.strip_prefix("z-"))
+            .and_then(|level| level.parse().ok())
+            .unwrap_or_else(|| panic!("no z-level in {classes:?}"))
+    }
+
+    /// The toggle sits above the layer that closes the open menu and below the
+    /// panels, so a click on the other menu's button reaches it.
+    #[test]
+    fn a_toggle_is_stacked_above_the_dismiss_layer_and_below_the_panels() {
+        let layer = z_level(DISMISS_LAYER_CLASS);
+        let toggle = z_level(TOGGLE_STACKING);
+        let panel = z_level(PANEL_CLASS);
+        assert!(
+            layer < toggle && toggle < panel,
+            "{layer} < {toggle} < {panel}"
+        );
+        assert!(
+            TOGGLE_STACKING
+                .split_whitespace()
+                .any(|class| class == "relative"),
+            "a z-index only applies to a positioned element"
+        );
+    }
+
+    #[test]
+    fn both_rendered_toggle_buttons_carry_the_stacking_classes() {
+        let probe = PuzzleProbe::default();
+        let mut dom = VirtualDom::new(SelectorHarness).with_root_context(probe);
+        let drawn = format!("{:?}", dom.rebuild_to_vec());
+        assert_eq!(
+            drawn.matches("Text(\"relative z-25 rounded border").count(),
+            2,
+            "the Settings and Theme buttons: {drawn}"
         );
     }
 }

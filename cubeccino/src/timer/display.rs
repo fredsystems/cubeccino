@@ -232,6 +232,40 @@ const fn penalty_label(last: Option<LastSolve>) -> Option<&'static str> {
     }
 }
 
+/// The most characters a time shown below one hour has: `59:59.999`, in
+/// milliseconds.
+const SHORT_DIGITS_MAX: usize = 9;
+
+/// The size classes for digits of at most [`SHORT_DIGITS_MAX`] characters.
+///
+/// The width at each step is the string's longest, 9 characters of 0.6 em
+/// (every glyph of the monospace face advances 600 of 1000 units), 5.4 em,
+/// plus the 32 px of padding around the timer area: 48 px type in 320 px, 72 px
+/// in 640 px (below `md` the sidebar floats over the page), 72 px in 448 px
+/// (`md`: 768 px less the 320 px sidebar), 96 px in 704 px, 128 px in 960 px.
+const SHORT_DIGITS_SIZE: &str = "text-5xl sm:text-7xl md:text-7xl lg:text-8xl xl:text-9xl";
+
+/// The size classes for longer digits, up to `23:59:59.999` and the 24 hour
+/// limit `24:00:00.000`, 12 characters, 7.2 em.
+///
+/// Each step is the largest that fits in the same widths as above: 36 px,
+/// 60 px, 48 px at `md`, 72 px and 96 px.
+const LONG_DIGITS_SIZE: &str = "text-4xl sm:text-6xl md:text-5xl lg:text-7xl xl:text-8xl";
+
+/// The size classes for digits of `len` characters.
+///
+/// A time of an hour or more is longer than the digits fit at the size of the
+/// shorter ones, so it is set smaller. Each class is written out in full so
+/// Tailwind's source scanner emits it.
+#[must_use]
+pub const fn digit_size_class(len: usize) -> &'static str {
+    if len <= SHORT_DIGITS_MAX {
+        SHORT_DIGITS_SIZE
+    } else {
+        LONG_DIGITS_SIZE
+    }
+}
+
 /// The big time, with its state label beneath.
 ///
 /// It reads the [`TimerHandle`] from context, so it redraws on every tick
@@ -243,9 +277,10 @@ pub fn TimerDisplay() -> Element {
     let precision = use_precision();
     let model = display_model(timer.view(), timer.last_solve(), precision);
     let tone = model.tone.class();
+    let size = digit_size_class(model.digits.chars().count());
     let label = model.label.unwrap_or_default();
     rsx! {
-        p { class: "font-mono tabular-nums text-7xl md:text-9xl {tone}", "{model.digits}" }
+        p { class: "font-mono tabular-nums {size} {tone}", "{model.digits}" }
         // The fixed height keeps the label from reflowing the digits.
         p {
             class: "h-6 text-subtext1 text-center",
@@ -588,5 +623,189 @@ mod tests {
         let drawn = format!("{mutations:?}");
         assert!(drawn.contains("0.00"), "{drawn}");
         assert!(drawn.contains("text-timer-idle"), "{drawn}");
+        assert!(
+            drawn.contains(&format!(
+                "font-mono tabular-nums {SHORT_DIGITS_SIZE} text-timer-idle"
+            )),
+            "the digits keep the monospace face, the size classes and the tone: {drawn}"
+        );
+    }
+
+    /// The width of the timer area at the narrowest viewport of each
+    /// breakpoint, in pixels, and its name in a class prefix (`""` for none).
+    ///
+    /// The area has 16 px of padding each side and nothing else around it
+    /// (`main` is `p-4` and the digits are its child, with no margin). Below
+    /// `md` the sidebar is a floating sheet, so the area is the viewport
+    /// wide; from `md` the 320 px sidebar sits beside it. Tailwind's
+    /// breakpoints are `sm` 640, `md` 768, `lg` 1024 and `xl` 1280 px.
+    const MAIN_WIDTHS: [(&str, u32); 5] = [
+        ("", 320),
+        ("sm", 640),
+        ("md", 768 - 320),
+        ("lg", 1024 - 320),
+        ("xl", 1280 - 320),
+    ];
+
+    /// Tailwind's text sizes in pixels, at its 16 px rem.
+    fn size_in_pixels(class: &str) -> u32 {
+        match class {
+            "text-4xl" => 36,
+            "text-5xl" => 48,
+            "text-6xl" => 60,
+            "text-7xl" => 72,
+            "text-8xl" => 96,
+            "text-9xl" => 128,
+            other => panic!("no known size for {other}"),
+        }
+    }
+
+    /// The size class that applies at the breakpoint `prefix`: the largest
+    /// breakpoint at or below it that sets one.
+    fn size_class_at(classes: &str, prefix: &str) -> &'static str {
+        let order = ["", "sm", "md", "lg", "xl"];
+        let reached = order.iter().position(|name| *name == prefix).unwrap();
+        let mut found = None;
+        for class in classes.split_whitespace() {
+            let (class_prefix, size) = class.split_once(':').unwrap_or(("", class));
+            let at = order.iter().position(|name| *name == class_prefix).unwrap();
+            if at <= reached && found.is_none_or(|(best, _)| at >= best) {
+                found = Some((at, size));
+            }
+        }
+        match found.unwrap().1 {
+            "text-4xl" => "text-4xl",
+            "text-5xl" => "text-5xl",
+            "text-6xl" => "text-6xl",
+            "text-7xl" => "text-7xl",
+            "text-8xl" => "text-8xl",
+            "text-9xl" => "text-9xl",
+            other => panic!("unexpected {other}"),
+        }
+    }
+
+    /// Every glyph of the monospace face advances 0.6 em, so `chars`
+    /// characters at `pixels` take `0.6 * chars * pixels`, with the area's
+    /// 32 px of padding, and must fit its width. Integer arithmetic, rounded
+    /// up: three fifths of `chars * pixels`.
+    fn fits(chars: u32, pixels: u32, width: u32) -> bool {
+        text_width(chars, pixels) + 32 <= width
+    }
+
+    /// The width of `chars` characters at `pixels`, rounded up to a pixel.
+    fn text_width(chars: u32, pixels: u32) -> u32 {
+        (chars * pixels * 3).div_ceil(5)
+    }
+
+    #[test]
+    fn the_digits_of_each_length_fit_at_every_breakpoint() {
+        // The longest string of each bucket, found from the formatter and not
+        // assumed: just under an hour, and the 24 hour limit.
+        let under_an_hour = format_result(
+            SolveResult::Time(SolveTime::from_millis(3_599_999).unwrap()),
+            Precision::Thousandths,
+        );
+        let at_the_limit = format_result(SolveResult::Time(SolveTime::MAX), Precision::Thousandths);
+        assert_eq!(under_an_hour, "59:59.999");
+        assert_eq!(at_the_limit, "24:00:00.000");
+        let buckets = [
+            (
+                digit_size_class(under_an_hour.chars().count()),
+                under_an_hour.len(),
+            ),
+            (
+                digit_size_class(at_the_limit.chars().count()),
+                at_the_limit.len(),
+            ),
+        ];
+        assert_ne!(buckets[0].0, buckets[1].0, "they are different buckets");
+        for (classes, longest) in buckets {
+            for (prefix, width) in MAIN_WIDTHS {
+                let pixels = size_in_pixels(size_class_at(classes, prefix));
+                assert!(
+                    fits(u32::try_from(longest).unwrap(), pixels, width),
+                    "{longest} characters at {pixels} px do not fit {width} px at {prefix:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_arithmetic_per_breakpoint_matches_the_classes() {
+        // 0.6 * chars * px + 32 for the 9 and 12 character strings.
+        let expected_short = [
+            (48, 320, 292),
+            (72, 640, 421),
+            (72, 448, 421),
+            (96, 704, 551),
+            (128, 960, 724),
+        ];
+        let expected_long = [
+            (36, 320, 292),
+            (60, 640, 464),
+            (48, 448, 378),
+            (72, 704, 551),
+            (96, 960, 724),
+        ];
+        for (classes, chars, expected) in [
+            (SHORT_DIGITS_SIZE, 9_u32, expected_short),
+            (LONG_DIGITS_SIZE, 12, expected_long),
+        ] {
+            for ((prefix, width), (pixels, expected_width, used)) in
+                MAIN_WIDTHS.into_iter().zip(expected)
+            {
+                assert_eq!(size_in_pixels(size_class_at(classes, prefix)), pixels);
+                assert_eq!(width, expected_width);
+                assert_eq!(
+                    text_width(chars, pixels) + 32,
+                    used,
+                    "{chars} chars at {prefix:?}"
+                );
+                assert!(used <= width);
+            }
+        }
+    }
+
+    #[test]
+    fn digits_up_to_nine_characters_get_the_larger_classes_and_longer_ones_the_smaller() {
+        assert_eq!(digit_size_class(0), SHORT_DIGITS_SIZE);
+        assert_eq!(digit_size_class(3), SHORT_DIGITS_SIZE, "DNF");
+        assert_eq!(digit_size_class(9), SHORT_DIGITS_SIZE);
+        assert_eq!(digit_size_class(10), LONG_DIGITS_SIZE);
+        assert_eq!(digit_size_class(12), LONG_DIGITS_SIZE);
+        assert_eq!(
+            digit_size_class(13),
+            LONG_DIGITS_SIZE,
+            "beyond the longest, the smallest"
+        );
+    }
+
+    #[test]
+    fn every_digit_string_the_formatter_can_make_gets_a_class_that_fits() {
+        // Hundredths and thousandths, from nothing to the limit, across the
+        // minute, ten-minute and hour boundaries where the layout changes.
+        for precision in [Precision::Hundredths, Precision::Thousandths] {
+            for millis in [
+                0, 9, 999, 9_999, 59_999, 60_000, 599_999, 600_000, 3_599_999, 3_600_000,
+                36_000_000, 86_399_999, 86_400_000,
+            ] {
+                let digits = format_result(
+                    SolveResult::Time(SolveTime::from_millis(millis).unwrap()),
+                    precision,
+                );
+                let classes = digit_size_class(digits.chars().count());
+                for (prefix, width) in MAIN_WIDTHS {
+                    let pixels = size_in_pixels(size_class_at(classes, prefix));
+                    assert!(
+                        fits(
+                            u32::try_from(digits.chars().count()).unwrap(),
+                            pixels,
+                            width
+                        ),
+                        "{digits} at {pixels} px does not fit {width} px at {prefix:?}"
+                    );
+                }
+            }
+        }
     }
 }

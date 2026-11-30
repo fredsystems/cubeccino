@@ -78,6 +78,13 @@ struct WireMessage {
 /// `kind` and `source`, a non-negative integer `t` and an integer `wall`, or
 /// when `kind` or `source` names nothing the shim may send.
 pub fn parse_message(value: serde_json::Value) -> Result<RawTimerInput, InputMessageError> {
+    // A derived `Deserialize` also reads a positional array into the struct, so
+    // `["release", "touch", 1250, 0]` would pass; only an object is a message.
+    if !value.is_object() {
+        return Err(InputMessageError::Malformed(
+            "the message is not an object".to_owned(),
+        ));
+    }
     let wire: WireMessage = serde_json::from_value(value)
         .map_err(|error| InputMessageError::Malformed(error.to_string()))?;
     let kind = match wire.kind.as_str() {
@@ -246,7 +253,14 @@ mod tests {
 
     #[test]
     fn a_message_that_is_not_an_object_is_malformed() {
-        for bad in [json!(null), json!("press"), json!(7), json!([1, 2])] {
+        for bad in [
+            json!(null),
+            json!("press"),
+            json!(7),
+            json!([1, 2]),
+            // A positional array in the field order of the wire struct.
+            json!(["release", "touch", 1_250, 0]),
+        ] {
             assert!(
                 matches!(
                     parse_message(bad.clone()),
@@ -301,6 +315,50 @@ mod tests {
         ));
         assert!(SHIM.contains("if (source === null) {\n    return;\n  }"));
         assert!(SHIM.contains("send(\"cancel\", source, t, wall)"));
+    }
+
+    /// The shim's behaviour is checked by a separate harness; here the source
+    /// is checked, whitespace-insensitively since prettier reflows it.
+    #[test]
+    fn the_shim_admits_a_space_press_only_without_any_modifier() {
+        let flat = SHIM.split_whitespace().collect::<Vec<_>>().join(" ");
+        let keydown = flat
+            .split("function onKeyDown(event) {")
+            .nth(1)
+            .and_then(|rest| rest.split("function onKeyUp(event) {").next())
+            .expect("the shim has a keydown handler");
+        let space = keydown
+            .split("if (event.code === \"Space\") {")
+            .nth(1)
+            .expect("keydown handles Space");
+        let admission = space
+            .split(") {")
+            .next()
+            .expect("the first condition of the Space branch");
+        for modifier in ["ctrlKey", "altKey", "metaKey", "shiftKey"] {
+            assert!(
+                admission.contains(&format!("event.{modifier}")),
+                "a Space press with {modifier} must not be admitted: {admission}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_release_already_forwarded_is_not_held_back_by_a_modifier() {
+        let flat = SHIM.split_whitespace().collect::<Vec<_>>().join(" ");
+        let keyup = flat
+            .split("function onKeyUp(event) {")
+            .nth(1)
+            .and_then(|rest| rest.split("function surfaceTarget").next())
+            .expect("the shim has a keyup handler");
+        let forwarded = keyup
+            .find("if (spaceDown) {")
+            .expect("a held Space is released");
+        let first_modifier = keyup.find("event.shiftKey").expect("keyup filters Shift");
+        assert!(
+            forwarded < first_modifier,
+            "the release of a forwarded press is decided before any modifier filter"
+        );
     }
 
     #[test]

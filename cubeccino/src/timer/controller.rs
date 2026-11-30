@@ -12,6 +12,8 @@
 //! `requestAnimationFrame` tick, and provides a [`TimerHandle`] through
 //! context for the display and the layout.
 
+use std::borrow::Cow;
+
 use cubeccino_core::{
     CubeId, Penalty, Puzzle, RawTime, ScrambleText, SessionId, Solve, SolveId, SolveResult,
     TimingSource, UtcMillis,
@@ -19,7 +21,7 @@ use cubeccino_core::{
 use cubeccino_timer::{
     MonotonicMillis, Timer, TimerConfig, TimerEvent, TimerInput, TimerPhase, TimerView,
 };
-use dioxus::document;
+use dioxus::document::{self, EvalError};
 use dioxus::logger::tracing::warn;
 use dioxus::prelude::{
     Callback, Memo, ReadableExt, Signal, WritableExt, use_callback, use_context_provider, use_memo,
@@ -447,28 +449,98 @@ pub fn use_timer_controller(
     handle
 }
 
-/// How many frame readings in a row may fail before the ticks give up.
+/// How many frame readings in a row may fail before the ticks slow down.
 ///
-/// One failure can be a hiccup in the webview, so it is retried; a document
-/// that is missing altogether, as in a headless test, fails every time, and
-/// this stops the loop after a few attempts instead of spinning.
+/// One failure can be a hiccup in the webview, so it is retried at once.
 const MAX_CONSECUTIVE_FRAME_FAILURES: u32 = 3;
+
+/// How long, in milliseconds, a slowed-down attempt waits before it reads the
+/// clock.
+///
+/// While readings keep failing the timer is still running, so the display
+/// keeps trying, but not every frame: a quarter of a second is quick enough to
+/// pick the clock up again soon after the evaluator recovers, and slow enough
+/// that a failing evaluator is not asked sixty times a second. The wait is part
+/// of the attempt's own script, so it passes whether or not the attempt works.
+const SLOW_FRAME_RETRY_MS: u32 = 250;
+
+/// How many failures in a row end the ticks even though each could be a
+/// hiccup.
+///
+/// A broken evaluator can fail at once, every time, and a retry loop that
+/// never waits would then keep the page from drawing. This is far beyond a
+/// recovery worth waiting for (at a quarter of a second each, if every attempt
+/// waited, it is over half an hour) and a few thousand instant failures cost
+/// next to nothing.
+const GIVE_UP_AFTER_FAILURES: u32 = 10_000;
+
+/// What a failed frame reading says about the evaluator.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FailureKind {
+    /// There is no evaluator to ask: no document at all, whose evaluator is
+    /// never usable, or an evaluation that has already finished.
+    NoEvaluator,
+    /// A failure that may pass: a problem communicating with the page, say.
+    Transient,
+}
+
+/// Classifies a failed frame reading.
+///
+/// A missing document gives [`EvalError::Finished`], not
+/// [`EvalError::Unsupported`], even though its evaluator reports the latter:
+/// `NoOpDocument::eval` drops the box that holds its evaluator before it
+/// returns, so `Eval::join` finds it gone (`dioxus-document-0.7.10/src/
+/// document.rs` and `eval.rs`). Both are treated as no evaluator.
+const fn failure_kind(error: &EvalError) -> FailureKind {
+    match error {
+        EvalError::Unsupported | EvalError::Finished => FailureKind::NoEvaluator,
+        _ => FailureKind::Transient,
+    }
+}
 
 /// What the frame ticks do after a failed reading.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum FrameTicks {
-    /// Try the next frame.
+    /// Try the next frame at once.
     Retry,
+    /// Keep trying, but wait [`SLOW_FRAME_RETRY_MS`] before each attempt.
+    RetrySlowly,
     /// Stop ticking.
     GiveUp,
 }
 
-/// Whether to go on after `consecutive` failed frame readings in a row.
-const fn after_frame_failure(consecutive: u32) -> FrameTicks {
-    if consecutive >= MAX_CONSECUTIVE_FRAME_FAILURES {
-        FrameTicks::GiveUp
-    } else {
-        FrameTicks::Retry
+/// What to do after `consecutive` failed frame readings in a row, the last of
+/// the given `kind`.
+const fn after_frame_failure(consecutive: u32, kind: FailureKind) -> FrameTicks {
+    match kind {
+        FailureKind::NoEvaluator => FrameTicks::GiveUp,
+        FailureKind::Transient if consecutive >= GIVE_UP_AFTER_FAILURES => FrameTicks::GiveUp,
+        FailureKind::Transient if consecutive >= MAX_CONSECUTIVE_FRAME_FAILURES => {
+            FrameTicks::RetrySlowly
+        }
+        FailureKind::Transient => FrameTicks::Retry,
+    }
+}
+
+/// How often the frame ticks try to read the clock.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FramePace {
+    /// At the next animation frame.
+    EveryFrame,
+    /// After [`SLOW_FRAME_RETRY_MS`], while readings keep failing.
+    Slowly,
+}
+
+/// The script for an attempt at `pace`.
+///
+/// A slowed-down attempt waits in its own script, then reports the clock.
+fn frame_script(pace: FramePace) -> Cow<'static, str> {
+    match pace {
+        FramePace::EveryFrame => Cow::Borrowed(FRAME_SCRIPT),
+        FramePace::Slowly => Cow::Owned(format!(
+            "return await new Promise(resolve => \
+             setTimeout(() => resolve(Math.floor(performance.now())), {SLOW_FRAME_RETRY_MS}));"
+        )),
     }
 }
 
@@ -482,10 +554,12 @@ const fn after_frame_failure(consecutive: u32) -> FrameTicks {
 /// new one. Entering [`Ticking::AtRest`] therefore stops the loop at once, and
 /// two loops can never run together.
 ///
-/// A failed reading is logged and retried; after
-/// [`MAX_CONSECUTIVE_FRAME_FAILURES`] in a row the loop ends rather than
-/// spinning, which is what happens without a document, such as a headless
-/// test.
+/// A failed reading is logged and retried at once; after
+/// [`MAX_CONSECUTIVE_FRAME_FAILURES`] in a row, attempts are slowed to one per
+/// [`SLOW_FRAME_RETRY_MS`] for as long as the timer is active, so the display
+/// picks the clock up again if the evaluator recovers mid-solve. The loop ends
+/// where there is no evaluator at all, such as a headless test, and at
+/// [`GIVE_UP_AFTER_FAILURES`] as a last resort.
 fn use_frame_ticks(handle: TimerHandle) {
     let ticking: Memo<Ticking> =
         use_memo(move || handle.controller.read().ticking(*handle.now.read()));
@@ -498,17 +572,29 @@ fn use_frame_ticks(handle: TimerHandle) {
         }
         let mut now = handle.now;
         let mut failures = 0_u32;
+        let mut pace = FramePace::EveryFrame;
         while *ticking.peek() == Ticking::EveryFrame {
-            match document::eval(FRAME_SCRIPT).join::<u64>().await {
+            match document::eval(&frame_script(pace)).join::<u64>().await {
                 Ok(reading) => {
                     failures = 0;
+                    pace = FramePace::EveryFrame;
                     advance(&mut now, MonotonicMillis::new(reading));
                 }
                 Err(error) => {
                     failures = failures.saturating_add(1);
-                    warn!("timer frame reading failed ({failures} in a row): {error}");
-                    if after_frame_failure(failures) == FrameTicks::GiveUp {
-                        break;
+                    let next = after_frame_failure(failures, failure_kind(&error));
+                    // Logged when it starts, when it slows down and when it
+                    // ends, not at every retry.
+                    if failures == 1
+                        || failures == MAX_CONSECUTIVE_FRAME_FAILURES
+                        || next == FrameTicks::GiveUp
+                    {
+                        warn!("timer frame reading failed ({failures} in a row): {error}");
+                    }
+                    match next {
+                        FrameTicks::Retry => pace = FramePace::EveryFrame,
+                        FrameTicks::RetrySlowly => pace = FramePace::Slowly,
+                        FrameTicks::GiveUp => break,
                     }
                 }
             }
@@ -1367,18 +1453,74 @@ mod tests {
     }
 
     #[test]
-    fn one_frame_failure_is_retried_and_three_in_a_row_end_the_ticks() {
-        assert_eq!(after_frame_failure(1), FrameTicks::Retry);
-        assert_eq!(after_frame_failure(2), FrameTicks::Retry);
+    fn no_evaluator_ends_the_ticks_at_the_first_failure() {
+        for consecutive in [1, 2, 50] {
+            assert_eq!(
+                after_frame_failure(consecutive, FailureKind::NoEvaluator),
+                FrameTicks::GiveUp
+            );
+        }
+    }
+
+    #[test]
+    fn a_missing_document_and_a_finished_evaluation_both_mean_no_evaluator() {
+        // `NoOpDocument` gives `Finished`: it drops its evaluator before use.
         assert_eq!(
-            after_frame_failure(MAX_CONSECUTIVE_FRAME_FAILURES),
-            FrameTicks::GiveUp
+            failure_kind(&EvalError::Unsupported),
+            FailureKind::NoEvaluator
         );
+        assert_eq!(failure_kind(&EvalError::Finished), FailureKind::NoEvaluator);
+    }
+
+    #[test]
+    fn other_failures_are_transient() {
+        let bad_number = serde_json::from_str::<u64>("\"x\"").unwrap_err();
+        for error in [
+            EvalError::Communication("lost".to_owned()),
+            EvalError::InvalidJs("oops".to_owned()),
+            EvalError::Serialization(bad_number),
+        ] {
+            assert_eq!(failure_kind(&error), FailureKind::Transient, "{error}");
+        }
+    }
+
+    #[test]
+    fn a_transient_failure_is_retried_at_once_then_slowly_and_not_given_up_on() {
+        let transient = FailureKind::Transient;
+        assert_eq!(after_frame_failure(1, transient), FrameTicks::Retry);
+        assert_eq!(after_frame_failure(2, transient), FrameTicks::Retry);
+        for consecutive in [
+            MAX_CONSECUTIVE_FRAME_FAILURES,
+            MAX_CONSECUTIVE_FRAME_FAILURES + 1,
+            100,
+            GIVE_UP_AFTER_FAILURES - 1,
+        ] {
+            assert_eq!(
+                after_frame_failure(consecutive, transient),
+                FrameTicks::RetrySlowly,
+                "{consecutive} failures in a row"
+            );
+        }
+    }
+
+    #[test]
+    fn a_transient_failure_that_never_passes_is_given_up_on_as_a_last_resort() {
         assert_eq!(
-            after_frame_failure(MAX_CONSECUTIVE_FRAME_FAILURES + 1),
+            after_frame_failure(GIVE_UP_AFTER_FAILURES, FailureKind::Transient),
             FrameTicks::GiveUp
         );
         assert_eq!(MAX_CONSECUTIVE_FRAME_FAILURES, 3);
+        assert_eq!(SLOW_FRAME_RETRY_MS, 250);
+    }
+
+    #[test]
+    fn the_slow_attempt_waits_in_its_own_script_before_reading_the_clock() {
+        assert_eq!(
+            frame_script(FramePace::Slowly),
+            "return await new Promise(resolve => \
+             setTimeout(() => resolve(Math.floor(performance.now())), 250));"
+        );
+        assert_eq!(frame_script(FramePace::EveryFrame), FRAME_SCRIPT);
     }
 
     #[test]

@@ -12,7 +12,7 @@ use cubeccino_core::{Penalty, Precision, Solve, SolveId, format_result};
 use cubeccino_stats::{AverageResult, Window, rolling_averages};
 use dioxus::prelude::*;
 
-use super::detail::{DetailState, OpenSolve, SolveDetail};
+use super::detail::{DetailState, SolveDetail};
 use super::{HighlightedSolves, SolveLogHandle, SolveLogPhase, recorded_results};
 use crate::layout::FOCUS_RING;
 use crate::scramble::ActivePuzzle;
@@ -134,14 +134,20 @@ fn average_cell(label: &str, value: Option<&str>) -> Element {
 #[component]
 fn UndoToast() -> Element {
     let solves = use_context::<SolveLogHandle>();
+    let detail = use_context::<DetailState>();
     rsx! {
         div { role: "status",
-            if solves.undoable().is_some() {
-                div { class: "flex items-center gap-2 rounded bg-surface0 px-3 py-2 text-text",
+            // Keyed by the deleted solve, so the buttons mount afresh for every
+            // deletion and a delete from the dialog can send focus to Undo.
+            if let Some(deleted) = solves.undoable() {
+                div {
+                    key: "{deleted}",
+                    class: "flex items-center gap-2 rounded bg-surface0 px-3 py-2 text-text",
                     span { class: "flex-1", "Solve deleted." }
                     button {
                         r#type: "button",
                         class: "rounded border border-overlay0 bg-base px-2 py-1 text-text hover:bg-crust {FOCUS_RING}",
+                        onmounted: move |event| detail.undo_button_mounted(event.data()),
                         onclick: move |_| solves.undo(),
                         "Undo"
                     }
@@ -215,8 +221,8 @@ pub fn SolveList() -> Element {
                                 move |event| detail.register_row(id, event.data())
                             },
                             onclick: {
-                                let open = OpenSolve { id: row.id, number: row.number };
-                                move |_| detail.open(open)
+                                let id = row.id;
+                                move |_| detail.open(id)
                             },
                             if highlighted.contains(row.id) {
                                 span { class: "sr-only", "highlighted" }
@@ -238,8 +244,10 @@ pub fn SolveList() -> Element {
                 }
             }
         }
-        if detail.current().is_some() {
-            SolveDetail {}
+        // Keyed by the solve, so another solve is a fresh dialog with its own
+        // comment draft.
+        if let Some(id) = detail.current() {
+            SolveDetail { key: "{id}" }
         }
     }
 }
