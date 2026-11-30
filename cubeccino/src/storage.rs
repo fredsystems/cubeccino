@@ -86,6 +86,30 @@ pub enum CompareAndSet {
     Changed,
 }
 
+/// The text a conditional write expects to find, as the caller knows it.
+///
+/// Usually one text, or none for a key that is absent. After a write whose
+/// outcome is unknown (see [`StorageError::NoReply`]) there are two: the last
+/// text known to be stored, and the one that write tried to store, which may
+/// or may not have landed. The write goes ahead over either.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Expected<'a> {
+    /// The text last known to be stored; `None` for a key known to be absent.
+    pub confirmed: Option<&'a str>,
+    /// The text of a write that may have landed; `None` when there is none.
+    /// Not "absent": an attempted write always had a text.
+    pub attempted: Option<&'a str>,
+}
+
+impl<'a> From<Option<&'a str>> for Expected<'a> {
+    fn from(confirmed: Option<&'a str>) -> Self {
+        Self {
+            confirmed,
+            attempted: None,
+        }
+    }
+}
+
 /// A key-value text store: the boundary between [`LocalStore`] and the
 /// platform's `localStorage`.
 pub trait StorageBackend {
@@ -98,8 +122,14 @@ pub trait StorageBackend {
     /// error here, so a caller never mistakes a lost write for a saved one.
     async fn set(&self, key: &str, value: String) -> Result<(), StorageError>;
 
-    /// Writes `value` under `key` only if the text stored there is `expected`
-    /// (`None` for no value).
+    /// Writes `value` under `key` only if the text stored there is one of the
+    /// `expected` texts (see [`Expected`]).
+    ///
+    /// `Written` does not prove that an expected text was found, or that this
+    /// call wrote anything: it is also the answer when the key already holds
+    /// `value` exactly, with no write made. That is what makes a retry of a
+    /// write whose reply was lost succeed. A key holding anything else is
+    /// `Changed`.
     ///
     /// The check and the write are one step within this tab. Across tabs they
     /// are not atomic: `localStorage` has no lock between tabs (the HTML
@@ -120,7 +150,7 @@ pub trait StorageBackend {
     async fn compare_and_set(
         &self,
         key: &str,
-        expected: Option<&str>,
+        expected: Expected<'_>,
         value: String,
     ) -> Result<CompareAndSet, StorageError>;
 }
@@ -165,26 +195,42 @@ const CHANGED_REPLY: &str = "changed";
 /// What the conditional-write script returns when it wrote.
 const WRITTEN_REPLY: &str = "written";
 
-/// Builds the script that stores `value` under `key` only if `key` holds
-/// `expected` now, or already holds `value`.
+/// Builds the script that stores `value` under `key` only if `key` holds one
+/// of the `expected` texts now, or already holds `value`.
 ///
 /// The read, the comparison and the write are one synchronous script, so
 /// nothing in this tab can fall between them. Another tab can: `localStorage`
 /// is not atomic across tabs, and the check narrows the window for losing
 /// that race to the time a write takes to reach the other tab's process (see
 /// [`StorageBackend::compare_and_set`]). No stored value is `null` in
-/// JavaScript, which is what `expected: None` is compared with.
+/// JavaScript, which is what an absent confirmed text is compared with.
+///
+/// With an attempted text too, both are compared in this one script, so the
+/// choice between them cannot be overtaken either.
 ///
 /// A key that already holds `value` is a write that has landed: the reply of an
 /// earlier attempt may have been lost, or timed out after the write took
 /// effect. Answering [`WRITTEN_REPLY`] there makes the call idempotent, so a
 /// retry of the same value succeeds instead of reporting a conflict with
-/// itself. Its ok reply carries [`CHANGED_REPLY`] or [`WRITTEN_REPLY`] and
-/// nothing else; an exception from `setItem` comes back as a refusal, as for
-/// [`set_script`].
-fn compare_and_set_script(key: &str, expected: Option<&str>, value: &str) -> String {
+/// itself. That reply is therefore not proof that an expected text was found,
+/// or that this call wrote. Its ok reply carries [`CHANGED_REPLY`] or
+/// [`WRITTEN_REPLY`] and nothing else; an exception from `setItem` comes back
+/// as a refusal, as for [`set_script`].
+fn compare_and_set_script<'a>(key: &str, expected: impl Into<Expected<'a>>, value: &str) -> String {
+    let expected = expected.into();
     let key = js_string(key);
-    let expected = expected.map_or_else(|| "null".to_owned(), js_string);
+    let confirmed = expected
+        .confirmed
+        .map_or_else(|| "null".to_owned(), js_string);
+    let differs = expected.attempted.map_or_else(
+        || format!("current !== {confirmed}"),
+        |attempted| {
+            format!(
+                "current !== {confirmed} && current !== {}",
+                js_string(attempted)
+            )
+        },
+    );
     let value = js_string(value);
     let changed = ok_reply(&js_string(CHANGED_REPLY));
     let written = ok_reply(&js_string(WRITTEN_REPLY));
@@ -193,7 +239,7 @@ fn compare_and_set_script(key: &str, expected: Option<&str>, value: &str) -> Str
          if (current === {value}) {{\n  \
            {written}\n\
          }}\n\
-         if (current !== {expected}) {{\n  \
+         if ({differs}) {{\n  \
            {changed}\n\
          }}\n\
          localStorage.setItem({key}, {value});\n\
@@ -263,7 +309,7 @@ impl StorageBackend for EvalStorage {
     async fn compare_and_set(
         &self,
         key: &str,
-        expected: Option<&str>,
+        expected: Expected<'_>,
         value: String,
     ) -> Result<CompareAndSet, StorageError> {
         let reply = document::eval(&compare_and_set_script(key, expected, &value))
@@ -328,9 +374,17 @@ pub enum SaveError {
         /// The encoder's error message.
         message: String,
     },
-    /// The backend did not take the write.
+    /// The backend refused the write, or could not be reached. Nothing was
+    /// written.
     #[error(transparent)]
     Storage(#[from] StorageError),
+    /// No reply came in time, so whether the write took effect is unknown: it
+    /// may have landed. Holds the text that was sent.
+    #[error("local storage gave no reply in time to a write of {attempted:?}")]
+    NoReply {
+        /// The text the write tried to store.
+        attempted: String,
+    },
 }
 
 /// What a conditional save did.
@@ -373,7 +427,7 @@ impl From<&SaveError> for SaveFailure {
     fn from(error: &SaveError) -> Self {
         match error {
             SaveError::Encode { .. } => Self::Encoding,
-            SaveError::Storage(_) => Self::Storage,
+            SaveError::Storage(_) | SaveError::NoReply { .. } => Self::Storage,
         }
     }
 }
@@ -535,6 +589,13 @@ pub fn after_failed_write<T: PartialEq>(failed: &T, pending: Option<&T>) -> Afte
 /// the one that failed it gets one attempt; if the same value is still pending
 /// the status is [`SaveStatus::Unsaved`] and the loop ends, without retrying
 /// it. See [`after_failed_write`].
+///
+/// A write that got no reply (see [`SaveError::NoReply`]) is not a refusal: it
+/// may have landed. `unconfirmed` is told the value that was sent, and the
+/// caller must then treat storage as possibly holding it: its `pending` must
+/// return the current value even when it equals the last confirmed one, so the
+/// loop writes it back, and the status reaches [`SaveStatus::Saved`] only after
+/// a write is confirmed.
 #[expect(
     clippy::future_not_send,
     reason = "Dioxus runs futures on a single-threaded executor and `document::eval`'s \
@@ -546,6 +607,7 @@ async fn save_until_settled<B, T>(
     mut status: Signal<SaveStatus>,
     pending: impl Fn() -> Option<T>,
     saved: impl Fn(T),
+    unconfirmed: impl Fn(&T),
 ) where
     B: StorageBackend + Clone,
     T: Serialize + PartialEq,
@@ -579,6 +641,9 @@ async fn save_until_settled<B, T>(
             }
             Err(error) => {
                 warn!("could not save {name} to local storage: {error}");
+                if matches!(error, SaveError::NoReply { .. }) {
+                    unconfirmed(&value);
+                }
                 failed = Some((value, SaveFailure::from(&error)));
             }
         }
@@ -597,6 +662,7 @@ pub fn save_in_background<B, T>(
     status: Signal<SaveStatus>,
     pending: impl Fn() -> Option<T> + 'static,
     saved: impl Fn(T) + 'static,
+    unconfirmed: impl Fn(&T) + 'static,
 ) where
     B: StorageBackend + Clone + 'static,
     T: Serialize + PartialEq + 'static,
@@ -608,7 +674,18 @@ pub fn save_in_background<B, T>(
             status,
             pending,
             saved,
+            unconfirmed,
         ));
+    }
+}
+
+/// The save error for a storage error of a write of `sent`: a missing reply
+/// leaves the outcome unknown, and says what was sent; any other error is a
+/// refusal or an unreachable store, and nothing was written.
+fn unconfirmed(error: StorageError, sent: String) -> SaveError {
+    match error {
+        StorageError::NoReply => SaveError::NoReply { attempted: sent },
+        other => SaveError::Storage(other),
     }
 }
 
@@ -783,8 +860,13 @@ impl<B: StorageBackend> LocalStore<B> {
     /// # Errors
     ///
     /// [`SaveError::Encode`] if the value cannot be encoded, and
-    /// [`SaveError::Storage`] if the backend did not take the write. In both
-    /// cases storage is as it was.
+    /// [`SaveError::Storage`] if the backend refused the write or could not be
+    /// reached. Both guarantee that nothing was written: storage is as it was.
+    ///
+    /// [`SaveError::NoReply`] guarantees nothing. No reply came in time, so the
+    /// write may have landed; the error carries the text that was sent, so the
+    /// caller can treat storage as holding either the old text or that one
+    /// until a write is confirmed.
     #[expect(
         clippy::future_not_send,
         reason = "Dioxus runs futures on a single-threaded executor and `document::eval`'s \
@@ -793,21 +875,30 @@ impl<B: StorageBackend> LocalStore<B> {
     pub async fn save<T: Serialize>(&self, name: &str, value: &T) -> Result<(), SaveError> {
         let key = storage_key(name);
         let json = encode(&key, value)?;
-        Ok(within(
+        let sent = json.clone();
+        within(
             self.timer,
             STORAGE_REPLY_TIMEOUT,
             self.backend.set(&key, json),
         )
-        .await?)
+        .await
+        .map_err(|error| unconfirmed(error, sent))
     }
 
-    /// Saves `value` under `name` only if the text stored there is still
-    /// `expected` (`None` for nothing stored), in one step.
+    /// Saves `value` under `name` only if the text stored there is still one
+    /// of the `expected` texts (`None` for nothing stored), in one step.
+    ///
+    /// [`ConditionalSave::Written`] does not prove that an expected text was
+    /// found, or that this call wrote anything: it is also what comes back when
+    /// storage already holds the new text exactly, with no write made. A caller
+    /// that sends the same value again after an unknown outcome therefore gets
+    /// `Written`, not a conflict with itself. Storage holding anything else is
+    /// [`ConditionalSave::Changed`], and nothing is written.
     ///
     /// # Errors
     ///
-    /// The same as [`LocalStore::save`]. A store that has changed is not an
-    /// error: it is [`ConditionalSave::Changed`].
+    /// The same as [`LocalStore::save`], with the same guarantees. A store that
+    /// has changed is not an error: it is [`ConditionalSave::Changed`].
     #[expect(
         clippy::future_not_send,
         reason = "Dioxus runs futures on a single-threaded executor and `document::eval`'s \
@@ -816,7 +907,7 @@ impl<B: StorageBackend> LocalStore<B> {
     pub async fn compare_and_save<T: Serialize>(
         &self,
         name: &str,
-        expected: Option<&str>,
+        expected: impl Into<Expected<'_>>,
         value: &T,
     ) -> Result<ConditionalSave, SaveError> {
         let key = storage_key(name);
@@ -824,9 +915,11 @@ impl<B: StorageBackend> LocalStore<B> {
         let outcome = within(
             self.timer,
             STORAGE_REPLY_TIMEOUT,
-            self.backend.compare_and_set(&key, expected, json.clone()),
+            self.backend
+                .compare_and_set(&key, expected.into(), json.clone()),
         )
-        .await?;
+        .await
+        .map_err(|error| unconfirmed(error, json.clone()))?;
         Ok(match outcome {
             CompareAndSet::Written => ConditionalSave::Written(json),
             CompareAndSet::Changed => ConditionalSave::Changed,
@@ -845,7 +938,7 @@ pub mod testing {
     use std::pin::Pin;
     use std::time::Duration;
 
-    use super::{CompareAndSet, ReplyTimer, StorageError};
+    use super::{CompareAndSet, Expected, ReplyTimer, StorageError};
 
     /// What one delay of a [`ManualTimer`] is waiting for.
     #[derive(Default)]
@@ -951,8 +1044,12 @@ pub mod testing {
     enum Condition {
         /// Nothing: a plain write.
         Always,
-        /// The key must hold exactly this (`None` for no value).
-        StoredIs(Option<String>),
+        /// The key must hold exactly the confirmed text (`None` for no value),
+        /// or the attempted one if there is one.
+        StoredIs {
+            confirmed: Option<String>,
+            attempted: Option<String>,
+        },
     }
 
     struct State {
@@ -1037,13 +1134,16 @@ pub mod testing {
             &self,
             entries: &Entries,
             key: &str,
-            expected: Option<&str>,
+            expected: Expected<'_>,
             value: String,
         ) -> impl Future<Output = Result<CompareAndSet, StorageError>> + use<> {
             self.write(
                 entries,
                 key,
-                &Condition::StoredIs(expected.map(str::to_owned)),
+                &Condition::StoredIs {
+                    confirmed: expected.confirmed.map(str::to_owned),
+                    attempted: expected.attempted.map(str::to_owned),
+                },
                 value,
             )
         }
@@ -1065,7 +1165,10 @@ pub mod testing {
             let key = key.to_owned();
             let expected = match condition {
                 Condition::Always => None,
-                Condition::StoredIs(text) => Some(text.clone()),
+                Condition::StoredIs {
+                    confirmed,
+                    attempted,
+                } => Some((confirmed.clone(), attempted.clone())),
             };
             // Set once a write has landed with its reply lost: such a future is
             // never ready, however often it is polled again.
@@ -1107,7 +1210,7 @@ pub mod testing {
         state: &Mutex<State>,
         entries: &Entries,
         key: &str,
-        expected: Option<&Option<String>>,
+        expected: Option<&(Option<String>, Option<String>)>,
         value: &str,
         mode: WriteMode,
     ) -> Attempt {
@@ -1115,7 +1218,9 @@ pub mod testing {
         if stored.as_deref() == Some(value) {
             return Attempt::Replied(Ok(CompareAndSet::Written));
         }
-        if expected.is_some_and(|expected| stored != *expected) {
+        if expected.is_some_and(|(confirmed, attempted)| {
+            stored != *confirmed && (attempted.is_none() || stored != *attempted)
+        }) {
             return Attempt::Replied(Ok(CompareAndSet::Changed));
         }
         let refused_now = match mode {
@@ -1214,7 +1319,7 @@ mod tests {
         fn compare_and_set(
             &self,
             key: &str,
-            expected: Option<&str>,
+            expected: Expected<'_>,
             value: String,
         ) -> impl Future<Output = Result<CompareAndSet, StorageError>> {
             self.writes
@@ -1862,7 +1967,7 @@ mod tests {
         fn compare_and_set(
             &self,
             _key: &str,
-            _expected: Option<&str>,
+            _expected: Expected<'_>,
             _value: String,
         ) -> impl Future<Output = Result<CompareAndSet, StorageError>> {
             std::future::pending()
@@ -1885,20 +1990,27 @@ mod tests {
         }
     }
 
+    /// What `sample_theme` is sent as.
+    const SAMPLE_JSON: &str = r#"{"flavor":"latte","accent":"teal"}"#;
+
     #[test]
-    fn a_reply_that_never_arrives_ends_every_call_in_no_reply() {
+    fn a_reply_that_never_arrives_ends_every_call_in_no_reply_and_says_what_was_sent() {
         let timer = ManualTimer::leaked();
         let store = LocalStore::new(NeverReplies).with_reply_timer(timer);
         assert_eq!(
             after_firing(timer, store.save("theme", &sample_theme())),
-            Err(SaveError::Storage(StorageError::NoReply))
+            Err(SaveError::NoReply {
+                attempted: SAMPLE_JSON.to_owned()
+            })
         );
         assert_eq!(
             after_firing(
                 timer,
                 store.compare_and_save("theme", None, &sample_theme())
             ),
-            Err(SaveError::Storage(StorageError::NoReply))
+            Err(SaveError::NoReply {
+                attempted: SAMPLE_JSON.to_owned()
+            })
         );
         let loaded = after_firing(timer, store.load_with_text::<ThemeSettings>("theme"));
         assert_eq!(loaded.outcome, LoadOutcome::Unreadable);
@@ -1916,7 +2028,9 @@ mod tests {
         store.backend.writes.set_mode(WriteMode::Hold);
         assert_eq!(
             after_firing(timer, store.save("theme", &sample_theme())),
-            Err(SaveError::Storage(StorageError::NoReply))
+            Err(SaveError::NoReply {
+                attempted: SAMPLE_JSON.to_owned()
+            })
         );
         assert_eq!(store.backend.stored(THEME_KEY), None);
 
@@ -1930,9 +2044,99 @@ mod tests {
     fn the_reply_timeout_is_ten_seconds_and_a_no_reply_reads_as_a_storage_failure() {
         assert_eq!(STORAGE_REPLY_TIMEOUT, Duration::from_secs(10));
         assert_eq!(
-            SaveFailure::from(&SaveError::Storage(StorageError::NoReply)),
+            SaveFailure::from(&SaveError::NoReply {
+                attempted: SAMPLE_JSON.to_owned()
+            }),
             SaveFailure::Storage,
             "the same notice and Retry as any refused write"
         );
+    }
+
+    #[test]
+    fn a_conditional_save_goes_ahead_over_either_the_confirmed_or_the_attempted_text() {
+        let confirmed = r#"{"flavor":"mocha","accent":"mauve"}"#;
+        let attempted = r#"{"flavor":"frappe","accent":"red"}"#;
+        let expected = Expected {
+            confirmed: Some(confirmed),
+            attempted: Some(attempted),
+        };
+        for stored in [confirmed, attempted] {
+            let store = LocalStore::new(MemoryStorage::with_entry(THEME_KEY, stored));
+            let result = ready(store.compare_and_save("theme", expected, &sample_theme()));
+            assert!(
+                matches!(result, Ok(ConditionalSave::Written(_))),
+                "stored {stored}: {result:?}"
+            );
+        }
+        // Any other text is a conflict, and nothing is written.
+        let foreign = r#"{"flavor":"macchiato","accent":"sky"}"#;
+        let store = LocalStore::new(MemoryStorage::with_entry(THEME_KEY, foreign));
+        let result = ready(store.compare_and_save("theme", expected, &sample_theme()));
+        assert_eq!(result, Ok(ConditionalSave::Changed));
+        assert_eq!(store.backend.stored(THEME_KEY).as_deref(), Some(foreign));
+        // And an attempted text of its own is not the same as "absent".
+        let empty = LocalStore::new(MemoryStorage::new(Failure::Never));
+        let only_attempted = Expected {
+            confirmed: Some(confirmed),
+            attempted: Some(attempted),
+        };
+        let result = ready(empty.compare_and_save("theme", only_attempted, &sample_theme()));
+        assert_eq!(
+            result,
+            Ok(ConditionalSave::Changed),
+            "an absent key is neither"
+        );
+    }
+
+    #[test]
+    fn the_conditional_script_compares_both_expected_texts_in_the_one_script() {
+        let script = compare_and_set_script(
+            "k",
+            Expected {
+                confirmed: None,
+                attempted: Some("sent"),
+            },
+            "new",
+        );
+        assert!(
+            script.contains("if (current !== null && current !== \"sent\") {"),
+            "{script}"
+        );
+        assert_eq!(
+            script.matches("localStorage.getItem").count(),
+            1,
+            "{script}"
+        );
+        assert_eq!(
+            script.matches("localStorage.setItem").count(),
+            1,
+            "{script}"
+        );
+        assert_guarded(&script);
+        // Without an attempted text the script is the one-text script.
+        let single = compare_and_set_script("k", Some("old"), "new");
+        assert!(single.contains("if (current !== \"old\") {"), "{single}");
+        assert!(!single.contains("\"old\" &&"), "{single}");
+    }
+
+    #[test]
+    fn an_error_that_gave_no_reply_says_what_was_sent_and_a_refusal_says_nothing_was() {
+        let timer = ManualTimer::leaked();
+        let store = LocalStore::new(MemoryStorage::new(Failure::Never)).with_reply_timer(timer);
+        store.backend.writes.set_mode(WriteMode::Fail);
+        assert!(matches!(
+            ready(store.save("theme", &sample_theme())),
+            Err(SaveError::Storage(StorageError::Refused { .. }))
+        ));
+        assert_eq!(
+            unconfirmed(StorageError::NoReply, "sent".to_owned()),
+            SaveError::NoReply {
+                attempted: "sent".to_owned()
+            }
+        );
+        assert!(matches!(
+            unconfirmed(StorageError::Script("x".to_owned()), "sent".to_owned()),
+            SaveError::Storage(StorageError::Script(_))
+        ));
     }
 }

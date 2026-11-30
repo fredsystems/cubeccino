@@ -188,6 +188,18 @@ enum ThemeRestore {
     /// or failed) after the user edited the theme, so their choice is saved
     /// whatever it is, even the default.
     Restored(Option<ThemeSettings>),
+    /// A write got no reply, so it may have landed: the store holds
+    /// `confirmed` (if that is known) or `attempted`, and which is not known.
+    ///
+    /// A theme equal to `confirmed` is still written, to put the store back to
+    /// what it is known to hold; a confirmed write makes the baseline
+    /// `Restored` again.
+    Uncertain {
+        /// What the store held when last confirmed, if known.
+        confirmed: Option<ThemeSettings>,
+        /// What the unanswered write sent.
+        attempted: ThemeSettings,
+    },
 }
 
 /// Whether the current theme should be written to the store.
@@ -213,7 +225,10 @@ enum ThemeSave {
 fn phase_after_change(phase: ThemeRestore, settings: ThemeSettings) -> ThemeRestore {
     match phase {
         ThemeRestore::Restoring if settings != ThemeSettings::default() => ThemeRestore::UserEdited,
-        ThemeRestore::Restoring | ThemeRestore::UserEdited | ThemeRestore::Restored(_) => phase,
+        ThemeRestore::Restoring
+        | ThemeRestore::UserEdited
+        | ThemeRestore::Restored(_)
+        | ThemeRestore::Uncertain { .. } => phase,
     }
 }
 
@@ -246,6 +261,21 @@ fn baseline_after_read(phase: ThemeRestore, saved: Option<ThemeSettings>) -> Opt
         (ThemeRestore::Restoring, None) => Some(ThemeSettings::default()),
         (ThemeRestore::UserEdited, None) => None,
         (ThemeRestore::Restored(baseline), None) => baseline,
+        (ThemeRestore::Uncertain { confirmed, .. }, None) => confirmed,
+    }
+}
+
+/// The phase after a write of `attempted` got no reply: the baseline last
+/// confirmed is kept, with the attempt beside it.
+const fn after_unanswered_write(restore: ThemeRestore, attempted: ThemeSettings) -> ThemeRestore {
+    match restore {
+        ThemeRestore::Restored(confirmed) | ThemeRestore::Uncertain { confirmed, .. } => {
+            ThemeRestore::Uncertain {
+                confirmed,
+                attempted,
+            }
+        }
+        ThemeRestore::Restoring | ThemeRestore::UserEdited => restore,
     }
 }
 
@@ -259,7 +289,19 @@ fn should_save(restore: ThemeRestore, settings: ThemeSettings) -> ThemeSave {
     match restore {
         ThemeRestore::Restoring | ThemeRestore::UserEdited => ThemeSave::Skip,
         ThemeRestore::Restored(Some(baseline)) if baseline == settings => ThemeSave::Skip,
-        ThemeRestore::Restored(Some(_) | None) => ThemeSave::Save,
+        ThemeRestore::Restored(Some(_) | None) | ThemeRestore::Uncertain { .. } => ThemeSave::Save,
+    }
+}
+
+/// Decides whether a change to `settings` calls for a write, as the effect that
+/// watches the theme asks it: like [`should_save`], except that after a write
+/// got no reply, a theme still equal to what was attempted is left alone. The
+/// effect also runs when the baseline changes to say so, which must not start
+/// the write over by itself.
+fn should_save_after_change(restore: ThemeRestore, settings: ThemeSettings) -> ThemeSave {
+    match restore {
+        ThemeRestore::Uncertain { attempted, .. } if attempted == settings => ThemeSave::Skip,
+        other => should_save(other, settings),
     }
 }
 
@@ -362,7 +404,7 @@ fn use_persisted_theme<B: StorageBackend + Clone + 'static>(mut theme: Signal<Th
         if phase != before {
             restore.set(phase);
         }
-        match should_save(phase, settings) {
+        match should_save_after_change(phase, settings) {
             ThemeSave::Skip => {}
             ThemeSave::Save => save_in_background(
                 &store,
@@ -370,6 +412,7 @@ fn use_persisted_theme<B: StorageBackend + Clone + 'static>(mut theme: Signal<Th
                 status,
                 pending_theme(theme, restore),
                 confirmed_theme(restore),
+                unconfirmed_theme(restore),
             ),
         }
     });
@@ -383,6 +426,15 @@ fn pending_theme(
     move || {
         let current = *theme.peek();
         (should_save(*restore.peek(), current) == ThemeSave::Save).then_some(current)
+    }
+}
+
+/// Records that a write of the theme got no reply, so the store may hold it.
+fn unconfirmed_theme(restore: Signal<ThemeRestore>) -> impl Fn(&ThemeSettings) {
+    move |attempted| {
+        let mut restore = restore;
+        let now = *restore.peek();
+        restore.set(after_unanswered_write(now, *attempted));
     }
 }
 
@@ -406,7 +458,7 @@ mod tests {
 
     use super::*;
     use crate::storage::testing::{WriteMode, Writes};
-    use crate::storage::{CompareAndSet, StorageError};
+    use crate::storage::{CompareAndSet, Expected, StorageError};
     use crate::theme::{Accent, Flavor};
 
     /// The first family named in the `property` custom property of
@@ -772,7 +824,7 @@ mod tests {
         fn compare_and_set(
             &self,
             key: &str,
-            expected: Option<&str>,
+            expected: Expected<'_>,
             value: String,
         ) -> impl Future<Output = Result<CompareAndSet, StorageError>> {
             self.writes
@@ -1089,5 +1141,98 @@ mod tests {
             Some(r#"{"flavor":"latte","accent":"teal"}"#)
         );
         assert_eq!(storage.writes.attempts(), 2);
+    }
+
+    /// The theme harness over `storage`, whose replies are timed by `timer`.
+    fn start_with_timer(
+        storage: &SharedMemory,
+        timer: &'static crate::storage::testing::ManualTimer,
+    ) -> (VirtualDom, Signal<ThemeSettings>) {
+        let probe = ThemeProbe::default();
+        let mut dom = VirtualDom::new(PersistenceHarness)
+            .with_root_context(LocalStore::new(storage.clone()).with_reply_timer(timer))
+            .with_root_context(probe.clone());
+        dom.rebuild_in_place();
+        let theme = probe.0.get().expect("the harness stores its theme signal");
+        (dom, theme)
+    }
+
+    const DEFAULT_JSON: &str = r#"{"flavor":"mocha","accent":"mauve"}"#;
+    const FRAPPE_JSON: &str = r#"{"flavor":"frappe","accent":"red"}"#;
+
+    #[test]
+    fn a_theme_that_landed_unanswered_is_written_back_when_the_user_reverts() {
+        // Reverting after the timeout, then before it.
+        for revert_before_the_timeout in [false, true] {
+            let storage = SharedMemory::default();
+            let timer = crate::storage::testing::ManualTimer::leaked();
+            let (mut dom, theme) = start_with_timer(&storage, timer);
+            settle(&mut dom);
+            storage.writes.set_mode(WriteMode::LoseReply);
+            set_theme(&dom, theme, frappe());
+            settle(&mut dom);
+            if revert_before_the_timeout {
+                set_theme(&dom, theme, ThemeSettings::default());
+                settle(&mut dom);
+            }
+            storage.writes.set_mode(WriteMode::Succeed);
+            timer.fire();
+            settle(&mut dom);
+            if !revert_before_the_timeout {
+                assert_eq!(storage.stored("theme").as_deref(), Some(FRAPPE_JSON));
+                set_theme(&dom, theme, ThemeSettings::default());
+                settle(&mut dom);
+            }
+            assert_eq!(
+                storage.stored("theme").as_deref(),
+                Some(DEFAULT_JSON),
+                "the store no longer holds the landed write (reverted before the timeout: {revert_before_the_timeout})"
+            );
+        }
+    }
+
+    #[test]
+    fn an_unanswered_theme_write_is_not_retried_by_itself() {
+        let storage = SharedMemory::default();
+        let timer = crate::storage::testing::ManualTimer::leaked();
+        let (mut dom, theme) = start_with_timer(&storage, timer);
+        settle(&mut dom);
+        storage.writes.set_mode(WriteMode::LoseReply);
+        set_theme(&dom, theme, frappe());
+        settle(&mut dom);
+        timer.fire();
+        for _ in 0..4 {
+            settle(&mut dom);
+        }
+        assert_eq!(storage.writes.attempts(), 1);
+    }
+
+    #[test]
+    fn an_unanswered_write_makes_the_theme_baseline_uncertain() {
+        let confirmed = ThemeRestore::Restored(Some(ThemeSettings::default()));
+        let uncertain = after_unanswered_write(confirmed, frappe());
+        assert_eq!(
+            uncertain,
+            ThemeRestore::Uncertain {
+                confirmed: Some(ThemeSettings::default()),
+                attempted: frappe()
+            }
+        );
+        assert_eq!(
+            should_save(uncertain, ThemeSettings::default()),
+            ThemeSave::Save
+        );
+        assert_eq!(
+            should_save_after_change(uncertain, frappe()),
+            ThemeSave::Skip
+        );
+        assert_eq!(
+            should_save_after_change(uncertain, ThemeSettings::default()),
+            ThemeSave::Save
+        );
+        assert_eq!(
+            after_unanswered_write(ThemeRestore::Restoring, frappe()),
+            ThemeRestore::Restoring
+        );
     }
 }

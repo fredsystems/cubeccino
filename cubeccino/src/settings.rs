@@ -124,6 +124,18 @@ enum SettingsRestore {
     /// The read has finished. Holds the settings that storage is known to
     /// hold, if known; saving is skipped while the settings equal it.
     Restored(Option<Settings>),
+    /// A write got no reply, so it may have landed: storage holds `confirmed`
+    /// (if that is known) or `attempted`, and which is not known.
+    ///
+    /// Settings equal to `confirmed` are still written, to put storage back to
+    /// what it is known to hold, and nothing reads as saved until a write is
+    /// confirmed, which makes the baseline `Restored` again.
+    Uncertain {
+        /// What storage held when last confirmed, if known.
+        confirmed: Option<Settings>,
+        /// What the unanswered write sent.
+        attempted: Settings,
+    },
 }
 
 /// Whether to write the settings to storage now.
@@ -173,6 +185,7 @@ fn restored_settings(
 fn baseline_after_read(phase: SettingsRestore, loaded: &LoadOutcome<Settings>) -> Option<Settings> {
     match (phase, loaded) {
         (SettingsRestore::Restored(baseline), _) => baseline,
+        (SettingsRestore::Uncertain { confirmed, .. }, _) => confirmed,
         (_, LoadOutcome::Loaded(stored)) => Some(stored.sanitized()),
         (SettingsRestore::Restoring, LoadOutcome::Absent | LoadOutcome::Unreadable) => {
             Some(Settings::default())
@@ -190,7 +203,41 @@ fn should_save(restore: SettingsRestore, settings: Settings) -> SettingsSave {
     match restore {
         SettingsRestore::Restoring | SettingsRestore::UserEdited => SettingsSave::Skip,
         SettingsRestore::Restored(Some(baseline)) if baseline == settings => SettingsSave::Skip,
-        SettingsRestore::Restored(Some(_) | None) => SettingsSave::Save,
+        SettingsRestore::Restored(Some(_) | None) | SettingsRestore::Uncertain { .. } => {
+            SettingsSave::Save
+        }
+    }
+}
+
+/// Decides whether a change to `settings` calls for a write, as the effect that
+/// watches them asks it.
+///
+/// It differs from [`should_save`] after a write got no reply. Writing the
+/// settings back is owed, and a retry or a change makes it; but the effect also
+/// runs when the baseline itself changes to say so, and that must not start
+/// the write over again by itself. So settings still equal to what was
+/// attempted are left until the user changes something or asks to retry, and
+/// anything else is written.
+fn should_save_after_change(restore: SettingsRestore, settings: Settings) -> SettingsSave {
+    match restore {
+        SettingsRestore::Uncertain { attempted, .. } if attempted == settings => SettingsSave::Skip,
+        other => should_save(other, settings),
+    }
+}
+
+/// The phase after a write of `attempted` got no reply.
+///
+/// The baseline last confirmed is kept, with the attempt beside it. Before the
+/// restore has finished nothing is written, so there is nothing to note.
+const fn after_unanswered_write(restore: SettingsRestore, attempted: Settings) -> SettingsRestore {
+    match restore {
+        SettingsRestore::Restored(confirmed) | SettingsRestore::Uncertain { confirmed, .. } => {
+            SettingsRestore::Uncertain {
+                confirmed,
+                attempted,
+            }
+        }
+        SettingsRestore::Restoring | SettingsRestore::UserEdited => restore,
     }
 }
 
@@ -256,6 +303,15 @@ fn confirmed_settings(restore: Signal<SettingsRestore>) -> impl Fn(Settings) {
     }
 }
 
+/// Records that a write of the settings got no reply, so storage may hold it.
+fn unconfirmed_settings(restore: Signal<SettingsRestore>) -> impl Fn(&Settings) {
+    move |attempted| {
+        let mut restore = restore;
+        let now = *restore.peek();
+        restore.set(after_unanswered_write(now, *attempted));
+    }
+}
+
 /// Creates the settings signal, provides it through context, restores it from
 /// the [`LocalStore`] over backend `B` once, and saves every later change.
 ///
@@ -307,6 +363,7 @@ pub fn use_persisted_settings<B: StorageBackend + Clone + 'static>() -> Signal<S
             status,
             pending_settings(settings, restore),
             confirmed_settings(restore),
+            unconfirmed_settings(restore),
         );
     });
     use_context_provider(|| SettingsSaveHandle { status, retry });
@@ -321,18 +378,21 @@ pub fn use_persisted_settings<B: StorageBackend + Clone + 'static>() -> Signal<S
         if phase != before {
             restore.set(phase);
         }
-        if should_save(phase, current) == SettingsSave::Save {
-            save_in_background(
+        match should_save_after_change(phase, current) {
+            SettingsSave::Save => save_in_background(
                 &store,
                 SETTINGS_STORAGE_NAME,
                 status,
                 pending_settings(settings, restore),
                 confirmed_settings(restore),
-            );
-        } else {
+                unconfirmed_settings(restore),
+            ),
+            // A write that got no reply may have landed, so storage may hold
+            // what was sent: the notice stays until a write is confirmed.
+            SettingsSave::Skip if matches!(phase, SettingsRestore::Uncertain { .. }) => {}
             // The settings are back to what storage holds, so a failed write
             // that was waiting to be retried no longer matters.
-            clear_stale_failure(status);
+            SettingsSave::Skip => clear_stale_failure(status),
         }
     });
     settings
@@ -357,7 +417,7 @@ mod tests {
     use crate::solves::{use_highlighted_solves, use_solve_log};
     use crate::storage::SaveFailure;
     use crate::storage::testing::{WriteMode, Writes};
-    use crate::storage::{CompareAndSet, StorageError};
+    use crate::storage::{CompareAndSet, Expected, StorageError};
     use crate::timer::controller::{FinishedSolve, use_timer_controller};
     use crate::timer::display::TimerDisplay;
     use cubeccino_timer::TimerPhase;
@@ -651,7 +711,7 @@ mod tests {
         fn compare_and_set(
             &self,
             key: &str,
-            expected: Option<&str>,
+            expected: Expected<'_>,
             value: String,
         ) -> impl Future<Output = Result<CompareAndSet, StorageError>> {
             self.writes
@@ -1295,5 +1355,149 @@ mod tests {
         assert_eq!(memory.writes.attempts(), 2);
         assert_eq!(save_status(&dom, save), SaveStatus::Saved);
         assert_eq!(stored_settings(&memory), wca_thousandths(300));
+    }
+
+    /// The settings harness over `memory`, whose replies are timed by `timer`.
+    fn start_with_timer(
+        memory: &Memory,
+        timer: &'static crate::storage::testing::ManualTimer,
+    ) -> (VirtualDom, Signal<Settings>, SettingsSaveHandle) {
+        let probe = Probe::default();
+        let mut dom = VirtualDom::new(SettingsHarness)
+            .with_root_context(LocalStore::new(memory.clone()).with_reply_timer(timer))
+            .with_root_context(probe.clone());
+        dom.rebuild_in_place();
+        let (settings, save) = probe.0.get().expect("the harness stores its signals");
+        settle(&mut dom);
+        (dom, settings, save)
+    }
+
+    #[test]
+    fn a_write_that_landed_unanswered_is_written_back_when_the_user_reverted_before_the_check() {
+        let memory = Memory::new();
+        let timer = crate::storage::testing::ManualTimer::leaked();
+        let (mut dom, settings, save) = start_with_timer(&memory, timer);
+
+        // The write lands and its reply is lost; before the timeout the user
+        // changes back to what was stored.
+        memory.writes.set_mode(WriteMode::LoseReply);
+        dom.in_runtime(|| change_settings(settings, |s| s.precision = Precision::Thousandths));
+        settle(&mut dom);
+        dom.in_runtime(|| change_settings(settings, |s| s.precision = Precision::Hundredths));
+        settle(&mut dom);
+        assert_eq!(stored_precision(&memory), Some(Precision::Thousandths));
+
+        memory.writes.set_mode(WriteMode::Succeed);
+        timer.fire();
+        settle(&mut dom);
+        assert_eq!(
+            stored_precision(&memory),
+            Some(Precision::Hundredths),
+            "storage no longer holds the landed write"
+        );
+        assert_eq!(save_status(&dom, save), SaveStatus::Saved);
+    }
+
+    #[test]
+    fn a_write_that_landed_unanswered_is_written_back_when_the_user_reverts_after_the_notice() {
+        let memory = Memory::new();
+        let timer = crate::storage::testing::ManualTimer::leaked();
+        let (mut dom, settings, save) = start_with_timer(&memory, timer);
+        memory.writes.set_mode(WriteMode::LoseReply);
+        dom.in_runtime(|| change_settings(settings, |s| s.precision = Precision::Thousandths));
+        settle(&mut dom);
+        timer.fire();
+        settle(&mut dom);
+        assert_eq!(
+            save_status(&dom, save),
+            SaveStatus::Unsaved(SaveFailure::Storage)
+        );
+        assert_eq!(stored_precision(&memory), Some(Precision::Thousandths));
+
+        // Back to what was last confirmed: the notice must not simply go,
+        // while storage holds the other value.
+        memory.writes.set_mode(WriteMode::Succeed);
+        dom.in_runtime(|| change_settings(settings, |s| s.precision = Precision::Hundredths));
+        settle(&mut dom);
+        assert_eq!(stored_precision(&memory), Some(Precision::Hundredths));
+        assert_eq!(save_status(&dom, save), SaveStatus::Saved);
+    }
+
+    #[test]
+    fn an_unanswered_write_with_no_change_stays_unsaved_and_retry_writes_it_again() {
+        let memory = Memory::new();
+        let timer = crate::storage::testing::ManualTimer::leaked();
+        let (mut dom, settings, save) = start_with_timer(&memory, timer);
+        memory.writes.set_mode(WriteMode::LoseReply);
+        dom.in_runtime(|| change_settings(settings, |s| s.precision = Precision::Thousandths));
+        settle(&mut dom);
+        timer.fire();
+        settle(&mut dom);
+        assert_eq!(
+            save_status(&dom, save),
+            SaveStatus::Unsaved(SaveFailure::Storage)
+        );
+        // Nothing retries by itself, however long it is left.
+        for _ in 0..3 {
+            settle(&mut dom);
+        }
+        assert_eq!(memory.writes.attempts(), 1);
+        assert_eq!(
+            save_status(&dom, save),
+            SaveStatus::Unsaved(SaveFailure::Storage)
+        );
+
+        memory.writes.set_mode(WriteMode::Succeed);
+        dom.in_runtime(|| save.retry());
+        settle(&mut dom);
+        assert_eq!(memory.writes.attempts(), 2);
+        assert_eq!(save_status(&dom, save), SaveStatus::Saved);
+        assert_eq!(stored_precision(&memory), Some(Precision::Thousandths));
+    }
+
+    #[test]
+    fn an_unanswered_write_makes_the_baseline_uncertain_and_the_next_confirmed_write_ends_it() {
+        let edited = Settings {
+            precision: Precision::Thousandths,
+            ..Settings::default()
+        };
+        let confirmed = SettingsRestore::Restored(Some(Settings::default()));
+        let uncertain = after_unanswered_write(confirmed, edited);
+        assert_eq!(
+            uncertain,
+            SettingsRestore::Uncertain {
+                confirmed: Some(Settings::default()),
+                attempted: edited
+            }
+        );
+        // Settings equal to the confirmed ones are still written back.
+        assert_eq!(
+            should_save(uncertain, Settings::default()),
+            SettingsSave::Save
+        );
+        assert_eq!(should_save(uncertain, edited), SettingsSave::Save);
+        // The effect leaves what was attempted for the user or Retry.
+        assert_eq!(
+            should_save_after_change(uncertain, edited),
+            SettingsSave::Skip
+        );
+        assert_eq!(
+            should_save_after_change(uncertain, Settings::default()),
+            SettingsSave::Save
+        );
+        // A second unanswered write keeps what was last confirmed.
+        let other = wca_thousandths(500);
+        assert_eq!(
+            after_unanswered_write(uncertain, other),
+            SettingsRestore::Uncertain {
+                confirmed: Some(Settings::default()),
+                attempted: other
+            }
+        );
+        // Before the restore there is nothing to note.
+        assert_eq!(
+            after_unanswered_write(SettingsRestore::Restoring, edited),
+            SettingsRestore::Restoring
+        );
     }
 }

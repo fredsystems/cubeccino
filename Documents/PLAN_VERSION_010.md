@@ -2034,9 +2034,11 @@ format times itself.
     build it in release. A revision key beside the log would compare a short
     token instead;
   - P8: a write whose eval never settles left the status at `Saving`.
-    Fixed in Task 7 (7.C14) with a 10 s reply timeout. Left here: a
-    timed-out write that lands late followed by a further change makes the
-    tab read-only; the revision key would let it recover.
+    Fixed in Task 7 (7.C14) with a 10 s reply timeout. Since 7.C16, a
+    timed-out write that lands late is no longer taken for a conflict: the
+    next write also accepts the attempted text. Left here: two timed-out
+    writes of different snapshots in a row, where only the first lands,
+    are still read as a conflict. The revision key would cover that too.
   - U4 (7.C14 review): a first read that times out is treated as
     unreadable, so the log is read-only for the session with the "could not
     be read" notice. It errs on the safe side, but a timeout deserves its
@@ -2420,6 +2422,37 @@ format times itself.
     Dioxus's 0.3.0. `deny.toml` warns on duplicates and does not fail. The
     alternative, calling `gloo-timers` 0.3 directly on wasm32, would need a
     second timer path for native.
+
+##### 7.C16 — Fourth PR review round
+
+- Surface point: CodeRabbit's fourth review of PR #8 (4 comments, each
+  verified against the code).
+- Dispositions:
+  - 4741727319 (Major): after a `NoReply` the solve log remembers the text
+    it attempted (`StoredLog::unconfirmed`). The next compare-and-write
+    accepts the confirmed or the attempted text as unchanged, atomically in
+    the one script (`Expected { confirmed, attempted }`), so the tab's own
+    late write is not a conflict. Anything else stored is still `Changed`,
+    and a confirmed refusal is never remembered as possibly stored. A log
+    reverted to the confirmed one is written back while a write is
+    unconfirmed.
+  - 4741727290: in the shared worker (settings and theme), a `NoReply` makes
+    the baseline `Uncertain { confirmed, attempted }`. A value equal to the
+    confirmed one is then written back, and `Saved` is reached only after a
+    confirmed write. The notice is not cleared while the baseline is
+    uncertain, and nothing retries by itself.
+  - 4741727347: `LocalStore::save` documents that `SaveError::NoReply`
+    leaves the outcome unknown, while encoding errors and refusals
+    guarantee no write.
+  - 4741727361: `compare_and_save` and `compare_and_set` document that
+    `Written` also covers storage already holding the new text, so it does
+    not prove the expected text matched.
+- Scope of fix: `cubeccino/src/`.
+- Verification: each fix has a test shown to fail without it;
+  `cargo nextest run -p cubeccino` three times; `cargo xtask ci`.
+- Scheduling: Task 7, before merge.
+- **Done** in the commit that records this entry. 7.C4 keeps the remaining
+  two-timeouts-in-a-row case.
 
 ##### 7.C15 — The controller copies the timer's rule for ignored presses
 

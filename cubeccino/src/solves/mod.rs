@@ -43,9 +43,9 @@ use store::{DeletedSolve, SolveLog, SolveLogError};
 use crate::scramble::{ActivePuzzle, CurrentScramble};
 use crate::settings::use_settings;
 use crate::storage::{
-    AfterFailure, ConditionalSave, LoadOutcome, LoadedText, LocalStore, SaveFailure, SaveRequest,
-    SaveStatus, StorageBackend, after_failed_write, begin_save, clear_stale_failure, js_string,
-    storage_key,
+    AfterFailure, ConditionalSave, Expected, LoadOutcome, LoadedText, LocalStore, SaveError,
+    SaveFailure, SaveRequest, SaveStatus, StorageBackend, after_failed_write, begin_save,
+    clear_stale_failure, js_string, storage_key,
 };
 use crate::timer::controller::{FinishedSolve, SolveContext, build_solve};
 
@@ -111,6 +111,37 @@ struct StoredLog {
     /// write expects to find precisely this, so it is the text as read or as
     /// last written, never one encoded again from `log`.
     text: Option<String>,
+    /// The text of a write of this tab that got no reply in time, which may
+    /// have landed, until a write is confirmed; `None` when every write of
+    /// this tab has been answered.
+    ///
+    /// While it is set, storage holds either `text` or this, and the next
+    /// write goes ahead over either: a write of this tab that landed is not a
+    /// conflict with another tab. Anything else stored is. Only the latest
+    /// attempt is remembered, so if two unanswered writes of different
+    /// snapshots follow each other, and the first landed while the second
+    /// did not, the next write finds the first's text and reads it as a
+    /// conflict.
+    unconfirmed: Option<String>,
+}
+
+impl StoredLog {
+    /// What a write over this baseline expects to find stored.
+    fn expected(&self) -> Expected<'_> {
+        Expected {
+            confirmed: self.text.as_deref(),
+            attempted: self.unconfirmed.as_deref(),
+        }
+    }
+
+    /// This baseline after a write of `attempted` got no reply: the confirmed
+    /// log and text stay, and the attempt is remembered as possibly stored.
+    fn after_unanswered_write(self, attempted: String) -> Self {
+        Self {
+            unconfirmed: Some(attempted),
+            ..self
+        }
+    }
 }
 
 /// Merges what storage held into `log` and says what phase follows.
@@ -126,6 +157,7 @@ fn apply_load(
             let baseline = StoredLog {
                 log: stored.clone(),
                 text: loaded.text,
+                unconfirmed: None,
             };
             log.merge_loaded(stored);
             (SolveLogPhase::Ready, Some(baseline))
@@ -135,6 +167,7 @@ fn apply_load(
             Some(StoredLog {
                 log: SolveLog::default(),
                 text: None,
+                unconfirmed: None,
             }),
         ),
         LoadOutcome::Unreadable => (SolveLogPhase::ReadOnly(ReadOnlyReason::Unreadable), None),
@@ -285,14 +318,21 @@ fn use_storage_listener(phase: Signal<SolveLogPhase>, watch: Signal<LoadWatch>) 
 /// Whether to write `log`, given the phase and the log as last stored.
 ///
 /// Only a [`SolveLogPhase::Ready`] log is written, and only when it differs
-/// from what storage holds. Without a known stored log there is nothing to
-/// compare a write against, so nothing is written.
+/// from what storage holds, or may differ: after a write got no reply storage
+/// may hold that write, so even a log equal to the confirmed one is written
+/// back, and the save is not done until that write is answered. Without a
+/// known stored log there is nothing to compare a write against, so nothing is
+/// written.
 fn save_decision(phase: SolveLogPhase, log: &SolveLog, stored: Option<&StoredLog>) -> SolveSave {
     match (phase, stored) {
         (SolveLogPhase::Loading | SolveLogPhase::ReadOnly(_), _) | (SolveLogPhase::Ready, None) => {
             SolveSave::Skip
         }
-        (SolveLogPhase::Ready, Some(stored)) if stored.log == *log => SolveSave::Skip,
+        (SolveLogPhase::Ready, Some(stored))
+            if stored.unconfirmed.is_none() && stored.log == *log =>
+        {
+            SolveSave::Skip
+        }
         (SolveLogPhase::Ready, Some(_)) => SolveSave::Save,
     }
 }
@@ -363,7 +403,8 @@ async fn save_log_until_settled<B: StorageBackend + Clone>(
         };
         let expected = baseline
             .as_ref()
-            .and_then(|baseline| baseline.text.as_deref());
+            .map(StoredLog::expected)
+            .unwrap_or_default();
         match store
             .compare_and_save(SOLVES_STORAGE_NAME, expected, &snapshot)
             .await
@@ -373,6 +414,7 @@ async fn save_log_until_settled<B: StorageBackend + Clone>(
                 stored.set(Some(StoredLog {
                     log: snapshot,
                     text: Some(text),
+                    unconfirmed: None,
                 }));
             }
             Ok(ConditionalSave::Changed) => {
@@ -390,6 +432,14 @@ async fn save_log_until_settled<B: StorageBackend + Clone>(
             }
             Err(error) => {
                 warn!("could not save the solves to local storage: {error}");
+                // A refusal wrote nothing. A missing reply may have been a
+                // write that landed: remember what was sent, so the next
+                // write is not at odds with it.
+                if let SaveError::NoReply { attempted } = &error {
+                    stored.set(
+                        baseline.map(|baseline| baseline.after_unanswered_write(attempted.clone())),
+                    );
+                }
                 failed = Some((snapshot, SaveFailure::from(&error)));
             }
         }
@@ -788,7 +838,7 @@ mod tests {
 
     use super::*;
     use crate::storage::testing::{WriteMode, Writes};
-    use crate::storage::{CompareAndSet, RETRY_SAVE_LABEL, StorageError};
+    use crate::storage::{CompareAndSet, Expected, RETRY_SAVE_LABEL, StorageError};
 
     const H: Precision = Precision::Hundredths;
     const T: Precision = Precision::Thousandths;
@@ -883,6 +933,7 @@ mod tests {
             Some(StoredLog {
                 log: stored,
                 text: Some(text.to_owned()),
+                unconfirmed: None,
             }),
             "the baseline keeps the text exactly as it was read"
         );
@@ -899,6 +950,7 @@ mod tests {
             Some(StoredLog {
                 log: SolveLog::default(),
                 text: None,
+                unconfirmed: None,
             }),
             "no text is stored, and a write expects to find none"
         );
@@ -921,6 +973,7 @@ mod tests {
         StoredLog {
             log: log.clone(),
             text: Some(serde_json::to_string(log).unwrap()),
+            unconfirmed: None,
         }
     }
 
@@ -981,6 +1034,7 @@ mod tests {
         let spelled = StoredLog {
             log: log.clone(),
             text: Some(format!(" {} ", serde_json::to_string(&log).unwrap())),
+            unconfirmed: None,
         };
         assert_eq!(
             save_decision(SolveLogPhase::Ready, &log, Some(&spelled)),
@@ -1219,7 +1273,7 @@ mod tests {
         fn compare_and_set(
             &self,
             key: &str,
-            expected: Option<&str>,
+            expected: Expected<'_>,
             value: String,
         ) -> impl Future<Output = Result<CompareAndSet, StorageError>> {
             self.writes
@@ -3144,5 +3198,132 @@ mod tests {
         assert_eq!(status_of(&dom, handle), SaveStatus::Saved);
         assert_eq!(phase_of(&dom, handle), SolveLogPhase::Ready);
         assert_eq!(memory.writes.applied().len(), 1, "nothing is written twice");
+    }
+
+    #[test]
+    fn a_write_that_landed_unanswered_is_not_a_conflict_with_the_next_save() {
+        let memory = Memory::new();
+        let timer = crate::storage::testing::ManualTimer::leaked();
+        let (mut dom, handle) = list_over_with_timer(&memory, timer);
+        // The first solve is written and its reply never comes.
+        memory.writes.set_mode(WriteMode::LoseReply);
+        record(&dom, handle, 1_000);
+        settle(&mut dom);
+        time_out_the_reply(&mut dom, timer);
+        assert_eq!(
+            status_of(&dom, handle),
+            SaveStatus::Unsaved(SaveFailure::Storage)
+        );
+        assert_eq!(stored_times(&memory), [1_000], "the write did land");
+
+        // The next solve is a different snapshot over a baseline that never
+        // saw the landed write. It is this tab's own write, not another tab's.
+        memory.writes.set_mode(WriteMode::Succeed);
+        record(&dom, handle, 2_000);
+        settle(&mut dom);
+        assert_eq!(status_of(&dom, handle), SaveStatus::Saved);
+        assert_eq!(phase_of(&dom, handle), SolveLogPhase::Ready);
+        assert_eq!(stored_times(&memory), [1_000, 2_000]);
+
+        // And the baseline is confirmed again: another write follows as usual.
+        record(&dom, handle, 3_000);
+        settle(&mut dom);
+        assert_eq!(stored_times(&memory), [1_000, 2_000, 3_000]);
+        assert_eq!(phase_of(&dom, handle), SolveLogPhase::Ready);
+    }
+
+    #[test]
+    fn another_tabs_text_is_still_a_conflict_while_an_unanswered_write_is_pending() {
+        let memory = Memory::new();
+        let timer = crate::storage::testing::ManualTimer::leaked();
+        let (mut dom, handle) = list_over_with_timer(&memory, timer);
+        memory.writes.set_mode(WriteMode::LoseReply);
+        record(&dom, handle, 1_000);
+        settle(&mut dom);
+        time_out_the_reply(&mut dom, timer);
+
+        // Another tab wrote something that is neither the confirmed text (an
+        // empty store) nor what this tab sent.
+        memory.seed(SOLVES_KEY, &log_text(&recorded_log(&[7_000])));
+        memory.writes.set_mode(WriteMode::Succeed);
+        record(&dom, handle, 2_000);
+        settle(&mut dom);
+        assert_eq!(
+            phase_of(&dom, handle),
+            SolveLogPhase::ReadOnly(ReadOnlyReason::ChangedElsewhere)
+        );
+        assert_eq!(stored_times(&memory), [7_000], "the other tab's text stays");
+    }
+
+    #[test]
+    fn a_refused_write_wrote_nothing_so_it_is_not_remembered_as_possibly_stored() {
+        let memory = Memory::new();
+        let timer = crate::storage::testing::ManualTimer::leaked();
+        let (mut dom, handle) = list_over_with_timer(&memory, timer);
+        memory.writes.set_mode(WriteMode::Fail);
+        record(&dom, handle, 1_000);
+        settle(&mut dom);
+        assert_eq!(
+            status_of(&dom, handle),
+            SaveStatus::Unsaved(SaveFailure::Storage)
+        );
+        // Text equal to what the refused write sent shows up in storage, from
+        // another tab. The refusal means this tab wrote none of it.
+        memory.seed(SOLVES_KEY, &log_text(&snapshot(&dom, handle)));
+        memory.writes.set_mode(WriteMode::Succeed);
+        record(&dom, handle, 2_000);
+        settle(&mut dom);
+        assert_eq!(
+            phase_of(&dom, handle),
+            SolveLogPhase::ReadOnly(ReadOnlyReason::ChangedElsewhere)
+        );
+    }
+
+    #[test]
+    fn a_log_back_at_the_confirmed_one_after_an_unanswered_write_is_written_back() {
+        let memory = Memory::holding(&log_text(&recorded_log(&[500])));
+        let timer = crate::storage::testing::ManualTimer::leaked();
+        let (mut dom, handle) = list_over_with_timer(&memory, timer);
+        memory.writes.set_mode(WriteMode::LoseReply);
+        record(&dom, handle, 1_000);
+        settle(&mut dom);
+        time_out_the_reply(&mut dom, timer);
+        assert_eq!(stored_times(&memory), [500, 1_000], "the write landed");
+
+        // The solve is deleted: the log equals what was last confirmed, but
+        // storage may hold the unanswered write, so it must not read `Saved`
+        // until the confirmed log is written back.
+        memory.writes.set_mode(WriteMode::Succeed);
+        let id = dom.in_runtime(|| handle.with_log(|log| log.solves_for(Puzzle::Cube3x3)[1].id));
+        dom.in_runtime(|| handle.delete(id));
+        settle(&mut dom);
+        assert_eq!(stored_times(&memory), [500]);
+        assert_eq!(status_of(&dom, handle), SaveStatus::Saved);
+        assert_eq!(phase_of(&dom, handle), SolveLogPhase::Ready);
+    }
+
+    #[test]
+    fn a_log_equal_to_the_confirmed_one_is_saved_while_a_write_is_unconfirmed() {
+        let log = recorded_log(&[1_000]);
+        let confirmed = stored_as(&log);
+        assert_eq!(
+            save_decision(SolveLogPhase::Ready, &log, Some(&confirmed)),
+            SolveSave::Skip
+        );
+        let unconfirmed = confirmed.after_unanswered_write("sent".to_owned());
+        assert_eq!(
+            save_decision(SolveLogPhase::Ready, &log, Some(&unconfirmed)),
+            SolveSave::Save,
+            "storage may hold what was sent"
+        );
+        assert_eq!(
+            unconfirmed.expected().attempted,
+            Some("sent"),
+            "and the next write goes ahead over it"
+        );
+        assert_eq!(
+            unconfirmed.expected().confirmed,
+            unconfirmed.text.as_deref()
+        );
     }
 }
