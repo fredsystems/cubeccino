@@ -21,7 +21,7 @@ use dioxus::prelude::*;
 
 use super::FOCUS_RING;
 use crate::focus::{blur_element, focus_element};
-use crate::save_notice::{ButtonFocus, retry_aria_disabled, use_focus_return};
+use crate::save_notice::{ButtonFocus, focus_place, retry_aria_disabled, use_focus_return};
 use crate::scramble::ActivePuzzle;
 use crate::settings::{
     HOLD_THRESHOLD_MAX_MS, HOLD_THRESHOLD_STEP_MS, change_settings, hold_threshold_from_input,
@@ -560,6 +560,7 @@ fn SettingsSaveNotice() -> Element {
         held,
         first.0,
         "first settings control",
+        focus_place,
     );
     let status = save.status();
     let Some(failure) = status.failure() else {
@@ -572,9 +573,9 @@ fn SettingsSaveNotice() -> Element {
             button {
                 r#type: "button",
                 class: "rounded border border-overlay0 bg-base px-2 py-1 text-sm text-text hover:bg-mantle {FOCUS_RING}",
+                "data-timer-yields-space": "true",
                 aria_disabled: retry_aria_disabled(status),
                 onfocus: move |_| held.set(ButtonFocus::Held),
-                onblur: move |_| held.set(ButtonFocus::Away),
                 onclick: move |_| save.retry(),
                 "{RETRY_SAVE_LABEL}"
             }
@@ -1532,10 +1533,10 @@ mod tests {
         assert!(production.contains("first_control.register(index, event.data())"));
         let flat = production.split_whitespace().collect::<Vec<_>>().join(" ");
         assert!(flat.contains(
-            "use_focus_return( move || save.status(), held, first.0, \"first settings control\", );"
+            "use_focus_return( move || save.status(), held, first.0, \"first settings control\", focus_place, );"
         ));
         assert!(production.contains("onfocus: move |_| held.set(ButtonFocus::Held)"));
-        assert!(production.contains("onblur: move |_| held.set(ButtonFocus::Away)"));
+        assert!(!production.contains("onblur"));
     }
 
     #[test]

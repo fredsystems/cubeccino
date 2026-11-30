@@ -2221,6 +2221,16 @@ format times itself.
     should stop a running solve. **Fixed in 7.C11**: the shim forwards
     modified presses flagged, and the controller feeds them to the timer
     only while it is running. Only the behavioural JS test is left here.
+  - S5 (round-2 fix review): a modified Space press that stops a solve is
+    not `preventDefault`ed, because the shim cannot know whether the timer
+    consumed it. Shift+Space therefore still scrolls, and Alt+Space can
+    open the window menu. The stop itself is recorded. To fix it, the app
+    must tell the shim when the timer is active (for example a document
+    attribute) without the adapter taking timing decisions. Design that
+    with the StackMat adapter.
+  - S8: the remaining source-shape tests (the dialog's placement outside
+    the sidebar, the settings focus target, `panel_span`) move to rendered
+    HTML with the harness.
 - Scheduling: Task 12 (StackMat app integration), which adds the third input
   adapter and reworks the adapter layer next to this shim.
 
@@ -2283,10 +2293,13 @@ format times itself.
     coalesced behind it gets one attempt. The failed snapshot itself is
     never retried by itself. This applies to theme, settings and the solve
     log.
-  - 4734862274: Space belongs to the page when a control has keyboard focus
-    (`:focus-visible`), so Space activates Retry or Undo. A button focused
-    by a mouse click keeps Space for the timer. A release already owed is
-    still forwarded.
+  - 4734862274: the timer keeps Space on buttons, as `cubeccino-timer-input`
+    says. Only the transient controls marked `data-timer-yields-space`
+    (both Retry saving buttons and Undo) take Space, and only when they show
+    keyboard focus (`:focus-visible`). A first, general rule was reverted
+    after review, because Escape returns focus to rows and menu toggles with
+    `:focus-visible` and Space would then reopen them. A release already
+    owed is still forwarded.
   - 4734862301: a modified Space press is forwarded flagged, without
     `preventDefault`. The controller feeds it to the timer only while it is
     running, so it stops a solve and never starts one.
@@ -2315,10 +2328,26 @@ format times itself.
     If the notice goes while the button held focus, focus moves to a stable
     target (the list container, or the first inspection radio). A retry
     that fails again leaves focus on the button.
+- Review of these commits:
+  - S1 (blocking): the Space rule, as above.
+  - S2: the focus return asks the document whether focus fell to the body
+    instead of trusting a blur event.
+  - S3: the list's focus target shows the inset focus ring.
+  - S4: the release of a dropped modified press is dropped too, per
+    adapter.
+  - S7: the notice stays up while a newer snapshot is tried.
+  - S6: rejected. P5 already widened `Saved` to cover a tab that stopped
+    saving, and the read-only notice takes precedence in the list.
+  - S5 and S8 join 7.C7.
 - 7.1 manual checks, revised:
-  - Space in a text field, or with a dialog open, does nothing.
-  - Tab to a button such as Retry saving or Undo and press Space: the
-    button activates and the timer does not start.
+  - Space in a text field, a select, or with a dialog open does nothing for
+    the timer.
+  - Click a solve row, press Escape, then Space: the timer starts and the
+    dialog does not reopen.
+  - Open Settings, press Escape, then Space: the timer starts and the menu
+    does not reopen.
+  - Tab to Retry saving or Undo and press Space: the button activates and
+    the timer does not start.
   - Click "New scramble" or a menu toggle with the mouse, then press Space:
     the timer starts as usual.
   - A Space press with Shift, Ctrl, Alt or Meta stops a running solve, and
@@ -2327,6 +2356,7 @@ format times itself.
 - Verification: each fix has a test shown to fail without it; `cargo xtask
   ci`.
 - Scheduling: Task 7, before merge.
+- **Done** in a115e1c, d722472 and the following commit.
 
 ##### 7.C12 — A deleted first solve leaves an empty session counted as unsaved
 

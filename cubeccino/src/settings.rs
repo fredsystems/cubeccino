@@ -1237,4 +1237,30 @@ mod tests {
         assert_eq!(save_status(&dom, save), SaveStatus::Saved);
         assert_eq!(memory.writes.attempts(), 2);
     }
+
+    #[test]
+    fn the_notice_stays_up_while_a_newer_setting_is_tried_after_a_refused_write() {
+        let memory = Memory::new();
+        let (mut dom, settings, save) = start_with_save(&memory);
+        settle(&mut dom);
+        memory.writes.set_mode(WriteMode::Hold);
+        dom.in_runtime(|| change_settings(settings, |s| s.precision = Precision::Thousandths));
+        settle(&mut dom);
+        dom.in_runtime(|| change_settings(settings, |s| s.timer.inspection = InspectionMode::Wca));
+        settle(&mut dom);
+        assert_eq!(save_status(&dom, save), SaveStatus::Saving);
+
+        memory.writes.set_mode(WriteMode::FailThenHold);
+        settle(&mut dom);
+        assert_eq!(memory.writes.attempts(), 2);
+        assert_eq!(
+            save_status(&dom, save),
+            SaveStatus::Retrying(SaveFailure::Storage)
+        );
+
+        memory.writes.set_mode(WriteMode::Succeed);
+        settle(&mut dom);
+        assert_eq!(save_status(&dom, save), SaveStatus::Saved);
+        assert_eq!(stored_settings(&memory), wca_thousandths(300));
+    }
 }

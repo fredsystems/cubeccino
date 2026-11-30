@@ -16,10 +16,19 @@ use dioxus::prelude::*;
 use super::detail::DetailState;
 use super::{HighlightedSolves, SolveLogHandle, SolveLogPhase, recorded_results};
 use crate::layout::FOCUS_RING;
-use crate::save_notice::{ButtonFocus, retry_aria_disabled, use_focus_return};
+use crate::save_notice::{ButtonFocus, focus_place, retry_aria_disabled, use_focus_return};
 use crate::scramble::ActivePuzzle;
 use crate::settings::use_settings;
 use crate::storage::RETRY_SAVE_LABEL;
+
+/// Classes for the list's container, which takes focus when the save notice
+/// goes away while its button held it.
+///
+/// It shows the same inset ring as a row: the sidebar scrolls and clips
+/// anything drawn outside the box, and a focus target with no visible focus
+/// would leave a keyboard user not knowing where they are. The literal classes
+/// are in [`ROW_FOCUS_RING`], which Tailwind's scanner reads.
+pub(super) const LIST_TARGET_CLASS: &str = ROW_FOCUS_RING;
 
 /// The averages each row shows: the average of 5 and of 12.
 const SHORT_WINDOW: Window = Window::AverageOf(5);
@@ -150,6 +159,7 @@ fn UndoToast() -> Element {
                     button {
                         r#type: "button",
                         class: "rounded border border-overlay0 bg-base px-2 py-1 text-text hover:bg-crust {FOCUS_RING}",
+                        "data-timer-yields-space": "true",
                         onmounted: move |event| detail.undo_button_mounted(event.data()),
                         onclick: move |_| solves.undo(),
                         "Undo"
@@ -182,7 +192,13 @@ fn UndoToast() -> Element {
 fn SaveFailureNotice(target: Signal<Option<Rc<MountedData>>>) -> Element {
     let solves = use_context::<SolveLogHandle>();
     let mut held = use_signal(ButtonFocus::default);
-    use_focus_return(move || solves.save_status(), held, target, "solve list");
+    use_focus_return(
+        move || solves.save_status(),
+        held,
+        target,
+        "solve list",
+        focus_place,
+    );
     let status = solves.save_status();
     let read_only = matches!(solves.phase(), SolveLogPhase::ReadOnly(_));
     let Some(failure) = status.failure().filter(|_| !read_only) else {
@@ -195,9 +211,9 @@ fn SaveFailureNotice(target: Signal<Option<Rc<MountedData>>>) -> Element {
             button {
                 r#type: "button",
                 class: "rounded border border-overlay0 bg-base px-2 py-1 text-sm text-text hover:bg-crust {FOCUS_RING}",
+                "data-timer-yields-space": "true",
                 aria_disabled: retry_aria_disabled(status),
                 onfocus: move |_| held.set(ButtonFocus::Held),
-                onblur: move |_| held.set(ButtonFocus::Away),
                 onclick: move |_| solves.retry_save(),
                 "{RETRY_SAVE_LABEL}"
             }
@@ -239,7 +255,7 @@ pub fn SolveList() -> Element {
     rsx! {
       div {
         tabindex: "-1",
-        class: "outline-none",
+        class: LIST_TARGET_CLASS,
         onmounted: move |event| list_target.set(Some(event.data())),
         if let SolveLogPhase::ReadOnly(reason) = solves.phase() {
             p { role: "status", class: "mb-2 text-sm text-subtext1", "{reason.notice()}" }

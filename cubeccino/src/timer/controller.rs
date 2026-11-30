@@ -181,6 +181,9 @@ pub struct TimerController {
     pending: Option<TimerConfig>,
     attempt: Attempt,
     trigger: Trigger,
+    /// The adapter of a press with a modifier held that was dropped, whose
+    /// release (or cancel) is still to come and is dropped with it.
+    dropped_press: Option<TimingSource>,
 }
 
 impl TimerController {
@@ -195,6 +198,7 @@ impl TimerController {
             pending: None,
             attempt: Attempt::NotAnnounced,
             trigger: Trigger::Up,
+            dropped_press: None,
         }
     }
 
@@ -272,14 +276,31 @@ impl TimerController {
         // trigger, except that it stops a solve in progress: the shim cannot
         // know the phase, so the decision is made here. Anywhere else it is
         // dropped whole, as if it had not been forwarded, so Shift+Space never
-        // starts a hold or inspection. Its release is not affected: it reaches
-        // the timer like any release, and a release with no press behind it
-        // is ignored.
+        // starts a hold or inspection.
+        //
+        // Its release is dropped with it. Left alone it would reach the timer
+        // as any release, and a release is only ignored when nothing is held:
+        // with a finger holding the timer at ready, a keyboard release would
+        // start the solve. The adapter is remembered, so a release or cancel
+        // from the same adapter is the dropped press's own.
         if input.kind == TimerInput::Press
             && input.modifiers == PressModifiers::Held
             && self.timer.view(input.at).phase != TimerPhase::Running
         {
+            self.dropped_press = Some(input.source);
             return None;
+        }
+        match (input.kind, self.dropped_press) {
+            (TimerInput::Release | TimerInput::Cancel, Some(source)) if source == input.source => {
+                self.dropped_press = None;
+                return None;
+            }
+            // A press the adapter did forward means the dropped one's release
+            // never came; do not let a stale mark swallow this press's own.
+            (TimerInput::Press, Some(source)) if source == input.source => {
+                self.dropped_press = None;
+            }
+            _ => {}
         }
         self.trigger = match input.kind {
             TimerInput::Press => Trigger::Down,
@@ -791,6 +812,89 @@ mod tests {
             None
         );
         assert_eq!(controller.view(at(2_600)).phase, TimerPhase::Inspecting);
+    }
+
+    /// A touch hold carried to ready: pressed, then held past the threshold.
+    fn touch_held_to_ready() -> TimerController {
+        let mut controller = controller();
+        assert_eq!(controller.handle(press(TimingSource::Touch, 1_000)), None);
+        assert_eq!(controller.view(at(1_400)).phase, TimerPhase::Ready);
+        controller
+    }
+
+    #[test]
+    fn the_release_of_a_dropped_modified_press_does_not_start_a_solve_held_by_a_finger() {
+        let mut controller = touch_held_to_ready();
+        assert_eq!(controller.handle(modified_press(1_500)), None);
+        assert_eq!(
+            controller.handle(release(TimingSource::Keyboard, 1_600)),
+            None,
+            "the keyboard release belongs to the dropped press"
+        );
+        assert_eq!(controller.view(at(1_650)).phase, TimerPhase::Ready);
+
+        let started = controller.handle(release(TimingSource::Touch, 1_700));
+        assert_eq!(started, Some(ControllerEvent::AttemptStarted));
+        assert_eq!(controller.view(at(1_800)).phase, TimerPhase::Running);
+    }
+
+    #[test]
+    fn a_cancel_from_the_dropped_presss_adapter_is_dropped_too() {
+        let mut controller = touch_held_to_ready();
+        let _ = controller.handle(modified_press(1_500));
+        // The window blurred: the shim cancels the key it was holding.
+        assert_eq!(controller.handle(cancel(1_550)), None);
+        assert_eq!(controller.view(at(1_600)).phase, TimerPhase::Ready);
+        assert_eq!(
+            controller.handle(release(TimingSource::Touch, 1_700)),
+            Some(ControllerEvent::AttemptStarted)
+        );
+    }
+
+    #[test]
+    fn only_the_dropped_presss_own_adapter_is_dropped() {
+        let mut controller = touch_held_to_ready();
+        let _ = controller.handle(modified_press(1_500));
+        // The finger's release is the other adapter's, not the dropped
+        // press's: it starts the solve.
+        assert_eq!(
+            controller.handle(release(TimingSource::Touch, 1_600)),
+            Some(ControllerEvent::AttemptStarted)
+        );
+        // The keyboard's own release still arrives, and is dropped.
+        assert_eq!(
+            controller.handle(release(TimingSource::Keyboard, 1_700)),
+            None
+        );
+        assert_eq!(controller.view(at(1_800)).phase, TimerPhase::Running);
+
+        // Dropped once: the next keyboard hold is an ordinary one.
+        let mut controller = self::controller();
+        let _ = controller.handle(modified_press(1_000));
+        assert_eq!(
+            controller.handle(release(TimingSource::Keyboard, 1_200)),
+            None
+        );
+        let _ = controller.handle(press(TimingSource::Keyboard, 2_000));
+        assert_eq!(controller.view(at(2_000)).phase, TimerPhase::Holding);
+        assert_eq!(
+            controller.handle(release(TimingSource::Keyboard, 2_500)),
+            Some(ControllerEvent::AttemptStarted)
+        );
+    }
+
+    #[test]
+    fn a_stale_dropped_mark_does_not_swallow_a_later_press_and_its_release() {
+        let mut controller = controller();
+        // The release of the dropped press never arrived.
+        let _ = controller.handle(modified_press(1_000));
+        let _ = controller.handle(press(TimingSource::Keyboard, 2_000));
+        assert_eq!(controller.view(at(2_000)).phase, TimerPhase::Holding);
+        assert_eq!(
+            controller.handle(release(TimingSource::Keyboard, 2_500)),
+            Some(ControllerEvent::AttemptStarted),
+            "an ordinary hold and release still starts the solve"
+        );
     }
 
     #[test]

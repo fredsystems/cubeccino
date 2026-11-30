@@ -352,7 +352,9 @@ async fn save_log_until_settled<B: StorageBackend + Clone>(
                     status.set(SaveStatus::Unsaved(*failure));
                     return;
                 }
-                AfterFailure::AttemptNewer => {}
+                // The notice stays up while the newer snapshot is tried, as it
+                // would for a retry the user asked for.
+                AfterFailure::AttemptNewer => status.set(SaveStatus::Retrying(*failure)),
             }
         }
         let Some(snapshot) = wanted else {
@@ -3001,8 +3003,67 @@ mod tests {
             .unwrap();
         assert!(production.contains("onmounted: move |event| list_target.set(Some(event.data()))"));
         assert!(production.contains("tabindex: \"-1\""));
-        assert!(production.contains("use_focus_return(move || solves.save_status(), held, target"));
+        let flat = production.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(flat.contains(
+            "use_focus_return( move || solves.save_status(), held, target, \"solve list\", focus_place, );"
+        ));
         assert!(production.contains("onfocus: move |_| held.set(ButtonFocus::Held)"));
-        assert!(production.contains("onblur: move |_| held.set(ButtonFocus::Away)"));
+        assert!(!production.contains("onblur"));
+    }
+
+    #[test]
+    fn the_list_focus_target_shows_a_focus_ring_inside_its_box() {
+        let classes: Vec<&str> = list::LIST_TARGET_CLASS.split_whitespace().collect();
+        for class in [
+            "focus-visible:outline-2",
+            "focus-visible:-outline-offset-2",
+            "focus-visible:outline-accent",
+        ] {
+            assert!(classes.contains(&class), "the target lacks {class}");
+        }
+        // An outside ring would be clipped by the scrolling sidebar.
+        assert!(
+            !classes
+                .iter()
+                .any(|class| class.starts_with("focus-visible:outline-offset-"))
+        );
+        let production = include_str!("list.rs")
+            .split("#[cfg(test)]\nmod tests")
+            .next()
+            .unwrap();
+        assert!(production.contains("class: LIST_TARGET_CLASS"));
+        assert!(
+            !production.contains("outline-none"),
+            "the target would show nothing"
+        );
+    }
+
+    #[test]
+    fn the_notice_stays_up_while_a_newer_snapshot_is_tried_after_a_refused_write() {
+        let memory = Memory::new();
+        let (mut dom, handle) = list_over(&memory);
+        memory.writes.set_mode(WriteMode::Hold);
+        record(&dom, handle, 1_000);
+        settle(&mut dom);
+        record(&dom, handle, 2_000);
+        settle(&mut dom);
+        assert_eq!(status_of(&dom, handle), SaveStatus::Saving);
+
+        // The first write fails; the second, of the newer snapshot, is held.
+        memory.writes.set_mode(WriteMode::FailThenHold);
+        let drawn = settled_output(&mut dom);
+        assert_eq!(memory.writes.attempts(), 2);
+        assert_eq!(
+            status_of(&dom, handle),
+            SaveStatus::Retrying(SaveFailure::Storage),
+            "the notice is up, with its button mounted but inactive"
+        );
+        assert!(drawn.contains(RETRY_SAVE_LABEL), "{drawn}");
+        assert!(drawn.contains(ARIA_DISABLED_SET), "{drawn}");
+
+        memory.writes.set_mode(WriteMode::Succeed);
+        settle(&mut dom);
+        assert_eq!(status_of(&dom, handle), SaveStatus::Saved);
+        assert_eq!(stored_times(&memory), [1_000, 2_000]);
     }
 }

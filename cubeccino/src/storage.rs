@@ -531,7 +531,9 @@ async fn save_until_settled<B, T>(
                     status.set(SaveStatus::Unsaved(*failure));
                     return;
                 }
-                AfterFailure::AttemptNewer => {}
+                // The notice stays up while the newer value is tried, as it
+                // would for a retry the user asked for.
+                AfterFailure::AttemptNewer => status.set(SaveStatus::Retrying(*failure)),
             }
         }
         let Some(value) = wanted else {
@@ -733,6 +735,8 @@ pub mod testing {
         Fail,
         /// It stays pending until the mode changes.
         Hold,
+        /// The next write to complete fails, and writes are held after it.
+        FailThenHold,
     }
 
     /// The refusal of a full store.
@@ -880,6 +884,10 @@ pub mod testing {
                         Poll::Pending
                     }
                     WriteMode::Fail => Poll::Ready(Err(refused())),
+                    WriteMode::FailThenHold => {
+                        state.lock().unwrap().mode = WriteMode::Hold;
+                        Poll::Ready(Err(refused()))
+                    }
                     WriteMode::Succeed if take_failure(&state) => Poll::Ready(Err(refused())),
                     WriteMode::Succeed => {
                         let mut entries = entries.lock().unwrap();
