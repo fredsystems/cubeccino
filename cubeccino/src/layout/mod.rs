@@ -161,7 +161,7 @@ mod tests {
     /// they are large text, checked against [`LARGE_TEXT_CONTRAST`] for every
     /// timer state instead, and the sticker colours are graphics, checked
     /// against [`GRAPHICAL_CONTRAST`].
-    const TEXT_BACKGROUND_PAIRS: [(&str, &str, &str); 19] = [
+    const TEXT_BACKGROUND_PAIRS: [(&str, &str, &str); 24] = [
         ("page text", "text", "base"),
         ("timer label", "subtext1", "base"),
         ("scramble text", "text", "base"),
@@ -181,6 +181,11 @@ mod tests {
         ("solve list muted text", "subtext1", "mantle"),
         ("statistic names", "subtext1", "mantle"),
         ("statistic values", "text", "mantle"),
+        ("settings save notice", "text", "surface0"),
+        ("settings retry button", "text", "base"),
+        ("settings retry button hover", "text", "mantle"),
+        ("solve list retry button", "text", "base"),
+        ("solve list retry button hover", "text", "crust"),
     ];
 
     /// The neutral palette tokens: backgrounds, borders and text. Used as

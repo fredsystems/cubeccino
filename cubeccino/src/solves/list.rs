@@ -17,6 +17,7 @@ use super::{HighlightedSolves, SolveLogHandle, SolveLogPhase, recorded_results};
 use crate::layout::FOCUS_RING;
 use crate::scramble::ActivePuzzle;
 use crate::settings::use_settings;
+use crate::storage::{RETRY_SAVE_LABEL, SaveFailure};
 
 /// The averages each row shows: the average of 5 and of 12.
 const SHORT_WINDOW: Window = Window::AverageOf(5);
@@ -163,6 +164,29 @@ fn UndoToast() -> Element {
     }
 }
 
+/// The notice that recent solves are not saved, with the button that tries
+/// once more.
+///
+/// The solves are kept in memory, and storage still holds what it last
+/// confirmed. Nothing retries by itself, so this is how a user whose storage
+/// has since freed up gets the solves saved without recording another.
+#[component]
+fn SaveFailureNotice(failure: SaveFailure) -> Element {
+    let solves = use_context::<SolveLogHandle>();
+    let notice = failure.notice("Recent solves");
+    rsx! {
+        div { role: "status", class: "mb-2 flex flex-wrap items-center gap-2 text-sm text-subtext1",
+            p { "{notice}" }
+            button {
+                r#type: "button",
+                class: "rounded border border-overlay0 bg-base px-2 py-1 text-sm text-text hover:bg-crust {FOCUS_RING}",
+                onclick: move |_| solves.retry_save(),
+                "{RETRY_SAVE_LABEL}"
+            }
+        }
+    }
+}
+
 /// The active puzzle's solves, newest first.
 ///
 /// The rows, with their averages, are computed once per change of the log or
@@ -198,6 +222,8 @@ pub fn SolveList() -> Element {
     rsx! {
         if let SolveLogPhase::ReadOnly(reason) = solves.phase() {
             p { role: "status", class: "mb-2 text-sm text-subtext1", "{reason.notice()}" }
+        } else if let Some(failure) = solves.save_status().failure() {
+            SaveFailureNotice { failure }
         }
         UndoToast {}
         if rows.read().is_empty() {

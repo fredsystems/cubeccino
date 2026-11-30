@@ -20,7 +20,7 @@ use dioxus::logger::tracing::warn;
 use dioxus::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use crate::storage::{LoadOutcome, LocalStore, StorageBackend};
+use crate::storage::{LoadOutcome, LocalStore, SaveStatus, StorageBackend, save_in_background};
 use crate::timer::controller::TimerHandle;
 
 /// The name the settings are saved under (`cubeccino.v1.settings`).
@@ -192,6 +192,68 @@ fn should_save(restore: SettingsRestore, settings: Settings) -> SettingsSave {
     }
 }
 
+/// Where saving the settings stands, and the way to try again, provided
+/// through context by [`use_persisted_settings`].
+#[derive(Clone, Copy)]
+pub struct SettingsSaveHandle {
+    status: Signal<SaveStatus>,
+    retry: Callback<()>,
+}
+
+impl SettingsSaveHandle {
+    /// Where saving the settings stands. Subscribes the caller.
+    #[must_use]
+    pub fn status(self) -> SaveStatus {
+        *self.status.read()
+    }
+
+    /// Makes one attempt to save the settings now.
+    ///
+    /// For the user to ask after a failed save. Nothing retries by itself, and
+    /// this retries once.
+    pub fn retry(self) {
+        self.retry.call(());
+    }
+
+    /// A handle at `status` that retries nothing, for tests that draw the
+    /// settings without persistence. Call it inside a component.
+    #[cfg(test)]
+    pub fn with_status(status: SaveStatus) -> Self {
+        Self {
+            status: Signal::new(status),
+            retry: Callback::new(|()| ()),
+        }
+    }
+}
+
+/// The saving state of the settings, from context.
+///
+/// Provided by [`use_persisted_settings`], so it is called below it.
+#[must_use]
+pub fn use_settings_save() -> SettingsSaveHandle {
+    use_context::<SettingsSaveHandle>()
+}
+
+/// What storage should hold for the settings now, or `None` if it holds it.
+fn pending_settings(
+    settings: Signal<Settings>,
+    restore: Signal<SettingsRestore>,
+) -> impl Fn() -> Option<Settings> {
+    move || {
+        let current = *settings.peek();
+        (should_save(*restore.peek(), current) == SettingsSave::Save).then_some(current)
+    }
+}
+
+/// Records that storage confirmed `saved`: the baseline moves only for a write
+/// that took, so a later change back to the old baseline is saved too.
+fn confirmed_settings(restore: Signal<SettingsRestore>) -> impl Fn(Settings) {
+    move |saved| {
+        let mut restore = restore;
+        restore.set(SettingsRestore::Restored(Some(saved)));
+    }
+}
+
 /// Creates the settings signal, provides it through context, restores it from
 /// the [`LocalStore`] over backend `B` once, and saves every later change.
 ///
@@ -199,10 +261,17 @@ fn should_save(restore: SettingsRestore, settings: Settings) -> SettingsSave {
 /// stored text untouched until the user changes a setting; then the new
 /// settings replace it, which is the point of the change and costs little,
 /// unlike a solve log.
+///
+/// Writes are confirmed: the baseline moves only when storage took the write.
+/// A write that fails leaves the settings in memory, the baseline unchanged
+/// and the [`SettingsSaveHandle`] in [`SaveStatus::Unsaved`]; nothing retries
+/// by itself, a further change makes one new attempt, and so does
+/// [`SettingsSaveHandle::retry`].
 pub fn use_persisted_settings<B: StorageBackend + Clone + 'static>() -> Signal<Settings> {
     let store = use_context::<LocalStore<B>>();
     let mut settings = use_context_provider(|| Signal::new(Settings::default()));
     let mut restore = use_signal(|| SettingsRestore::Restoring);
+    let status = use_signal(|| SaveStatus::Saved);
 
     let load_store = store.clone();
     use_hook(move || {
@@ -228,8 +297,21 @@ pub fn use_persisted_settings<B: StorageBackend + Clone + 'static>() -> Signal<S
         })
     });
 
+    let retry_store = store.clone();
+    let retry = use_callback(move |()| {
+        save_in_background(
+            &retry_store,
+            SETTINGS_STORAGE_NAME,
+            status,
+            pending_settings(settings, restore),
+            confirmed_settings(restore),
+        );
+    });
+    use_context_provider(|| SettingsSaveHandle { status, retry });
+
     // Both signals are read on every run so the effect stays subscribed to
-    // both while the restore is pending.
+    // both while the restore is pending. The status is not read: a failed save
+    // is not retried by rerunning.
     use_effect(move || {
         let current = settings();
         let before = restore();
@@ -238,10 +320,13 @@ pub fn use_persisted_settings<B: StorageBackend + Clone + 'static>() -> Signal<S
             restore.set(phase);
         }
         if should_save(phase, current) == SettingsSave::Save {
-            store.save(SETTINGS_STORAGE_NAME, &current);
-            // The store now holds `current`; moving the baseline lets a later
-            // change back to the old baseline be saved too.
-            restore.set(SettingsRestore::Restored(Some(current)));
+            save_in_background(
+                &store,
+                SETTINGS_STORAGE_NAME,
+                status,
+                pending_settings(settings, restore),
+                confirmed_settings(restore),
+            );
         }
     });
     settings
@@ -264,7 +349,9 @@ mod tests {
     use crate::scramble::ActivePuzzle;
     use crate::solves::list::SolveList;
     use crate::solves::{use_highlighted_solves, use_solve_log};
-    use crate::storage::StorageError;
+    use crate::storage::SaveFailure;
+    use crate::storage::testing::{WriteMode, Writes};
+    use crate::storage::{CompareAndSet, StorageError};
     use crate::timer::controller::{FinishedSolve, use_timer_controller};
     use crate::timer::display::TimerDisplay;
     use cubeccino_timer::TimerPhase;
@@ -494,6 +581,7 @@ mod tests {
     struct Memory {
         entries: Arc<Mutex<HashMap<String, String>>>,
         gate: Arc<Mutex<ReadGate>>,
+        writes: Writes,
     }
 
     impl Memory {
@@ -501,6 +589,7 @@ mod tests {
             Self {
                 entries: Arc::default(),
                 gate: Arc::new(Mutex::new(ReadGate::Open)),
+                writes: Writes::default(),
             }
         }
 
@@ -549,28 +638,48 @@ mod tests {
             })
         }
 
-        fn set(&self, key: &str, value: String) {
-            self.entries.lock().unwrap().insert(key.to_owned(), value);
+        fn set(&self, key: &str, value: String) -> impl Future<Output = Result<(), StorageError>> {
+            self.writes.set(&self.entries, key, value)
+        }
+
+        fn compare_and_set(
+            &self,
+            key: &str,
+            expected: Option<&str>,
+            value: String,
+        ) -> impl Future<Output = Result<CompareAndSet, StorageError>> {
+            self.writes
+                .compare_and_set(&self.entries, key, expected, value)
         }
     }
 
+    /// The settings signal and save handle the harness hands to the test.
+    type SettingsPieces = (Signal<Settings>, SettingsSaveHandle);
+
     #[derive(Clone, Default)]
-    struct Probe(Rc<Cell<Option<Signal<Settings>>>>);
+    struct Probe(Rc<Cell<Option<SettingsPieces>>>);
 
     #[component]
     fn SettingsHarness() -> Element {
         let settings = use_persisted_settings::<Memory>();
-        use_context::<Probe>().0.set(Some(settings));
+        use_context::<Probe>()
+            .0
+            .set(Some((settings, use_settings_save())));
         rsx! {}
     }
 
-    fn start(memory: &Memory) -> (VirtualDom, Signal<Settings>) {
+    fn start_with_save(memory: &Memory) -> (VirtualDom, Signal<Settings>, SettingsSaveHandle) {
         let probe = Probe::default();
         let mut dom = VirtualDom::new(SettingsHarness)
             .with_root_context(LocalStore::new(memory.clone()))
             .with_root_context(probe.clone());
         dom.rebuild_in_place();
-        let settings = probe.0.get().expect("the harness stores its signal");
+        let (settings, save) = probe.0.get().expect("the harness stores its signals");
+        (dom, settings, save)
+    }
+
+    fn start(memory: &Memory) -> (VirtualDom, Signal<Settings>) {
+        let (dom, settings, _) = start_with_save(memory);
         (dom, settings)
     }
 
@@ -703,6 +812,131 @@ mod tests {
         // 310 rounds to the default 300, so nothing changed.
         assert_eq!(current(&dom, settings), Settings::default());
         assert_eq!(memory.stored(), None);
+    }
+
+    fn save_status(dom: &VirtualDom, save: SettingsSaveHandle) -> SaveStatus {
+        dom.in_runtime(|| save.status())
+    }
+
+    fn stored_precision(memory: &Memory) -> Option<Precision> {
+        memory
+            .stored()
+            .map(|raw| serde_json::from_str::<Settings>(&raw).unwrap().precision)
+    }
+
+    #[test]
+    fn a_failed_write_keeps_the_old_baseline_and_is_retried_only_on_request() {
+        let memory = Memory::new();
+        let (mut dom, settings, save) = start_with_save(&memory);
+        settle(&mut dom);
+        memory.writes.set_mode(WriteMode::Fail);
+
+        dom.in_runtime(|| change_settings(settings, |s| s.precision = Precision::Thousandths));
+        settle(&mut dom);
+        assert_eq!(
+            save_status(&dom, save),
+            SaveStatus::Unsaved(SaveFailure::Storage)
+        );
+        assert_eq!(memory.stored(), None);
+        assert_eq!(memory.writes.attempts(), 1);
+        assert_eq!(
+            current(&dom, settings).precision,
+            Precision::Thousandths,
+            "the change stays in effect"
+        );
+
+        // No automatic retry, however long it is left.
+        for _ in 0..3 {
+            settle(&mut dom);
+        }
+        assert_eq!(memory.writes.attempts(), 1);
+
+        // One request, one attempt, which fails again.
+        dom.in_runtime(|| save.retry());
+        settle(&mut dom);
+        assert_eq!(memory.writes.attempts(), 2);
+        assert_eq!(
+            save_status(&dom, save),
+            SaveStatus::Unsaved(SaveFailure::Storage)
+        );
+
+        // Storage recovers. The baseline never moved, so the settings still
+        // differ from it and the retry writes them.
+        memory.writes.set_mode(WriteMode::Succeed);
+        dom.in_runtime(|| save.retry());
+        settle(&mut dom);
+        assert_eq!(memory.writes.attempts(), 3);
+        assert_eq!(save_status(&dom, save), SaveStatus::Saved);
+        assert_eq!(stored_precision(&memory), Some(Precision::Thousandths));
+    }
+
+    #[test]
+    fn a_further_change_after_a_failed_write_makes_one_new_attempt() {
+        let memory = Memory::new();
+        let (mut dom, settings, save) = start_with_save(&memory);
+        settle(&mut dom);
+        memory.writes.set_mode(WriteMode::Fail);
+        dom.in_runtime(|| change_settings(settings, |s| s.precision = Precision::Thousandths));
+        settle(&mut dom);
+
+        memory.writes.set_mode(WriteMode::Succeed);
+        dom.in_runtime(|| change_settings(settings, |s| s.timer.inspection = InspectionMode::Wca));
+        settle(&mut dom);
+        assert_eq!(memory.writes.attempts(), 2);
+        assert_eq!(save_status(&dom, save), SaveStatus::Saved);
+        assert_eq!(stored_settings(&memory), wca_thousandths(300));
+    }
+
+    #[test]
+    fn a_confirmed_write_moves_the_baseline_so_a_change_back_is_saved_too() {
+        let memory = Memory::new();
+        let (mut dom, settings, _) = start_with_save(&memory);
+        settle(&mut dom);
+        dom.in_runtime(|| change_settings(settings, |s| s.precision = Precision::Thousandths));
+        settle(&mut dom);
+        assert_eq!(stored_precision(&memory), Some(Precision::Thousandths));
+
+        dom.in_runtime(|| change_settings(settings, |s| s.precision = Precision::Hundredths));
+        settle(&mut dom);
+        assert_eq!(stored_precision(&memory), Some(Precision::Hundredths));
+    }
+
+    #[test]
+    fn overlapping_settings_saves_are_coalesced_and_written_in_order() {
+        let memory = Memory::new();
+        let (mut dom, settings, save) = start_with_save(&memory);
+        settle(&mut dom);
+        memory.writes.set_mode(WriteMode::Hold);
+
+        dom.in_runtime(|| change_settings(settings, |s| s.precision = Precision::Thousandths));
+        settle(&mut dom);
+        assert_eq!(save_status(&dom, save), SaveStatus::Saving);
+        dom.in_runtime(|| change_settings(settings, |s| s.timer.inspection = InspectionMode::Wca));
+        settle(&mut dom);
+        dom.in_runtime(|| change_settings(settings, |s| s.timer.hold_threshold_ms = 500));
+        settle(&mut dom);
+        assert_eq!(memory.writes.attempts(), 1);
+
+        memory.writes.set_mode(WriteMode::Succeed);
+        settle(&mut dom);
+        assert_eq!(memory.writes.attempts(), 2);
+        let applied: Vec<Settings> = memory
+            .writes
+            .applied()
+            .iter()
+            .map(|text| serde_json::from_str(text).unwrap())
+            .collect();
+        assert_eq!(
+            applied,
+            [
+                Settings {
+                    precision: Precision::Thousandths,
+                    ..Settings::default()
+                },
+                wca_thousandths(500)
+            ]
+        );
+        assert_eq!(save_status(&dom, save), SaveStatus::Saved);
     }
 
     /// The solve log handle of the reach harness.

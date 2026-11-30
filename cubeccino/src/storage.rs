@@ -14,7 +14,7 @@
 
 use dioxus::document;
 use dioxus::logger::tracing::warn;
-use dioxus::prelude::spawn;
+use dioxus::prelude::{ReadableExt, Signal, WritableExt, spawn};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
@@ -29,14 +29,29 @@ pub fn storage_key(name: &str) -> String {
     format!("{KEY_PREFIX}{name}")
 }
 
-/// Why a storage backend could not read a value.
+/// Why a storage backend could not read or write a value.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum StorageError {
     /// The script that talks to `localStorage` failed to run or to return a
-    /// value, for example because storage is disabled in the webview. Holds
-    /// the evaluator's error message.
+    /// value, for example because storage is disabled in the webview or its
+    /// quota is exceeded. Holds the evaluator's error message.
     #[error("local storage script failed: {0}")]
     Script(String),
+    /// The conditional-write script returned something other than one of its
+    /// two replies. Holds what it returned.
+    #[error("local storage script gave an unexpected reply: {0}")]
+    Reply(String),
+}
+
+/// What a conditional write found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompareAndSet {
+    /// The stored text was what the caller expected, and the new text is now
+    /// stored.
+    Written,
+    /// The stored text was not what the caller expected, so nothing was
+    /// written: someone else changed it.
+    Changed,
 }
 
 /// A key-value text store: the boundary between [`LocalStore`] and the
@@ -47,9 +62,21 @@ pub trait StorageBackend {
 
     /// Writes `value` under `key`, replacing any previous value.
     ///
-    /// Writing is fire-and-forget: a failure is logged by the backend and the
-    /// caller carries on, since losing a preference must not break the app.
-    fn set(&self, key: &str, value: String);
+    /// The result says whether the write took: a full or disabled store is an
+    /// error here, so a caller never mistakes a lost write for a saved one.
+    async fn set(&self, key: &str, value: String) -> Result<(), StorageError>;
+
+    /// Writes `value` under `key` only if the text stored there is `expected`
+    /// (`None` for no value), as one step that nothing can interleave with.
+    ///
+    /// Several tabs share one `localStorage`; this is how one that holds a
+    /// stale copy finds out, instead of overwriting what another wrote.
+    async fn compare_and_set(
+        &self,
+        key: &str,
+        expected: Option<&str>,
+        value: String,
+    ) -> Result<CompareAndSet, StorageError>;
 }
 
 /// Renders `text` as a double-quoted JavaScript string literal.
@@ -69,13 +96,50 @@ fn get_script(key: &str) -> String {
 /// Builds the script that stores `value` under `key`.
 ///
 /// It ends in `return null;` because the web evaluator treats a script that
-/// returns nothing as a failed one.
+/// returns nothing as a failed one. An exception from `setItem` (the quota
+/// exceeded, storage disabled) makes the evaluation fail instead.
 fn set_script(key: &str, value: &str) -> String {
     format!(
         "localStorage.setItem({}, {});\nreturn null;",
         js_string(key),
         js_string(value),
     )
+}
+
+/// What the conditional-write script returns when it did not write.
+const CHANGED_REPLY: &str = "changed";
+
+/// What the conditional-write script returns when it wrote.
+const WRITTEN_REPLY: &str = "written";
+
+/// Builds the script that stores `value` under `key` only if `key` holds
+/// `expected` now.
+///
+/// The read, the comparison and the write are one synchronous script, so no
+/// other tab's write can fall between them. No stored value is `null` in
+/// JavaScript, which is what `expected: None` is compared with. It returns
+/// [`CHANGED_REPLY`] or [`WRITTEN_REPLY`] and nothing else; an exception from
+/// `setItem` fails the evaluation.
+fn compare_and_set_script(key: &str, expected: Option<&str>, value: &str) -> String {
+    let key = js_string(key);
+    let expected = expected.map_or_else(|| "null".to_owned(), js_string);
+    let value = js_string(value);
+    format!(
+        "if (localStorage.getItem({key}) !== {expected}) {{\n  \
+           return \"{CHANGED_REPLY}\";\n\
+         }}\n\
+         localStorage.setItem({key}, {value});\n\
+         return \"{WRITTEN_REPLY}\";"
+    )
+}
+
+/// Reads the reply of [`compare_and_set_script`].
+fn parse_compare_reply(reply: &str) -> Result<CompareAndSet, StorageError> {
+    match reply {
+        WRITTEN_REPLY => Ok(CompareAndSet::Written),
+        CHANGED_REPLY => Ok(CompareAndSet::Changed),
+        other => Err(StorageError::Reply(other.to_owned())),
+    }
 }
 
 /// The production backend: `localStorage`, reached through `document::eval`.
@@ -98,14 +162,35 @@ impl StorageBackend for EvalStorage {
             .map_err(|error| StorageError::Script(error.to_string()))
     }
 
-    fn set(&self, key: &str, value: String) {
-        let eval = document::eval(&set_script(key, &value));
-        let key = key.to_owned();
-        spawn(async move {
-            if let Err(error) = eval.join::<Option<String>>().await {
-                warn!("could not save {key} to local storage: {error}");
-            }
-        });
+    #[expect(
+        clippy::future_not_send,
+        reason = "Dioxus runs futures on a single-threaded executor and `document::eval`'s \
+                  future is not `Send` on wasm32"
+    )]
+    async fn set(&self, key: &str, value: String) -> Result<(), StorageError> {
+        document::eval(&set_script(key, &value))
+            .join::<Option<String>>()
+            .await
+            .map(|_| ())
+            .map_err(|error| StorageError::Script(error.to_string()))
+    }
+
+    #[expect(
+        clippy::future_not_send,
+        reason = "Dioxus runs futures on a single-threaded executor and `document::eval`'s \
+                  future is not `Send` on wasm32"
+    )]
+    async fn compare_and_set(
+        &self,
+        key: &str,
+        expected: Option<&str>,
+        value: String,
+    ) -> Result<CompareAndSet, StorageError> {
+        let reply = document::eval(&compare_and_set_script(key, expected, &value))
+            .join::<String>()
+            .await
+            .map_err(|error| StorageError::Script(error.to_string()))?;
+        parse_compare_reply(&reply)
     }
 }
 
@@ -136,6 +221,217 @@ pub enum LoadOutcome<T> {
     /// Something is stored, or the store could not be read, but no value came
     /// out of it: a backend failure or text that does not decode.
     Unreadable,
+}
+
+/// What reading a stored value found, with the exact text it was read from.
+///
+/// The text is what a later [`LocalStore::compare_and_save`] expects to still
+/// be stored, byte for byte, so it is kept as read and not re-encoded from the
+/// value.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoadedText<T> {
+    /// What the text decoded to.
+    pub outcome: LoadOutcome<T>,
+    /// The stored text, or `None` when nothing is stored or the store could
+    /// not be read.
+    pub text: Option<String>,
+}
+
+/// Why a value could not be saved.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum SaveError {
+    /// The value could not be encoded as JSON. Holds the encoder's message.
+    #[error("could not encode {key} for local storage: {message}")]
+    Encode {
+        /// The full storage key.
+        key: String,
+        /// The encoder's error message.
+        message: String,
+    },
+    /// The backend did not take the write.
+    #[error(transparent)]
+    Storage(#[from] StorageError),
+}
+
+/// What a conditional save did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConditionalSave {
+    /// The value was written. Holds the text now stored.
+    Written(String),
+    /// The stored text was not the expected one, so nothing was written.
+    Changed,
+}
+
+/// Why a value that was meant to be saved is not: the part of a [`SaveError`]
+/// the user is told about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SaveFailure {
+    /// The store refused the write: full, disabled or unreachable.
+    Storage,
+    /// The value could not be encoded.
+    Encoding,
+}
+
+impl SaveFailure {
+    /// Why the save failed, as a phrase that ends a sentence.
+    #[must_use]
+    pub const fn reason(self) -> &'static str {
+        match self {
+            Self::Storage => "storage is full or unavailable",
+            Self::Encoding => "the data could not be encoded",
+        }
+    }
+
+    /// The notice for `subject`, such as `"Recent solves"`.
+    #[must_use]
+    pub fn notice(self, subject: &str) -> String {
+        format!("{subject} are not saved: {}.", self.reason())
+    }
+}
+
+impl From<&SaveError> for SaveFailure {
+    fn from(error: &SaveError) -> Self {
+        match error {
+            SaveError::Encode { .. } => Self::Encoding,
+            SaveError::Storage(_) => Self::Storage,
+        }
+    }
+}
+
+/// The label of the button that asks for one more attempt at a failed save.
+pub const RETRY_SAVE_LABEL: &str = "Retry saving";
+
+/// Where saving a value to storage stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SaveStatus {
+    /// Storage holds what the app last asked it to hold, or nothing needs
+    /// saving.
+    Saved,
+    /// A write is in flight. Changes made meanwhile are saved after it, in
+    /// order.
+    Saving,
+    /// The last write did not take. The changes are kept in memory, and storage
+    /// still holds the last text it confirmed. Nothing retries by itself: the
+    /// next change makes one new attempt, and so does a retry by the user.
+    Unsaved(SaveFailure),
+}
+
+impl SaveStatus {
+    /// Why the last save failed, if it did.
+    #[must_use]
+    pub const fn failure(self) -> Option<SaveFailure> {
+        match self {
+            Self::Unsaved(failure) => Some(failure),
+            Self::Saved | Self::Saving => None,
+        }
+    }
+}
+
+/// What to do with a request to save.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SaveRequest {
+    /// Start a write now.
+    Begin,
+    /// A write is in flight; it will look again for changes when it ends, so
+    /// this request needs nothing of its own.
+    Coalesce,
+}
+
+/// What a request to save does when the status is `status`.
+///
+/// Writes never overlap: an overlap could land out of order, and a later
+/// conditional write would compare against text that is not the last one
+/// confirmed.
+#[must_use]
+pub const fn save_request(status: SaveStatus) -> SaveRequest {
+    match status {
+        SaveStatus::Saving => SaveRequest::Coalesce,
+        SaveStatus::Saved | SaveStatus::Unsaved(_) => SaveRequest::Begin,
+    }
+}
+
+/// Applies [`save_request`] to `status`: marks it `Saving` if a write may
+/// begin.
+pub fn begin_save(mut status: Signal<SaveStatus>) -> SaveRequest {
+    let request = save_request(*status.peek());
+    if request == SaveRequest::Begin {
+        status.set(SaveStatus::Saving);
+    }
+    request
+}
+
+/// Saves a plain value, one write at a time, until nothing is left to save.
+///
+/// `pending` returns what storage should hold now, or `None` when it already
+/// does. `saved` is told each value that storage confirmed, so the caller's
+/// baseline moves only for a write that took. After a confirmed write the
+/// loop asks `pending` again, which is where changes made during the write are
+/// coalesced into the next one. A failed write ends the loop in
+/// [`SaveStatus::Unsaved`]: it is never retried here.
+#[expect(
+    clippy::future_not_send,
+    reason = "Dioxus runs futures on a single-threaded executor and `document::eval`'s \
+              future is not `Send` on wasm32"
+)]
+async fn save_until_settled<B, T>(
+    store: LocalStore<B>,
+    name: &'static str,
+    mut status: Signal<SaveStatus>,
+    pending: impl Fn() -> Option<T>,
+    saved: impl Fn(T),
+) where
+    B: StorageBackend + Clone,
+    T: Serialize,
+{
+    loop {
+        let Some(value) = pending() else {
+            status.set(SaveStatus::Saved);
+            return;
+        };
+        match store.save(name, &value).await {
+            Ok(()) => saved(value),
+            Err(error) => {
+                warn!("could not save {name} to local storage: {error}");
+                status.set(SaveStatus::Unsaved(SaveFailure::from(&error)));
+                return;
+            }
+        }
+    }
+}
+
+/// Requests a save of a plain value under `name` and runs it in the
+/// background, unless a write is already in flight.
+///
+/// See [`save_until_settled`] for `pending` and `saved`. A request made while
+/// a write is in flight needs nothing more: that write's loop picks the change
+/// up.
+pub fn save_in_background<B, T>(
+    store: &LocalStore<B>,
+    name: &'static str,
+    status: Signal<SaveStatus>,
+    pending: impl Fn() -> Option<T> + 'static,
+    saved: impl Fn(T) + 'static,
+) where
+    B: StorageBackend + Clone + 'static,
+    T: Serialize + 'static,
+{
+    if begin_save(status) == SaveRequest::Begin {
+        spawn(save_until_settled(
+            store.clone(),
+            name,
+            status,
+            pending,
+            saved,
+        ));
+    }
+}
+
+/// Encodes `value` as the JSON text stored under `key`.
+fn encode<T: Serialize>(key: &str, value: &T) -> Result<String, SaveError> {
+    serde_json::to_string(value).map_err(|error| SaveError::Encode {
+        key: key.to_owned(),
+        message: error.to_string(),
+    })
 }
 
 /// Persists serde values under namespaced keys in a [`StorageBackend`].
@@ -183,39 +479,248 @@ impl<B: StorageBackend> LocalStore<B> {
                   future is not `Send` on wasm32"
     )]
     pub async fn load_checked<T: DeserializeOwned>(&self, name: &str) -> LoadOutcome<T> {
+        self.load_with_text(name).await.outcome
+    }
+
+    /// Loads the value saved under `name` like [`LocalStore::load_checked`],
+    /// and keeps the exact text it was read from.
+    #[expect(
+        clippy::future_not_send,
+        reason = "Dioxus runs futures on a single-threaded executor and `document::eval`'s \
+                  future is not `Send` on wasm32"
+    )]
+    pub async fn load_with_text<T: DeserializeOwned>(&self, name: &str) -> LoadedText<T> {
         let key = storage_key(name);
         match self.backend.get(&key).await {
-            Ok(Some(raw)) => {
-                decode(&key, &raw).map_or(LoadOutcome::Unreadable, LoadOutcome::Loaded)
-            }
-            Ok(None) => LoadOutcome::Absent,
+            Ok(Some(raw)) => LoadedText {
+                outcome: decode(&key, &raw).map_or(LoadOutcome::Unreadable, LoadOutcome::Loaded),
+                text: Some(raw),
+            },
+            Ok(None) => LoadedText {
+                outcome: LoadOutcome::Absent,
+                text: None,
+            },
             Err(error) => {
                 warn!("could not read {key} from local storage: {error}");
-                LoadOutcome::Unreadable
+                LoadedText {
+                    outcome: LoadOutcome::Unreadable,
+                    text: None,
+                }
             }
         }
     }
 
     /// Saves `value` under `name` as JSON text, replacing any previous value.
     ///
-    /// A value that cannot be serialised is logged and not saved.
-    pub fn save<T: Serialize>(&self, name: &str, value: &T) {
+    /// # Errors
+    ///
+    /// [`SaveError::Encode`] if the value cannot be encoded, and
+    /// [`SaveError::Storage`] if the backend did not take the write. In both
+    /// cases storage is as it was.
+    #[expect(
+        clippy::future_not_send,
+        reason = "Dioxus runs futures on a single-threaded executor and `document::eval`'s \
+                  future is not `Send` on wasm32"
+    )]
+    pub async fn save<T: Serialize>(&self, name: &str, value: &T) -> Result<(), SaveError> {
         let key = storage_key(name);
-        match serde_json::to_string(value) {
-            Ok(json) => self.backend.set(&key, json),
-            Err(error) => warn!("could not serialise {key} for local storage: {error}"),
+        let json = encode(&key, value)?;
+        Ok(self.backend.set(&key, json).await?)
+    }
+
+    /// Saves `value` under `name` only if the text stored there is still
+    /// `expected` (`None` for nothing stored), in one step.
+    ///
+    /// # Errors
+    ///
+    /// The same as [`LocalStore::save`]. A store that has changed is not an
+    /// error: it is [`ConditionalSave::Changed`].
+    #[expect(
+        clippy::future_not_send,
+        reason = "Dioxus runs futures on a single-threaded executor and `document::eval`'s \
+                  future is not `Send` on wasm32"
+    )]
+    pub async fn compare_and_save<T: Serialize>(
+        &self,
+        name: &str,
+        expected: Option<&str>,
+        value: &T,
+    ) -> Result<ConditionalSave, SaveError> {
+        let key = storage_key(name);
+        let json = encode(&key, value)?;
+        let outcome = self
+            .backend
+            .compare_and_set(&key, expected, json.clone())
+            .await?;
+        Ok(match outcome {
+            CompareAndSet::Written => ConditionalSave::Written(json),
+            CompareAndSet::Changed => ConditionalSave::Changed,
+        })
+    }
+}
+
+/// Test support: how the writes of an in-memory backend behave.
+#[cfg(test)]
+pub mod testing {
+    use std::collections::HashMap;
+    use std::future::Future;
+    use std::sync::{Arc, Mutex};
+    use std::task::{Poll, Waker};
+
+    use super::{CompareAndSet, StorageError};
+
+    /// The entries of an in-memory backend, by full key.
+    pub type Entries = Arc<Mutex<HashMap<String, String>>>;
+
+    /// What a write does once it is polled.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum WriteMode {
+        /// It takes effect and succeeds.
+        Succeed,
+        /// It changes nothing and fails, as with a full store.
+        Fail,
+        /// It stays pending until the mode changes.
+        Hold,
+    }
+
+    /// What must hold for a write to take effect.
+    enum Condition {
+        /// Nothing: a plain write.
+        Always,
+        /// The key must hold exactly this (`None` for no value).
+        StoredIs(Option<String>),
+    }
+
+    struct State {
+        mode: WriteMode,
+        waker: Option<Waker>,
+        attempts: usize,
+        /// The text of every write that took effect, in order.
+        applied: Vec<String>,
+    }
+
+    /// The write behaviour of an in-memory backend, shared by its clones.
+    ///
+    /// Counts every write that was started, so a test can tell a retry that
+    /// should not happen from one that did. The state is `Arc<Mutex<..>>`
+    /// only so the futures stay `Send` and `clippy::future_not_send` stays
+    /// quiet without a suppression.
+    #[derive(Clone)]
+    pub struct Writes(Arc<Mutex<State>>);
+
+    impl Default for Writes {
+        fn default() -> Self {
+            Self(Arc::new(Mutex::new(State {
+                mode: WriteMode::Succeed,
+                waker: None,
+                attempts: 0,
+                applied: Vec::new(),
+            })))
+        }
+    }
+
+    impl Writes {
+        /// Changes what writes do, waking a held one.
+        pub fn set_mode(&self, mode: WriteMode) {
+            let mut state = self.0.lock().unwrap();
+            state.mode = mode;
+            if let Some(waker) = state.waker.take() {
+                waker.wake();
+            }
+        }
+
+        /// How many writes were started, however they ended.
+        pub fn attempts(&self) -> usize {
+            self.0.lock().unwrap().attempts
+        }
+
+        /// The text of every write that took effect, in the order it did.
+        pub fn applied(&self) -> Vec<String> {
+            self.0.lock().unwrap().applied.clone()
+        }
+
+        /// A write of `value` under `key`.
+        pub fn set(
+            &self,
+            entries: &Entries,
+            key: &str,
+            value: String,
+        ) -> impl Future<Output = Result<(), StorageError>> + use<> {
+            let write = self.write(entries, key, &Condition::Always, value);
+            async move { write.await.map(|_| ()) }
+        }
+
+        /// A conditional write of `value` under `key`, expecting `expected`.
+        pub fn compare_and_set(
+            &self,
+            entries: &Entries,
+            key: &str,
+            expected: Option<&str>,
+            value: String,
+        ) -> impl Future<Output = Result<CompareAndSet, StorageError>> + use<> {
+            self.write(
+                entries,
+                key,
+                &Condition::StoredIs(expected.map(str::to_owned)),
+                value,
+            )
+        }
+
+        fn write(
+            &self,
+            entries: &Entries,
+            key: &str,
+            condition: &Condition,
+            value: String,
+        ) -> impl Future<Output = Result<CompareAndSet, StorageError>> + use<> {
+            self.0.lock().unwrap().attempts += 1;
+            let state = Arc::clone(&self.0);
+            let entries = Arc::clone(entries);
+            let key = key.to_owned();
+            let expected = match condition {
+                Condition::Always => None,
+                Condition::StoredIs(text) => Some(text.clone()),
+            };
+            let mut value = Some(value);
+            std::future::poll_fn(move |context| {
+                let mode = state.lock().unwrap().mode;
+                match mode {
+                    WriteMode::Hold => {
+                        state.lock().unwrap().waker = Some(context.waker().clone());
+                        Poll::Pending
+                    }
+                    WriteMode::Fail => {
+                        Poll::Ready(Err(StorageError::Script("QuotaExceededError".to_owned())))
+                    }
+                    WriteMode::Succeed => {
+                        let mut entries = entries.lock().unwrap();
+                        let unchanged = expected
+                            .as_ref()
+                            .is_none_or(|expected| entries.get(&key) == expected.as_ref());
+                        Poll::Ready(Ok(if unchanged {
+                            let value = value.take().unwrap();
+                            state.lock().unwrap().applied.push(value.clone());
+                            entries.insert(key.clone(), value);
+                            CompareAndSet::Written
+                        } else {
+                            CompareAndSet::Changed
+                        }))
+                    }
+                }
+            })
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::cell::RefCell;
-    use std::collections::HashMap;
     use std::future::Future;
     use std::pin::pin;
     use std::task::{Context, Poll, Waker};
 
+    use std::collections::HashMap;
+
+    use super::testing::{Entries, WriteMode, Writes};
     use super::*;
     use crate::theme::{Accent, Flavor, ThemeSettings};
 
@@ -228,19 +733,22 @@ mod tests {
         OnRead,
     }
 
-    /// An in-memory backend whose futures are always ready.
+    /// An in-memory backend whose reads are always ready.
     struct MemoryStorage {
         /// Raw text by full key.
-        entries: RefCell<HashMap<String, String>>,
+        entries: Entries,
         /// Whether reads fail.
         failure: Failure,
+        /// How writes behave, and how many were made.
+        writes: Writes,
     }
 
     impl MemoryStorage {
         fn new(failure: Failure) -> Self {
             Self {
-                entries: RefCell::new(HashMap::new()),
+                entries: Entries::default(),
                 failure,
+                writes: Writes::default(),
             }
         }
 
@@ -248,9 +756,14 @@ mod tests {
             let storage = Self::new(Failure::Never);
             storage
                 .entries
-                .borrow_mut()
+                .lock()
+                .unwrap()
                 .insert(key.to_owned(), raw.to_owned());
             storage
+        }
+
+        fn stored(&self, key: &str) -> Option<String> {
+            self.entries.lock().unwrap().get(key).cloned()
         }
     }
 
@@ -258,12 +771,22 @@ mod tests {
         fn get(&self, key: &str) -> impl Future<Output = Result<Option<String>, StorageError>> {
             std::future::ready(match self.failure {
                 Failure::OnRead => Err(StorageError::Script("storage disabled".to_owned())),
-                Failure::Never => Ok(self.entries.borrow().get(key).cloned()),
+                Failure::Never => Ok(self.entries.lock().unwrap().get(key).cloned()),
             })
         }
 
-        fn set(&self, key: &str, value: String) {
-            self.entries.borrow_mut().insert(key.to_owned(), value);
+        fn set(&self, key: &str, value: String) -> impl Future<Output = Result<(), StorageError>> {
+            self.writes.set(&self.entries, key, value)
+        }
+
+        fn compare_and_set(
+            &self,
+            key: &str,
+            expected: Option<&str>,
+            value: String,
+        ) -> impl Future<Output = Result<CompareAndSet, StorageError>> {
+            self.writes
+                .compare_and_set(&self.entries, key, expected, value)
         }
     }
 
@@ -293,9 +816,9 @@ mod tests {
     #[test]
     fn save_writes_under_the_namespaced_key_not_the_bare_name() {
         let store = LocalStore::new(MemoryStorage::new(Failure::Never));
-        store.save("theme", &sample_theme());
+        ready(store.save("theme", &sample_theme())).unwrap();
 
-        let entries = store.backend.entries.borrow();
+        let entries = store.backend.entries.lock().unwrap();
         assert!(entries.contains_key("cubeccino.v1.theme"));
         assert!(!entries.contains_key("theme"));
         assert_eq!(entries.len(), 1);
@@ -304,18 +827,18 @@ mod tests {
     #[test]
     fn save_stores_the_value_as_json_text() {
         let store = LocalStore::new(MemoryStorage::new(Failure::Never));
-        store.save("theme", &sample_theme());
+        ready(store.save("theme", &sample_theme())).unwrap();
 
         assert_eq!(
-            store.backend.entries.borrow().get("cubeccino.v1.theme"),
-            Some(&r#"{"flavor":"latte","accent":"teal"}"#.to_owned())
+            store.backend.stored("cubeccino.v1.theme").as_deref(),
+            Some(r#"{"flavor":"latte","accent":"teal"}"#)
         );
     }
 
     #[test]
     fn save_then_load_round_trips_a_non_default_value() {
         let store = LocalStore::new(MemoryStorage::new(Failure::Never));
-        store.save("theme", &sample_theme());
+        ready(store.save("theme", &sample_theme())).unwrap();
 
         assert_ne!(sample_theme(), ThemeSettings::default());
         assert_eq!(
@@ -362,7 +885,7 @@ mod tests {
     #[test]
     fn load_checked_reports_a_stored_value_as_loaded() {
         let store = LocalStore::new(MemoryStorage::new(Failure::Never));
-        store.save("theme", &sample_theme());
+        ready(store.save("theme", &sample_theme())).unwrap();
         assert_eq!(
             ready(store.load_checked::<ThemeSettings>("theme")),
             LoadOutcome::Loaded(sample_theme())
@@ -429,6 +952,234 @@ mod tests {
             set_script(key, value),
             "localStorage.setItem(\"a\\\"b\\\\c\\nd\", \
              \"x\\\"); alert(1); (\\\"\\\\\\n\");\nreturn null;"
+        );
+    }
+
+    const THEME_KEY: &str = "cubeccino.v1.theme";
+
+    #[test]
+    fn a_write_that_the_backend_refuses_is_an_error_and_stores_nothing() {
+        let store = LocalStore::new(MemoryStorage::new(Failure::Never));
+        store.backend.writes.set_mode(WriteMode::Fail);
+        let result = ready(store.save("theme", &sample_theme()));
+        assert_eq!(
+            result,
+            Err(SaveError::Storage(StorageError::Script(
+                "QuotaExceededError".to_owned()
+            )))
+        );
+        assert_eq!(store.backend.stored(THEME_KEY), None);
+    }
+
+    #[test]
+    fn a_value_that_cannot_be_encoded_is_an_error_and_stores_nothing() {
+        // JSON object keys must be strings, so a map keyed by a pair fails.
+        let unencodable = HashMap::from([((1, 2), 3)]);
+        let store = LocalStore::new(MemoryStorage::new(Failure::Never));
+        let result = ready(store.save("theme", &unencodable));
+        assert!(
+            matches!(&result, Err(SaveError::Encode { key, .. }) if key == THEME_KEY),
+            "{result:?}"
+        );
+        assert_eq!(
+            store.backend.writes.attempts(),
+            0,
+            "nothing reached storage"
+        );
+        let conditional = ready(store.compare_and_save("theme", None, &unencodable));
+        assert!(matches!(conditional, Err(SaveError::Encode { .. })));
+        assert_eq!(store.backend.writes.attempts(), 0);
+    }
+
+    #[test]
+    fn a_conditional_save_writes_when_the_stored_text_is_the_expected_one() {
+        let old = r#"{"flavor":"mocha","accent":"mauve"}"#;
+        let store = LocalStore::new(MemoryStorage::with_entry(THEME_KEY, old));
+        let result = ready(store.compare_and_save("theme", Some(old), &sample_theme()));
+        let expected = r#"{"flavor":"latte","accent":"teal"}"#;
+        assert_eq!(result, Ok(ConditionalSave::Written(expected.to_owned())));
+        assert_eq!(store.backend.stored(THEME_KEY).as_deref(), Some(expected));
+    }
+
+    #[test]
+    fn a_conditional_save_over_nothing_writes_only_when_nothing_is_stored() {
+        let store = LocalStore::new(MemoryStorage::new(Failure::Never));
+        let first = ready(store.compare_and_save("theme", None, &sample_theme()));
+        assert!(matches!(first, Ok(ConditionalSave::Written(_))));
+
+        let again = ready(store.compare_and_save("theme", None, &ThemeSettings::default()));
+        assert_eq!(
+            again,
+            Ok(ConditionalSave::Changed),
+            "something is stored now"
+        );
+        assert_eq!(
+            store.backend.stored(THEME_KEY).as_deref(),
+            Some(r#"{"flavor":"latte","accent":"teal"}"#)
+        );
+    }
+
+    #[test]
+    fn a_conditional_save_that_finds_other_text_writes_nothing() {
+        let other = r#"{"flavor":"frappe","accent":"red"}"#;
+        let store = LocalStore::new(MemoryStorage::with_entry(THEME_KEY, other));
+        for expected in [None, Some("stale"), Some("")] {
+            let result = ready(store.compare_and_save("theme", expected, &sample_theme()));
+            assert_eq!(result, Ok(ConditionalSave::Changed), "{expected:?}");
+        }
+        assert_eq!(store.backend.stored(THEME_KEY).as_deref(), Some(other));
+    }
+
+    #[test]
+    fn a_conditional_save_is_byte_exact_about_the_expected_text() {
+        // The same value, spelled differently, is a different text.
+        let spaced = r#"{ "flavor": "latte", "accent": "teal" }"#;
+        let store = LocalStore::new(MemoryStorage::with_entry(THEME_KEY, spaced));
+        let compact = r#"{"flavor":"latte","accent":"teal"}"#;
+        let result = ready(store.compare_and_save("theme", Some(compact), &sample_theme()));
+        assert_eq!(result, Ok(ConditionalSave::Changed));
+        let result = ready(store.compare_and_save("theme", Some(spaced), &sample_theme()));
+        assert_eq!(result, Ok(ConditionalSave::Written(compact.to_owned())));
+    }
+
+    #[test]
+    fn a_refused_conditional_write_is_an_error() {
+        let store = LocalStore::new(MemoryStorage::new(Failure::Never));
+        store.backend.writes.set_mode(WriteMode::Fail);
+        let result = ready(store.compare_and_save("theme", None, &sample_theme()));
+        assert!(matches!(result, Err(SaveError::Storage(_))), "{result:?}");
+        assert_eq!(store.backend.stored(THEME_KEY), None);
+    }
+
+    #[test]
+    fn load_with_text_keeps_the_exact_text_whatever_it_decodes_to() {
+        let spaced = r#"{ "flavor": "latte", "accent": "teal" }"#;
+        let store = LocalStore::new(MemoryStorage::with_entry(THEME_KEY, spaced));
+        assert_eq!(
+            ready(store.load_with_text::<ThemeSettings>("theme")),
+            LoadedText {
+                outcome: LoadOutcome::Loaded(sample_theme()),
+                text: Some(spaced.to_owned()),
+            }
+        );
+
+        let store = LocalStore::new(MemoryStorage::with_entry(THEME_KEY, "{not json"));
+        let loaded = ready(store.load_with_text::<ThemeSettings>("theme"));
+        assert_eq!(loaded.outcome, LoadOutcome::Unreadable);
+        assert_eq!(loaded.text.as_deref(), Some("{not json"));
+
+        let empty = LocalStore::new(MemoryStorage::new(Failure::Never));
+        let loaded = ready(empty.load_with_text::<ThemeSettings>("theme"));
+        assert_eq!(loaded.outcome, LoadOutcome::Absent);
+        assert_eq!(loaded.text, None);
+
+        let failing = LocalStore::new(MemoryStorage::new(Failure::OnRead));
+        let loaded = ready(failing.load_with_text::<ThemeSettings>("theme"));
+        assert_eq!(loaded.outcome, LoadOutcome::Unreadable);
+        assert_eq!(loaded.text, None);
+    }
+
+    #[test]
+    fn the_conditional_script_reads_compares_and_writes_in_one_script() {
+        let script = compare_and_set_script("cubeccino.v1.solves", Some("[1]"), "[1,2]");
+        assert_eq!(
+            script,
+            "if (localStorage.getItem(\"cubeccino.v1.solves\") !== \"[1]\") {\n  \
+               return \"changed\";\n\
+             }\n\
+             localStorage.setItem(\"cubeccino.v1.solves\", \"[1,2]\");\n\
+             return \"written\";"
+        );
+        // One synchronous script: no awaiting between the read and the write.
+        assert!(!script.contains("await"));
+        assert!(!script.contains("then"));
+        assert_eq!(script.matches("localStorage.getItem").count(), 1);
+        assert_eq!(script.matches("localStorage.setItem").count(), 1);
+        // The only values it can return.
+        let returns: Vec<&str> = script
+            .lines()
+            .filter(|line| line.contains("return"))
+            .collect();
+        assert_eq!(returns.len(), 2);
+        assert!(returns[0].contains("\"changed\""));
+        assert!(returns[1].contains("\"written\""));
+    }
+
+    #[test]
+    fn the_conditional_script_expects_null_for_no_stored_value() {
+        let script = compare_and_set_script("k", None, "v");
+        assert!(
+            script.starts_with("if (localStorage.getItem(\"k\") !== null) {"),
+            "{script}"
+        );
+    }
+
+    #[test]
+    fn the_conditional_script_embeds_every_string_with_js_string() {
+        let key = "a\"b\\c\nd";
+        let expected = "e\"); alert(1); (\"";
+        let value = "x\"; localStorage.clear(); \"\n";
+        let script = compare_and_set_script(key, Some(expected), value);
+        for text in [key, expected, value] {
+            assert!(script.contains(&js_string(text)), "{text:?} in {script}");
+        }
+        // Nothing else of the strings is in the script outside a literal: the
+        // script is the template with the three literals in it.
+        let template = compare_and_set_script("", Some(""), "");
+        let rest = script
+            .replace(&js_string(key), "\"\"")
+            .replace(&js_string(expected), "\"\"")
+            .replace(&js_string(value), "\"\"");
+        assert_eq!(rest, template);
+    }
+
+    #[test]
+    fn the_conditional_reply_is_read_strictly() {
+        assert_eq!(parse_compare_reply("written"), Ok(CompareAndSet::Written));
+        assert_eq!(parse_compare_reply("changed"), Ok(CompareAndSet::Changed));
+        for other in ["", "Written", "ok", "written "] {
+            assert_eq!(
+                parse_compare_reply(other),
+                Err(StorageError::Reply(other.to_owned())),
+                "{other:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn writes_never_overlap_and_a_failed_one_can_be_tried_again() {
+        assert_eq!(save_request(SaveStatus::Saved), SaveRequest::Begin);
+        assert_eq!(save_request(SaveStatus::Saving), SaveRequest::Coalesce);
+        for failure in [SaveFailure::Storage, SaveFailure::Encoding] {
+            assert_eq!(
+                save_request(SaveStatus::Unsaved(failure)),
+                SaveRequest::Begin
+            );
+        }
+    }
+
+    #[test]
+    fn a_failure_says_why_in_a_notice_for_its_subject() {
+        let storage = SaveError::Storage(StorageError::Script("x".to_owned()));
+        let encode = SaveError::Encode {
+            key: "k".to_owned(),
+            message: "m".to_owned(),
+        };
+        assert_eq!(SaveFailure::from(&storage), SaveFailure::Storage);
+        assert_eq!(SaveFailure::from(&encode), SaveFailure::Encoding);
+        assert_eq!(
+            SaveFailure::Storage.notice("Recent solves"),
+            "Recent solves are not saved: storage is full or unavailable."
+        );
+        assert_eq!(
+            SaveFailure::Encoding.notice("Recent solves"),
+            "Recent solves are not saved: the data could not be encoded."
+        );
+        assert_eq!(SaveStatus::Saved.failure(), None);
+        assert_eq!(SaveStatus::Saving.failure(), None);
+        assert_eq!(
+            SaveStatus::Unsaved(SaveFailure::Storage).failure(),
+            Some(SaveFailure::Storage)
         );
     }
 }

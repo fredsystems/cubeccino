@@ -11,8 +11,10 @@
 //! edit it. [`list::SolveList`] and [`detail::SolveDetail`] show it, and
 //! [`stats_panel::StatsPanel`] summarises it.
 //!
-//! Saving never overwrites stored solves the app could not read: see
-//! [`SolveLogPhase`].
+//! Saving never overwrites stored solves the app could not read, or ones
+//! another tab wrote: see [`SolveLogPhase`]. A save is a conditional write that
+//! succeeds only if storage still holds the text this tab last read or wrote,
+//! and the list says so if a write does not take: see [`SaveStatus`].
 
 pub mod detail;
 pub mod list;
@@ -25,15 +27,18 @@ use cubeccino_core::{
 use dioxus::document;
 use dioxus::logger::tracing::{debug, warn};
 use dioxus::prelude::{
-    ReadableExt, Signal, WritableExt, spawn, use_context, use_context_provider, use_drop,
-    use_effect, use_hook, use_memo, use_signal,
+    Callback, ReadableExt, Signal, WritableExt, spawn, use_callback, use_context,
+    use_context_provider, use_drop, use_effect, use_hook, use_memo, use_signal,
 };
 use stats_panel::{Highlight, StatKey};
 use store::{DeletedSolve, SolveLog, SolveLogError};
 
 use crate::scramble::{ActivePuzzle, CurrentScramble};
 use crate::settings::use_settings;
-use crate::storage::{LoadOutcome, LocalStore, StorageBackend, js_string, storage_key};
+use crate::storage::{
+    ConditionalSave, LoadOutcome, LoadedText, LocalStore, SaveFailure, SaveRequest, SaveStatus,
+    StorageBackend, begin_save, js_string, storage_key,
+};
 use crate::timer::controller::{FinishedSolve, SolveContext, build_solve};
 
 /// The name the solve log is saved under (`cubeccino.v1.solves`).
@@ -85,30 +90,90 @@ pub enum SolveSave {
     Save,
 }
 
+/// The solve log as storage is known to hold it: what the next save is
+/// compared with and what it expects to find there.
+#[derive(Clone, Debug, PartialEq)]
+struct StoredLog {
+    /// The decoded log, to tell whether the log in memory has changed.
+    log: SolveLog,
+    /// The exact stored text, or `None` when nothing is stored. A conditional
+    /// write expects to find precisely this, so it is the text as read or as
+    /// last written, never one encoded again from `log`.
+    text: Option<String>,
+}
+
 /// Merges what storage held into `log` and says what phase follows.
 ///
 /// Also returns the log as it is stored, if it is known: the baseline that
 /// the next save is compared with, so loading alone writes nothing back.
 fn apply_load(
     log: &mut SolveLog,
-    outcome: LoadOutcome<SolveLog>,
-) -> (SolveLogPhase, Option<SolveLog>) {
-    match outcome {
+    loaded: LoadedText<SolveLog>,
+) -> (SolveLogPhase, Option<StoredLog>) {
+    match loaded.outcome {
         LoadOutcome::Loaded(stored) => {
-            let baseline = stored.clone();
+            let baseline = StoredLog {
+                log: stored.clone(),
+                text: loaded.text,
+            };
             log.merge_loaded(stored);
             (SolveLogPhase::Ready, Some(baseline))
         }
-        LoadOutcome::Absent => (SolveLogPhase::Ready, Some(SolveLog::default())),
+        LoadOutcome::Absent => (
+            SolveLogPhase::Ready,
+            Some(StoredLog {
+                log: SolveLog::default(),
+                text: None,
+            }),
+        ),
         LoadOutcome::Unreadable => (SolveLogPhase::ReadOnly(ReadOnlyReason::Unreadable), None),
+    }
+}
+
+/// Whether the stored log changed while it was being read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LoadWatch {
+    /// No storage event has arrived since the read began.
+    Quiet,
+    /// Another tab changed the stored log after the read began, so what the
+    /// read returns may already be out of date.
+    ChangedDuringRead,
+}
+
+/// How many times the stored log is read before giving up on it standing
+/// still.
+const MAX_LOAD_ATTEMPTS: u32 = 3;
+
+/// What to do with a read that has finished.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LoadStep {
+    /// Merge it: nothing changed while it ran.
+    Merge,
+    /// Throw it away and read again.
+    ReadAgain,
+    /// The stored log keeps changing: stop trying to load it.
+    GiveUp,
+}
+
+/// What to do with the read that was the `attempt`th (counting from 1), given
+/// what was seen while it ran.
+///
+/// A read that overlapped a change is never merged: merging a stale log and
+/// then saving would erase the other tab's solves.
+const fn after_read(attempt: u32, watch: LoadWatch) -> LoadStep {
+    match watch {
+        LoadWatch::Quiet => LoadStep::Merge,
+        LoadWatch::ChangedDuringRead if attempt >= MAX_LOAD_ATTEMPTS => LoadStep::GiveUp,
+        LoadWatch::ChangedDuringRead => LoadStep::ReadAgain,
     }
 }
 
 /// The phase after another tab changed the stored log.
 ///
 /// A log that is being saved is no longer safe to save, so it goes read-only.
-/// A log still loading is left alone: its read is about to settle what is
-/// stored. One that is already read-only stays so, with its own reason.
+/// A log still loading keeps its phase: the change is remembered separately,
+/// see [`watch_after_storage_event`]. One that is already read-only stays so,
+/// with its own reason.
 const fn phase_after_storage_event(phase: SolveLogPhase) -> SolveLogPhase {
     match phase {
         SolveLogPhase::Ready => SolveLogPhase::ReadOnly(ReadOnlyReason::ChangedElsewhere),
@@ -116,15 +181,33 @@ const fn phase_after_storage_event(phase: SolveLogPhase) -> SolveLogPhase {
     }
 }
 
-/// Handles a `storage` event for the solve log's key: stops saving.
+/// What a read in progress should remember after another tab changed the
+/// stored log.
+///
+/// Only a log still loading has a read whose result the change makes stale.
+const fn watch_after_storage_event(phase: SolveLogPhase, watch: LoadWatch) -> LoadWatch {
+    match phase {
+        SolveLogPhase::Loading => LoadWatch::ChangedDuringRead,
+        SolveLogPhase::Ready | SolveLogPhase::ReadOnly(_) => watch,
+    }
+}
+
+/// Handles a `storage` event for the solve log's key: stops saving, or marks
+/// the read in progress as stale.
 ///
 /// The receive loop of [`use_storage_listener`] calls this for every message.
-fn storage_changed(mut phase: Signal<SolveLogPhase>) {
+fn storage_changed(mut phase: Signal<SolveLogPhase>, mut watch: Signal<LoadWatch>) {
     let current = *phase.peek();
     let next = phase_after_storage_event(current);
     if next != current {
         warn!("the saved solves were changed in another tab; this tab will not save");
         phase.set(next);
+    }
+    let seen = *watch.peek();
+    let noted = watch_after_storage_event(current, seen);
+    if noted != seen {
+        debug!("the saved solves changed while they were being read");
+        watch.set(noted);
     }
 }
 
@@ -155,11 +238,12 @@ fn storage_listener_script(key: &str) -> String {
 }
 
 /// Listens for another tab changing the stored solve log, for as long as the
-/// calling component is mounted, and goes read-only when it does.
+/// calling component is mounted, and goes read-only when it does, or, while
+/// the log is loading, marks the read as stale.
 ///
 /// Without a document, such as a headless test, the script fails: the loop
 /// logs once and ends.
-fn use_storage_listener(phase: Signal<SolveLogPhase>) {
+fn use_storage_listener(phase: Signal<SolveLogPhase>, watch: Signal<LoadWatch>) {
     let eval = use_hook(|| {
         let script = storage_listener_script(&storage_key(SOLVES_STORAGE_NAME));
         let eval = document::eval(&script);
@@ -167,7 +251,7 @@ fn use_storage_listener(phase: Signal<SolveLogPhase>) {
         spawn(async move {
             loop {
                 match messages.recv::<serde_json::Value>().await {
-                    Ok(_) => storage_changed(phase),
+                    Ok(_) => storage_changed(phase, watch),
                     Err(error) => {
                         warn!("cannot watch for changes from other tabs: {error}");
                         break;
@@ -187,12 +271,95 @@ fn use_storage_listener(phase: Signal<SolveLogPhase>) {
 /// Whether to write `log`, given the phase and the log as last stored.
 ///
 /// Only a [`SolveLogPhase::Ready`] log is written, and only when it differs
-/// from what storage holds.
-fn save_decision(phase: SolveLogPhase, log: &SolveLog, stored: Option<&SolveLog>) -> SolveSave {
-    match phase {
-        SolveLogPhase::Loading | SolveLogPhase::ReadOnly(_) => SolveSave::Skip,
-        SolveLogPhase::Ready if stored == Some(log) => SolveSave::Skip,
-        SolveLogPhase::Ready => SolveSave::Save,
+/// from what storage holds. Without a known stored log there is nothing to
+/// compare a write against, so nothing is written.
+fn save_decision(phase: SolveLogPhase, log: &SolveLog, stored: Option<&StoredLog>) -> SolveSave {
+    match (phase, stored) {
+        (SolveLogPhase::Loading | SolveLogPhase::ReadOnly(_), _) | (SolveLogPhase::Ready, None) => {
+            SolveSave::Skip
+        }
+        (SolveLogPhase::Ready, Some(stored)) if stored.log == *log => SolveSave::Skip,
+        (SolveLogPhase::Ready, Some(_)) => SolveSave::Save,
+    }
+}
+
+/// The signals a save of the solve log works on.
+#[derive(Clone, Copy)]
+struct LogSaveSignals {
+    log: Signal<SolveLog>,
+    phase: Signal<SolveLogPhase>,
+    stored: Signal<Option<StoredLog>>,
+    status: Signal<SaveStatus>,
+}
+
+/// Saves the log, one conditional write at a time, until storage holds it.
+///
+/// Each write expects storage to still hold the text this tab last read or
+/// wrote. If it does not, another tab has written since: nothing is written,
+/// and the log goes read-only with its solves kept in memory. A failed write
+/// leaves the baseline alone and ends in [`SaveStatus::Unsaved`]; it is not
+/// retried here. After a confirmed write the log is looked at again, which is
+/// where changes made during the write are coalesced into the next one.
+#[expect(
+    clippy::future_not_send,
+    reason = "Dioxus runs futures on a single-threaded executor and `document::eval`'s \
+              future is not `Send` on wasm32"
+)]
+async fn save_log_until_settled<B: StorageBackend + Clone>(
+    store: LocalStore<B>,
+    signals: LogSaveSignals,
+) {
+    let LogSaveSignals {
+        log,
+        mut phase,
+        mut stored,
+        mut status,
+    } = signals;
+    loop {
+        let snapshot = log.peek().clone();
+        let baseline = stored.peek().clone();
+        let current_phase = *phase.peek();
+        if save_decision(current_phase, &snapshot, baseline.as_ref()) == SolveSave::Skip {
+            status.set(SaveStatus::Saved);
+            return;
+        }
+        let expected = baseline
+            .as_ref()
+            .and_then(|baseline| baseline.text.as_deref());
+        match store
+            .compare_and_save(SOLVES_STORAGE_NAME, expected, &snapshot)
+            .await
+        {
+            Ok(ConditionalSave::Written(text)) => stored.set(Some(StoredLog {
+                log: snapshot,
+                text: Some(text),
+            })),
+            Ok(ConditionalSave::Changed) => {
+                warn!("the saved solves were changed in another tab; this tab will not save");
+                let now = *phase.peek();
+                let next = phase_after_storage_event(now);
+                if next != now {
+                    phase.set(next);
+                }
+                status.set(SaveStatus::Saved);
+                return;
+            }
+            Err(error) => {
+                warn!("could not save the solves to local storage: {error}");
+                status.set(SaveStatus::Unsaved(SaveFailure::from(&error)));
+                return;
+            }
+        }
+    }
+}
+
+/// Starts saving the log in the background, unless a write is in flight.
+fn save_log_in_background<B: StorageBackend + Clone + 'static>(
+    store: &LocalStore<B>,
+    signals: LogSaveSignals,
+) {
+    if begin_save(signals.status) == SaveRequest::Begin {
+        spawn(save_log_until_settled(store.clone(), signals));
     }
 }
 
@@ -280,6 +447,14 @@ pub struct SolveLogHandle {
     /// The most recently deleted solve, offered for undo until it is
     /// dismissed, undone or the next solve is recorded.
     undo: Signal<Option<DeletedSolve>>,
+    /// Where saving the log stands.
+    status: Signal<SaveStatus>,
+    /// Makes one attempt to save the log: see [`SolveLogHandle::retry_save`].
+    retry: Callback<()>,
+    /// Whether the read in progress overlapped a change; tests deliver storage
+    /// events to it, as the listener does.
+    #[cfg(test)]
+    watch: Signal<LoadWatch>,
 }
 
 impl SolveLogHandle {
@@ -292,6 +467,20 @@ impl SolveLogHandle {
     #[must_use]
     pub fn phase(self) -> SolveLogPhase {
         *self.phase.read()
+    }
+
+    /// Where saving the log stands. Subscribes the caller.
+    #[must_use]
+    pub fn save_status(self) -> SaveStatus {
+        *self.status.read()
+    }
+
+    /// Makes one attempt to save the log now.
+    ///
+    /// For the user to ask after a failed save. Nothing retries by itself, and
+    /// this retries once: if the write fails again the status says so again.
+    pub fn retry_save(self) {
+        self.retry.call(());
     }
 
     /// The solve whose deletion can be undone, if any. Subscribes the caller.
@@ -443,21 +632,46 @@ pub fn use_highlighted_solves() -> HighlightedSolves {
 ///
 /// A stored log that cannot be read puts the log in
 /// [`SolveLogPhase::ReadOnly`] and is logged once; it is never overwritten.
-/// Another tab changing the stored log does the same, from then on.
+/// Another tab changing the stored log does the same, from then on. A change
+/// during the read throws that read away and reads again, up to
+/// [`MAX_LOAD_ATTEMPTS`] times, and only a read that nothing overlapped is
+/// merged in; solves recorded meanwhile are kept in memory throughout.
 pub fn use_solve_log<B: StorageBackend + Clone + 'static>() -> SolveLogHandle {
     let store = use_context::<LocalStore<B>>();
     let mut log = use_signal(SolveLog::default);
     let mut phase = use_signal(|| SolveLogPhase::Loading);
-    let mut stored = use_signal(|| None::<SolveLog>);
+    let mut stored = use_signal(|| None::<StoredLog>);
     let mut undo = use_signal(|| None::<DeletedSolve>);
+    let status = use_signal(|| SaveStatus::Saved);
+    let mut watch = use_signal(|| LoadWatch::Quiet);
+
+    // Listening starts before the first read, so no change can fall between.
+    use_storage_listener(phase, watch);
 
     let load_store = store.clone();
     use_hook(move || {
         spawn(async move {
-            let outcome = load_store
-                .load_checked::<SolveLog>(SOLVES_STORAGE_NAME)
-                .await;
-            let (next, baseline) = apply_load(&mut log.write(), outcome);
+            let mut attempt = 0;
+            let (next, baseline) = loop {
+                attempt += 1;
+                watch.set(LoadWatch::Quiet);
+                let loaded = load_store
+                    .load_with_text::<SolveLog>(SOLVES_STORAGE_NAME)
+                    .await;
+                match after_read(attempt, *watch.peek()) {
+                    LoadStep::Merge => break apply_load(&mut log.write(), loaded),
+                    LoadStep::ReadAgain => {
+                        debug!("the saved solves changed during read {attempt}; reading again");
+                    }
+                    LoadStep::GiveUp => {
+                        warn!("the saved solves keep changing; this tab will not save");
+                        break (
+                            SolveLogPhase::ReadOnly(ReadOnlyReason::ChangedElsewhere),
+                            None,
+                        );
+                    }
+                }
+            };
             // The stored solves now precede everything recorded in memory, so a
             // deleted solve's remembered index moves with them. Without this an
             // undo would put it before the history it is newer than.
@@ -465,7 +679,7 @@ pub fn use_solve_log<B: StorageBackend + Clone + 'static>() -> SolveLogHandle {
                 && undo.peek().is_some()
                 && let Some(deleted) = undo.write().as_mut()
             {
-                deleted.shift_index(stored_log.solve_count());
+                deleted.shift_index(stored_log.log.solve_count());
             }
             if next == SolveLogPhase::ReadOnly(ReadOnlyReason::Unreadable) {
                 warn!("saved solves could not be read; new solves will not be saved");
@@ -475,21 +689,37 @@ pub fn use_solve_log<B: StorageBackend + Clone + 'static>() -> SolveLogHandle {
         })
     });
 
-    // Both signals are read so the effect reruns for a change to either.
+    let signals = LogSaveSignals {
+        log,
+        phase,
+        stored,
+        status,
+    };
+    let retry_store = store.clone();
+    let retry = use_callback(move |()| save_log_in_background(&retry_store, signals));
+
+    // The phase and the log are read so the effect reruns for a change to
+    // either. The status is not: a failed save is not retried by rerunning.
     use_effect(move || {
         let current_phase = phase();
         let current = log.read();
-        if save_decision(current_phase, &current, stored.peek().as_ref()) == SolveSave::Save {
-            store.save(SOLVES_STORAGE_NAME, &*current);
-            let snapshot = current.clone();
-            drop(current);
-            stored.set(Some(snapshot));
+        let wanted =
+            save_decision(current_phase, &current, stored.peek().as_ref()) == SolveSave::Save;
+        drop(current);
+        if wanted {
+            save_log_in_background(&store, signals);
         }
     });
 
-    use_storage_listener(phase);
-
-    SolveLogHandle { log, phase, undo }
+    SolveLogHandle {
+        log,
+        phase,
+        undo,
+        status,
+        retry,
+        #[cfg(test)]
+        watch,
+    }
 }
 
 #[cfg(test)]
@@ -499,6 +729,7 @@ mod tests {
     use std::fmt::Write;
     use std::future::Future;
     use std::rc::Rc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
     use std::task::{Poll, Waker};
 
@@ -507,7 +738,8 @@ mod tests {
     use dioxus::prelude::*;
 
     use super::*;
-    use crate::storage::StorageError;
+    use crate::storage::testing::{WriteMode, Writes};
+    use crate::storage::{CompareAndSet, StorageError};
 
     const H: Precision = Precision::Hundredths;
     const T: Precision = Precision::Thousandths;
@@ -579,32 +811,68 @@ mod tests {
         assert_eq!(log.solves_for(Puzzle::Cube2x2).len(), 1);
     }
 
+    /// A read that found `outcome`, with the text it came from.
+    fn read(outcome: LoadOutcome<SolveLog>, text: Option<&str>) -> LoadedText<SolveLog> {
+        LoadedText {
+            outcome,
+            text: text.map(str::to_owned),
+        }
+    }
+
     #[test]
     fn loading_a_stored_log_merges_it_and_the_phase_is_ready() {
         let mut memory = recorded_log(&[3_000]);
         let stored = recorded_log(&[1_000, 2_000]);
-        let (phase, baseline) = apply_load(&mut memory, LoadOutcome::Loaded(stored.clone()));
+        let text = r#"{ "spelled": "its own way" }"#;
+        let (phase, baseline) = apply_load(
+            &mut memory,
+            read(LoadOutcome::Loaded(stored.clone()), Some(text)),
+        );
         assert_eq!(phase, SolveLogPhase::Ready);
-        assert_eq!(baseline, Some(stored));
+        assert_eq!(
+            baseline,
+            Some(StoredLog {
+                log: stored,
+                text: Some(text.to_owned()),
+            }),
+            "the baseline keeps the text exactly as it was read"
+        );
         assert_eq!(raw_times(&memory), [1_000, 2_000, 3_000]);
     }
 
     #[test]
     fn loading_nothing_is_ready_with_an_empty_baseline_and_keeps_memory() {
         let mut memory = recorded_log(&[3_000]);
-        let (phase, baseline) = apply_load(&mut memory, LoadOutcome::Absent);
+        let (phase, baseline) = apply_load(&mut memory, read(LoadOutcome::Absent, None));
         assert_eq!(phase, SolveLogPhase::Ready);
-        assert_eq!(baseline, Some(SolveLog::default()));
+        assert_eq!(
+            baseline,
+            Some(StoredLog {
+                log: SolveLog::default(),
+                text: None,
+            }),
+            "no text is stored, and a write expects to find none"
+        );
         assert_eq!(raw_times(&memory), [3_000]);
     }
 
     #[test]
     fn an_unreadable_store_is_read_only_with_no_baseline_and_keeps_memory() {
         let mut memory = recorded_log(&[3_000]);
-        let (phase, baseline) = apply_load(&mut memory, LoadOutcome::Unreadable);
+        let (phase, baseline) = apply_load(
+            &mut memory,
+            read(LoadOutcome::Unreadable, Some("{ not a log")),
+        );
         assert_eq!(phase, SolveLogPhase::ReadOnly(ReadOnlyReason::Unreadable));
         assert_eq!(baseline, None);
         assert_eq!(raw_times(&memory), [3_000]);
+    }
+
+    fn stored_as(log: &SolveLog) -> StoredLog {
+        StoredLog {
+            log: log.clone(),
+            text: Some(serde_json::to_string(log).unwrap()),
+        }
     }
 
     #[test]
@@ -612,6 +880,8 @@ mod tests {
         let log = recorded_log(&[1_000]);
         let other = recorded_log(&[2_000]);
         let empty = SolveLog::default();
+        let (stored_log, stored_other, stored_empty) =
+            (stored_as(&log), stored_as(&other), stored_as(&empty));
         for phase in [
             SolveLogPhase::Loading,
             SolveLogPhase::ReadOnly(ReadOnlyReason::Unreadable),
@@ -623,17 +893,98 @@ mod tests {
                 "{phase:?}"
             );
             assert_eq!(
-                save_decision(phase, &log, Some(&other)),
+                save_decision(phase, &log, Some(&stored_other)),
                 SolveSave::Skip,
                 "{phase:?}"
             );
         }
         let ready = SolveLogPhase::Ready;
-        assert_eq!(save_decision(ready, &log, Some(&log)), SolveSave::Skip);
-        assert_eq!(save_decision(ready, &log, Some(&other)), SolveSave::Save);
-        assert_eq!(save_decision(ready, &log, Some(&empty)), SolveSave::Save);
-        assert_eq!(save_decision(ready, &log, None), SolveSave::Save);
-        assert_eq!(save_decision(ready, &empty, Some(&empty)), SolveSave::Skip);
+        assert_eq!(
+            save_decision(ready, &log, Some(&stored_log)),
+            SolveSave::Skip
+        );
+        assert_eq!(
+            save_decision(ready, &log, Some(&stored_other)),
+            SolveSave::Save
+        );
+        assert_eq!(
+            save_decision(ready, &log, Some(&stored_empty)),
+            SolveSave::Save
+        );
+        assert_eq!(
+            save_decision(ready, &empty, Some(&stored_empty)),
+            SolveSave::Skip
+        );
+    }
+
+    #[test]
+    fn a_ready_log_with_no_known_stored_log_is_not_written() {
+        // Nothing to compare a write against: it could overwrite anything.
+        assert_eq!(
+            save_decision(SolveLogPhase::Ready, &recorded_log(&[1_000]), None),
+            SolveSave::Skip
+        );
+    }
+
+    #[test]
+    fn a_decoded_equal_log_is_not_saved_even_if_its_text_is_spelled_differently() {
+        let log = recorded_log(&[1_000]);
+        let spelled = StoredLog {
+            log: log.clone(),
+            text: Some(format!(" {} ", serde_json::to_string(&log).unwrap())),
+        };
+        assert_eq!(
+            save_decision(SolveLogPhase::Ready, &log, Some(&spelled)),
+            SolveSave::Skip,
+            "loading alone writes nothing back"
+        );
+    }
+
+    #[test]
+    fn a_read_that_nothing_overlapped_is_merged() {
+        for attempt in 1..=MAX_LOAD_ATTEMPTS {
+            assert_eq!(after_read(attempt, LoadWatch::Quiet), LoadStep::Merge);
+        }
+    }
+
+    #[test]
+    fn a_read_that_overlapped_a_change_is_read_again_until_the_attempts_run_out() {
+        assert_eq!(MAX_LOAD_ATTEMPTS, 3);
+        assert_eq!(
+            after_read(1, LoadWatch::ChangedDuringRead),
+            LoadStep::ReadAgain
+        );
+        assert_eq!(
+            after_read(2, LoadWatch::ChangedDuringRead),
+            LoadStep::ReadAgain
+        );
+        assert_eq!(
+            after_read(3, LoadWatch::ChangedDuringRead),
+            LoadStep::GiveUp
+        );
+        assert_eq!(
+            after_read(4, LoadWatch::ChangedDuringRead),
+            LoadStep::GiveUp
+        );
+    }
+
+    #[test]
+    fn only_a_log_still_loading_notes_a_storage_event_for_its_read() {
+        assert_eq!(
+            watch_after_storage_event(SolveLogPhase::Loading, LoadWatch::Quiet),
+            LoadWatch::ChangedDuringRead
+        );
+        for phase in [
+            SolveLogPhase::Ready,
+            SolveLogPhase::ReadOnly(ReadOnlyReason::Unreadable),
+            SolveLogPhase::ReadOnly(ReadOnlyReason::ChangedElsewhere),
+        ] {
+            assert_eq!(
+                watch_after_storage_event(phase, LoadWatch::Quiet),
+                LoadWatch::Quiet,
+                "{phase:?}"
+            );
+        }
     }
 
     /// Five singles of 10.009 s: recorded as 10.00 s each, the average is
@@ -690,6 +1041,8 @@ mod tests {
     /// Whether reads of the backend complete.
     enum ReadGate {
         Open,
+        /// The next read to complete passes, then the gate closes again.
+        OpenOnce,
         Closed(Option<Waker>),
     }
 
@@ -700,11 +1053,29 @@ mod tests {
         Fail,
     }
 
+    /// Whether a read gets through `gate` now; if not, remembers its waker.
+    fn passes(gate: &Mutex<ReadGate>, context: &std::task::Context<'_>) -> Poll<()> {
+        match &mut *gate.lock().unwrap() {
+            ReadGate::Open => Poll::Ready(()),
+            state @ ReadGate::OpenOnce => {
+                *state = ReadGate::Closed(None);
+                Poll::Ready(())
+            }
+            ReadGate::Closed(waker) => {
+                *waker = Some(context.waker().clone());
+                Poll::Pending
+            }
+        }
+    }
+
     #[derive(Clone)]
     struct Memory {
         entries: Arc<Mutex<HashMap<String, String>>>,
         gate: Arc<Mutex<ReadGate>>,
         outcome: ReadOutcome,
+        writes: Writes,
+        /// How many reads were started.
+        reads: Arc<AtomicUsize>,
     }
 
     impl Memory {
@@ -713,7 +1084,17 @@ mod tests {
                 entries: Arc::default(),
                 gate: Arc::new(Mutex::new(ReadGate::Open)),
                 outcome: ReadOutcome::Succeed,
+                writes: Writes::default(),
+                reads: Arc::default(),
             }
+        }
+
+        /// Puts `raw` under `key` directly, as another tab's write would.
+        fn seed(&self, key: &str, raw: &str) {
+            self.entries
+                .lock()
+                .unwrap()
+                .insert(key.to_owned(), raw.to_owned());
         }
 
         fn holding(raw: &str) -> Self {
@@ -734,6 +1115,14 @@ mod tests {
         fn with_failing_reads(mut self) -> Self {
             self.outcome = ReadOutcome::Fail;
             self
+        }
+
+        /// Lets the pending read complete, and holds every later one.
+        fn release_one_read(&self) {
+            let previous = std::mem::replace(&mut *self.gate.lock().unwrap(), ReadGate::OpenOnce);
+            if let ReadGate::Closed(Some(waker)) = previous {
+                waker.wake();
+            }
         }
 
         fn open_reads(&self) {
@@ -758,25 +1147,34 @@ mod tests {
     }
 
     impl StorageBackend for Memory {
+        /// A read returns what was stored when it was started, however late
+        /// it completes, as a read in a browser does: a write that lands in
+        /// between makes it stale.
         fn get(&self, key: &str) -> impl Future<Output = Result<Option<String>, StorageError>> {
-            let entries = Arc::clone(&self.entries);
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            let snapshot = self.entries.lock().unwrap().get(key).cloned();
             let gate = Arc::clone(&self.gate);
-            let key = key.to_owned();
             let outcome = self.outcome;
-            std::future::poll_fn(move |context| match &mut *gate.lock().unwrap() {
-                ReadGate::Open => Poll::Ready(match outcome {
-                    ReadOutcome::Succeed => Ok(entries.lock().unwrap().get(&key).cloned()),
+            std::future::poll_fn(move |context| {
+                passes(&gate, context).map(|()| match outcome {
+                    ReadOutcome::Succeed => Ok(snapshot.clone()),
                     ReadOutcome::Fail => Err(StorageError::Script("storage disabled".to_owned())),
-                }),
-                ReadGate::Closed(waker) => {
-                    *waker = Some(context.waker().clone());
-                    Poll::Pending
-                }
+                })
             })
         }
 
-        fn set(&self, key: &str, value: String) {
-            self.entries.lock().unwrap().insert(key.to_owned(), value);
+        fn set(&self, key: &str, value: String) -> impl Future<Output = Result<(), StorageError>> {
+            self.writes.set(&self.entries, key, value)
+        }
+
+        fn compare_and_set(
+            &self,
+            key: &str,
+            expected: Option<&str>,
+            value: String,
+        ) -> impl Future<Output = Result<CompareAndSet, StorageError>> {
+            self.writes
+                .compare_and_set(&self.entries, key, expected, value)
         }
     }
 
@@ -1756,7 +2154,7 @@ mod tests {
         assert_eq!(raw_times(&memory.stored_log().unwrap()), [9_000]);
 
         // What the receive loop does for a message from the script.
-        dom.in_runtime(|| storage_changed(handle.phase));
+        dom.in_runtime(|| storage_changed(handle.phase, handle.watch));
         let drawn = rendered(&mut dom);
         assert_eq!(
             dom.in_runtime(|| handle.phase()),
@@ -1788,7 +2186,7 @@ mod tests {
         let (mut dom, handle) = start(&memory);
         settle(&mut dom);
         assert_eq!(dom.in_runtime(|| handle.phase()), SolveLogPhase::Loading);
-        dom.in_runtime(|| storage_changed(handle.phase));
+        dom.in_runtime(|| storage_changed(handle.phase, handle.watch));
         assert_eq!(dom.in_runtime(|| handle.phase()), SolveLogPhase::Loading);
     }
 
@@ -1825,7 +2223,7 @@ mod tests {
     fn the_listener_key_is_the_key_the_log_is_saved_under() {
         assert_eq!(storage_key(SOLVES_STORAGE_NAME), "cubeccino.v1.solves");
         let memory = Memory::new();
-        memory.set(&storage_key(SOLVES_STORAGE_NAME), "x".to_owned());
+        memory.seed(&storage_key(SOLVES_STORAGE_NAME), "x");
         assert_eq!(memory.stored().as_deref(), Some("x"));
     }
 
@@ -1944,5 +2342,334 @@ mod tests {
         });
         settle(&mut dom);
         assert!(!dom.in_runtime(|| highlight.is_pressed(ao5.key)));
+    }
+
+    // ---- confirmed writes, conditional writes and the read watch ----
+
+    const SOLVES_KEY: &str = "cubeccino.v1.solves";
+
+    fn log_text(log: &SolveLog) -> String {
+        serde_json::to_string(log).unwrap()
+    }
+
+    fn stored_times(memory: &Memory) -> Vec<u32> {
+        raw_times(&memory.stored_log().expect("something is saved"))
+    }
+
+    fn phase_of(dom: &VirtualDom, handle: SolveLogHandle) -> SolveLogPhase {
+        dom.in_runtime(|| handle.phase())
+    }
+
+    fn status_of(dom: &VirtualDom, handle: SolveLogHandle) -> SaveStatus {
+        dom.in_runtime(|| handle.save_status())
+    }
+
+    /// `log` with one more 3x3 solve on the end, as another tab would write.
+    fn with_solve(log: &SolveLog, millis: u32) -> SolveLog {
+        let mut next = log.clone();
+        record_into(
+            &mut next,
+            finished(millis, Penalty::None),
+            Puzzle::Cube3x3,
+            scramble(),
+            SessionId::generate,
+            SolveId::generate(),
+        )
+        .unwrap();
+        next
+    }
+
+    #[test]
+    fn a_tab_with_a_stale_baseline_cannot_overwrite_another_tabs_save() {
+        // Two tabs, two `VirtualDom`s over one shared backend: each has its own
+        // signals and effects, and the backend is the only thing they share,
+        // as two tabs share `localStorage`.
+        let memory = Memory::holding(&log_text(&recorded_log(&[1_000])));
+        let (mut dom_a, a) = start(&memory);
+        let (mut dom_b, b) = start(&memory);
+        settle(&mut dom_a);
+        settle(&mut dom_b);
+        assert_eq!(phase_of(&dom_a, a), SolveLogPhase::Ready);
+        assert_eq!(phase_of(&dom_b, b), SolveLogPhase::Ready);
+
+        record(&dom_a, a, 2_000);
+        settle(&mut dom_a);
+        assert_eq!(stored_times(&memory), [1_000, 2_000]);
+
+        // B saves before any storage event reaches it.
+        record(&dom_b, b, 3_000);
+        settle(&mut dom_b);
+        assert_eq!(
+            stored_times(&memory),
+            [1_000, 2_000],
+            "A's solve was not overwritten"
+        );
+        assert_eq!(
+            phase_of(&dom_b, b),
+            SolveLogPhase::ReadOnly(ReadOnlyReason::ChangedElsewhere)
+        );
+        assert_eq!(
+            raw_times(&snapshot(&dom_b, b)),
+            [1_000, 3_000],
+            "B still shows its own solve"
+        );
+
+        // B stays read-only; nothing it does later is written either.
+        record(&dom_b, b, 4_000);
+        settle(&mut dom_b);
+        assert_eq!(stored_times(&memory), [1_000, 2_000]);
+        assert_eq!(phase_of(&dom_a, a), SolveLogPhase::Ready);
+    }
+
+    #[test]
+    fn a_save_expects_the_text_as_it_was_read_not_as_it_would_be_written() {
+        // Valid JSON for the same log, spelled with extra whitespace.
+        let stored = recorded_log(&[1_000]);
+        let spelled = format!("  {}  ", log_text(&stored));
+        let memory = Memory::holding(&spelled);
+        let (mut dom, handle) = start(&memory);
+        settle(&mut dom);
+        record(&dom, handle, 2_000);
+        settle(&mut dom);
+        assert_eq!(phase_of(&dom, handle), SolveLogPhase::Ready);
+        assert_eq!(stored_times(&memory), [1_000, 2_000]);
+
+        // The next save expects the text just written.
+        record(&dom, handle, 3_000);
+        settle(&mut dom);
+        assert_eq!(stored_times(&memory), [1_000, 2_000, 3_000]);
+        assert_eq!(phase_of(&dom, handle), SolveLogPhase::Ready);
+    }
+
+    #[test]
+    fn an_event_during_the_read_discards_it_and_reads_again_before_merging() {
+        let stored = recorded_log(&[1_000]);
+        let memory = Memory::holding(&log_text(&stored)).with_closed_reads();
+        let (mut dom, handle) = start(&memory);
+        settle(&mut dom);
+        record(&dom, handle, 9_000);
+
+        // Another tab writes, and its event arrives, while the read is out.
+        let newer = with_solve(&stored, 2_000);
+        memory.seed(SOLVES_KEY, &log_text(&newer));
+        dom.in_runtime(|| storage_changed(handle.phase, handle.watch));
+        memory.open_reads();
+        settle(&mut dom);
+
+        assert_eq!(memory.reads.load(Ordering::SeqCst), 2, "it read again");
+        assert_eq!(phase_of(&dom, handle), SolveLogPhase::Ready);
+        assert_eq!(
+            raw_times(&snapshot(&dom, handle)),
+            [1_000, 2_000, 9_000],
+            "the other tab's solve and this tab's pending one, not the stale read"
+        );
+        assert_eq!(
+            stored_times(&memory),
+            [1_000, 2_000, 9_000],
+            "saved over the fresh read, not the stale one"
+        );
+    }
+
+    #[test]
+    fn events_on_three_reads_in_a_row_leave_the_log_read_only_with_this_tabs_solves() {
+        let stored = recorded_log(&[1_000]);
+        let memory = Memory::holding(&log_text(&stored)).with_closed_reads();
+        let (mut dom, handle) = start(&memory);
+        settle(&mut dom);
+        record(&dom, handle, 9_000);
+
+        for read in 1..=3 {
+            dom.in_runtime(|| storage_changed(handle.phase, handle.watch));
+            memory.release_one_read();
+            settle(&mut dom);
+            if read < 3 {
+                assert_eq!(
+                    phase_of(&dom, handle),
+                    SolveLogPhase::Loading,
+                    "read {read} was thrown away and another began"
+                );
+            }
+        }
+        assert_eq!(memory.reads.load(Ordering::SeqCst), 3);
+        assert_eq!(
+            phase_of(&dom, handle),
+            SolveLogPhase::ReadOnly(ReadOnlyReason::ChangedElsewhere)
+        );
+        assert_eq!(
+            raw_times(&snapshot(&dom, handle)),
+            [9_000],
+            "this tab's solve is kept and no stale read was merged"
+        );
+        record(&dom, handle, 9_500);
+        settle(&mut dom);
+        assert_eq!(memory.stored_log(), Some(stored), "nothing was written");
+    }
+
+    #[test]
+    fn a_quiet_read_is_merged_after_an_earlier_one_was_thrown_away() {
+        let stored = recorded_log(&[1_000]);
+        let memory = Memory::holding(&log_text(&stored)).with_closed_reads();
+        let (mut dom, handle) = start(&memory);
+        settle(&mut dom);
+        dom.in_runtime(|| storage_changed(handle.phase, handle.watch));
+        memory.release_one_read();
+        settle(&mut dom);
+        assert_eq!(phase_of(&dom, handle), SolveLogPhase::Loading);
+
+        // The second read sees no event.
+        memory.release_one_read();
+        settle(&mut dom);
+        assert_eq!(phase_of(&dom, handle), SolveLogPhase::Ready);
+        assert_eq!(raw_times(&snapshot(&dom, handle)), [1_000]);
+        assert_eq!(memory.reads.load(Ordering::SeqCst), 2);
+    }
+
+    /// The list over a backend, for tests that read what it draws.
+    fn list_over(memory: &Memory) -> (VirtualDom, SolveLogHandle) {
+        let probe = Probe::default();
+        let mut dom = VirtualDom::new(ListHarness)
+            .with_root_context(LocalStore::new(memory.clone()))
+            .with_root_context(probe.clone());
+        dom.rebuild_in_place();
+        settle(&mut dom);
+        let handle = probe.0.get().expect("the harness stores its handle");
+        (dom, handle)
+    }
+
+    #[test]
+    fn a_write_that_fails_leaves_the_log_unsaved_and_retries_only_on_request() {
+        let memory = Memory::new();
+        let (mut dom, handle) = list_over(&memory);
+        memory.writes.set_mode(WriteMode::Fail);
+
+        record(&dom, handle, 1_000);
+        let drawn = settled_output(&mut dom);
+        assert_eq!(
+            status_of(&dom, handle),
+            SaveStatus::Unsaved(SaveFailure::Storage)
+        );
+        assert!(
+            drawn.contains("Recent solves are not saved: storage is full or unavailable."),
+            "{drawn}"
+        );
+        assert!(drawn.contains("Retry saving"), "{drawn}");
+        assert_eq!(memory.stored(), None);
+        assert_eq!(memory.writes.attempts(), 1);
+        assert_eq!(
+            raw_times(&snapshot(&dom, handle)),
+            [1_000],
+            "the solve stays in memory"
+        );
+
+        // No automatic retry, however long it is left.
+        for _ in 0..3 {
+            settle(&mut dom);
+        }
+        assert_eq!(memory.writes.attempts(), 1);
+
+        // One request makes exactly one attempt, which fails again.
+        dom.in_runtime(|| handle.retry_save());
+        settle(&mut dom);
+        settle(&mut dom);
+        assert_eq!(memory.writes.attempts(), 2);
+        assert_eq!(
+            status_of(&dom, handle),
+            SaveStatus::Unsaved(SaveFailure::Storage)
+        );
+
+        // Once storage works again a request saves the solve: the baseline had
+        // not moved, so the log still differs from what storage holds.
+        memory.writes.set_mode(WriteMode::Succeed);
+        dom.in_runtime(|| handle.retry_save());
+        settle(&mut dom);
+        assert_eq!(memory.writes.attempts(), 3);
+        assert_eq!(status_of(&dom, handle), SaveStatus::Saved);
+        assert_eq!(stored_times(&memory), [1_000]);
+    }
+
+    #[test]
+    fn a_new_change_after_a_failed_write_makes_one_new_attempt() {
+        let memory = Memory::new();
+        let (mut dom, handle) = list_over(&memory);
+        memory.writes.set_mode(WriteMode::Fail);
+        record(&dom, handle, 1_000);
+        settle(&mut dom);
+        assert_eq!(memory.writes.attempts(), 1);
+
+        memory.writes.set_mode(WriteMode::Succeed);
+        record(&dom, handle, 2_000);
+        settle(&mut dom);
+        assert_eq!(memory.writes.attempts(), 2);
+        assert_eq!(status_of(&dom, handle), SaveStatus::Saved);
+        assert_eq!(
+            stored_times(&memory),
+            [1_000, 2_000],
+            "the earlier solve is in the write that finally took"
+        );
+    }
+
+    #[test]
+    fn nothing_is_unsaved_or_shown_while_writes_succeed() {
+        let memory = Memory::new();
+        let (mut dom, handle) = list_over(&memory);
+        record(&dom, handle, 1_000);
+        let drawn = settled_output(&mut dom);
+        assert_eq!(status_of(&dom, handle), SaveStatus::Saved);
+        assert!(!drawn.contains("are not saved"), "{drawn}");
+        assert!(!drawn.contains("Retry saving"), "{drawn}");
+    }
+
+    #[test]
+    fn overlapping_saves_are_coalesced_and_written_in_order() {
+        let memory = Memory::new();
+        let (mut dom, handle) = start(&memory);
+        settle(&mut dom);
+        memory.writes.set_mode(WriteMode::Hold);
+
+        record(&dom, handle, 1_000);
+        settle(&mut dom);
+        assert_eq!(status_of(&dom, handle), SaveStatus::Saving);
+        record(&dom, handle, 2_000);
+        settle(&mut dom);
+        record(&dom, handle, 3_000);
+        settle(&mut dom);
+        assert_eq!(
+            memory.writes.attempts(),
+            1,
+            "changes made while a write is out wait for it"
+        );
+
+        memory.writes.set_mode(WriteMode::Succeed);
+        settle(&mut dom);
+        assert_eq!(memory.writes.attempts(), 2, "one more write holds the rest");
+        let applied: Vec<Vec<u32>> = memory
+            .writes
+            .applied()
+            .iter()
+            .map(|text| raw_times(&serde_json::from_str(text).unwrap()))
+            .collect();
+        assert_eq!(applied, [vec![1_000], vec![1_000, 2_000, 3_000]]);
+        assert_eq!(status_of(&dom, handle), SaveStatus::Saved);
+    }
+
+    #[test]
+    fn a_failed_read_of_the_baseline_text_still_leaves_no_write_without_one() {
+        // Nothing is stored and reads work: the baseline is "nothing", and the
+        // first save writes only if still nothing is there.
+        let memory = Memory::new();
+        let (mut dom, handle) = start(&memory);
+        settle(&mut dom);
+        memory.seed(SOLVES_KEY, &log_text(&recorded_log(&[5_000])));
+        record(&dom, handle, 1_000);
+        settle(&mut dom);
+        assert_eq!(
+            stored_times(&memory),
+            [5_000],
+            "another tab got there first"
+        );
+        assert_eq!(
+            phase_of(&dom, handle),
+            SolveLogPhase::ReadOnly(ReadOnlyReason::ChangedElsewhere)
+        );
     }
 }

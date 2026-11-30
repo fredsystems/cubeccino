@@ -12,7 +12,7 @@ use crate::layout;
 use crate::scramble::{ActivePuzzle, CurrentScramble, use_scramble};
 use crate::settings::{use_persisted_settings, use_timer_config};
 use crate::solves::{record_attempt, use_solve_log};
-use crate::storage::{EvalStorage, LocalStore, StorageBackend};
+use crate::storage::{EvalStorage, LocalStore, SaveStatus, StorageBackend, save_in_background};
 use crate::theme::ThemeSettings;
 use crate::theme::apply::apply_theme;
 use crate::timer::controller::{FinishedSolve, use_timer_controller};
@@ -321,10 +321,14 @@ pub fn App() -> Element {
 
 /// Restores the saved theme into `theme` once, then saves every later change.
 ///
-/// The [`LocalStore`] over backend `B` is read from context.
+/// The [`LocalStore`] over backend `B` is read from context. Writes are
+/// confirmed: the baseline moves only when storage took the write, and a
+/// failure is logged and leaves the baseline, so the next change writes again.
+/// There is no notice: losing a theme choice is not worth interrupting for.
 fn use_persisted_theme<B: StorageBackend + Clone + 'static>(mut theme: Signal<ThemeSettings>) {
     let store = use_context::<LocalStore<B>>();
     let mut restore = use_signal(|| ThemeRestore::Restoring);
+    let status = use_signal(|| SaveStatus::Saved);
 
     let restore_store = store.clone();
     use_hook(move || {
@@ -356,14 +360,35 @@ fn use_persisted_theme<B: StorageBackend + Clone + 'static>(mut theme: Signal<Th
         }
         match should_save(phase, settings) {
             ThemeSave::Skip => {}
-            ThemeSave::Save => {
-                store.save(THEME_STORAGE_NAME, &settings);
-                // The store now holds `settings`; moving the baseline lets a
-                // later change back to the old baseline be saved too.
-                restore.set(ThemeRestore::Restored(Some(settings)));
-            }
+            ThemeSave::Save => save_in_background(
+                &store,
+                THEME_STORAGE_NAME,
+                status,
+                pending_theme(theme, restore),
+                confirmed_theme(restore),
+            ),
         }
     });
+}
+
+/// What storage should hold for the theme now, or `None` if it holds it.
+fn pending_theme(
+    theme: Signal<ThemeSettings>,
+    restore: Signal<ThemeRestore>,
+) -> impl Fn() -> Option<ThemeSettings> {
+    move || {
+        let current = *theme.peek();
+        (should_save(*restore.peek(), current) == ThemeSave::Save).then_some(current)
+    }
+}
+
+/// Records that storage confirmed `saved`: the baseline moves only for a write
+/// that took, so a later change back to the old baseline is saved too.
+fn confirmed_theme(restore: Signal<ThemeRestore>) -> impl Fn(ThemeSettings) {
+    move |saved| {
+        let mut restore = restore;
+        restore.set(ThemeRestore::Restored(Some(saved)));
+    }
 }
 
 #[cfg(test)]
@@ -376,7 +401,8 @@ mod tests {
     use std::task::{Poll, Waker};
 
     use super::*;
-    use crate::storage::StorageError;
+    use crate::storage::testing::{WriteMode, Writes};
+    use crate::storage::{CompareAndSet, StorageError};
     use crate::theme::{Accent, Flavor};
 
     /// The first family named in the `property` custom property of
@@ -664,6 +690,7 @@ mod tests {
         entries: Arc<Mutex<HashMap<String, String>>>,
         gate: Arc<Mutex<ReadGate>>,
         outcome: ReadOutcome,
+        writes: Writes,
     }
 
     impl Default for SharedMemory {
@@ -672,11 +699,20 @@ mod tests {
                 entries: Arc::default(),
                 gate: Arc::new(Mutex::new(ReadGate::Open)),
                 outcome: ReadOutcome::Succeed,
+                writes: Writes::default(),
             }
         }
     }
 
     impl SharedMemory {
+        /// Puts `raw` under `key` directly, as another tab's write would.
+        fn seed(&self, key: &str, raw: &str) {
+            self.entries
+                .lock()
+                .unwrap()
+                .insert(key.to_owned(), raw.to_owned());
+        }
+
         /// A backend whose reads stay pending until [`Self::open_reads`].
         fn with_closed_reads() -> Self {
             let storage = Self::default();
@@ -725,8 +761,18 @@ mod tests {
             })
         }
 
-        fn set(&self, key: &str, value: String) {
-            self.entries.lock().unwrap().insert(key.to_owned(), value);
+        fn set(&self, key: &str, value: String) -> impl Future<Output = Result<(), StorageError>> {
+            self.writes.set(&self.entries, key, value)
+        }
+
+        fn compare_and_set(
+            &self,
+            key: &str,
+            expected: Option<&str>,
+            value: String,
+        ) -> impl Future<Output = Result<CompareAndSet, StorageError>> {
+            self.writes
+                .compare_and_set(&self.entries, key, expected, value)
         }
     }
 
@@ -774,7 +820,7 @@ mod tests {
     fn a_stored_theme_is_applied_and_not_overwritten_by_the_default() {
         let storage = SharedMemory::default();
         let stored = r#"{"flavor":"latte","accent":"teal"}"#;
-        storage.set("cubeccino.v1.theme", stored.to_owned());
+        storage.seed("cubeccino.v1.theme", stored);
 
         let (mut dom, theme) = start(&storage);
         settle(&mut dom);
@@ -829,7 +875,7 @@ mod tests {
     fn a_theme_picked_while_the_read_is_pending_wins_and_is_saved() {
         let storage = SharedMemory::default();
         let stored = r#"{"flavor":"latte","accent":"teal"}"#;
-        storage.set("cubeccino.v1.theme", stored.to_owned());
+        storage.seed("cubeccino.v1.theme", stored);
 
         let (mut dom, theme) = start(&storage);
         // The restore task has not run yet: the first poll comes in `settle`.
@@ -850,7 +896,7 @@ mod tests {
     fn a_pick_and_return_to_the_default_while_the_read_is_pending_is_kept_and_saved() {
         let storage = SharedMemory::with_closed_reads();
         let stored = r#"{"flavor":"latte","accent":"teal"}"#;
-        storage.set("cubeccino.v1.theme", stored.to_owned());
+        storage.seed("cubeccino.v1.theme", stored);
 
         let (mut dom, theme) = start(&storage);
         // The first render starts the restore task, which stays pending on
@@ -916,5 +962,74 @@ mod tests {
 
         assert_eq!(dom.in_runtime(|| *theme.peek()), ThemeSettings::default());
         assert_eq!(storage.stored("theme"), None);
+    }
+
+    #[test]
+    fn a_failed_write_leaves_the_baseline_so_the_same_theme_is_written_again() {
+        let storage = SharedMemory::default();
+        let (mut dom, theme) = start(&storage);
+        settle(&mut dom);
+
+        storage.writes.set_mode(WriteMode::Fail);
+        set_theme(&dom, theme, frappe());
+        settle(&mut dom);
+        assert_eq!(storage.stored("theme"), None, "the write did not take");
+        assert_eq!(storage.writes.attempts(), 1);
+
+        // The baseline would now be `frappe` if the failed write had counted,
+        // and choosing it again would be skipped as unchanged.
+        storage.writes.set_mode(WriteMode::Succeed);
+        set_theme(&dom, theme, frappe());
+        settle(&mut dom);
+        assert_eq!(
+            storage.stored("theme").as_deref(),
+            Some(r#"{"flavor":"frappe","accent":"red"}"#)
+        );
+        assert_eq!(storage.writes.attempts(), 2);
+    }
+
+    #[test]
+    fn a_failed_theme_write_is_not_retried_by_itself() {
+        let storage = SharedMemory::default();
+        let (mut dom, theme) = start(&storage);
+        settle(&mut dom);
+        storage.writes.set_mode(WriteMode::Fail);
+        set_theme(&dom, theme, frappe());
+        for _ in 0..4 {
+            settle(&mut dom);
+        }
+        assert_eq!(storage.writes.attempts(), 1);
+        assert_eq!(
+            dom.in_runtime(|| *theme.peek()),
+            frappe(),
+            "the theme stays in effect"
+        );
+    }
+
+    #[test]
+    fn overlapping_theme_saves_are_coalesced_and_written_in_order() {
+        let storage = SharedMemory::default();
+        let (mut dom, theme) = start(&storage);
+        settle(&mut dom);
+
+        storage.writes.set_mode(WriteMode::Hold);
+        set_theme(&dom, theme, frappe());
+        settle(&mut dom);
+        set_theme(&dom, theme, latte());
+        settle(&mut dom);
+        set_theme(&dom, theme, ThemeSettings::default());
+        settle(&mut dom);
+        assert_eq!(storage.writes.attempts(), 1, "later changes wait for it");
+
+        storage.writes.set_mode(WriteMode::Succeed);
+        settle(&mut dom);
+        assert_eq!(
+            storage.writes.applied(),
+            [
+                r#"{"flavor":"frappe","accent":"red"}"#,
+                r#"{"flavor":"mocha","accent":"mauve"}"#,
+            ],
+            "the first write, then one holding the last choice"
+        );
     }
 }

@@ -2024,6 +2024,10 @@ format times itself.
 - Scheduling: Task 16 (sync and local-data import), which reads this store
   and moves solves to the server, removing the quota as the limit. No
   realistic v0.1 user reaches 17 000 solves before then.
+- Partly fixed in Task 7 (7.C10): a failed write is reported, the solves
+  stay unsaved in memory with a visible notice and a one-shot "Retry
+  saving", and the baseline does not advance. Still open for Task 16: the
+  quota itself, since the whole log is rewritten on every change.
 
 ##### 7.C5 — Components with props trip `clippy::empty_enums`
 
@@ -2147,8 +2151,24 @@ format times itself.
       377.6 px;
     - `lg` and `xl` fit likewise. A test encodes the arithmetic.
   - 4734571909: a positional JSON array is rejected before deserialisation.
-- Persistence: 4734571860, 4734571874, 4734571887, 4734571892; see the
-  second batch below.
+- Persistence (orchestrator design):
+  - 4734571860 and 4734571892: `StorageBackend::set` and `LocalStore::save`
+    confirm writes. The solve-log, settings and theme baselines advance only
+    after a confirmed write. A failure leaves the edits in memory and sets
+    `SaveStatus::Unsaved`. The list and the Settings panel show a notice with
+    "Retry saving", which makes exactly one attempt; nothing retries by
+    itself. Saves never overlap: later changes are coalesced behind the one
+    in flight.
+  - 4734571887: the solve log saves with `compare_and_set` in one
+    synchronous script (read, compare with this tab's exact baseline text,
+    then write or report "changed"). A changed store switches the tab to
+    `ReadOnly(ChangedElsewhere)` and keeps its solves in memory. Two headless
+    tabs over one backend show the stale tab cannot overwrite the other's
+    save.
+  - 4734571874: a `storage` event during the first read marks it stale. It
+    is discarded and read again, and only a quiet read is merged with the
+    pending in-memory solves. Three stale reads in a row end in
+    `ReadOnly(ChangedElsewhere)`.
 - Scope of fix: `cubeccino/src/`, `cubeccino/assets/timer_input.js`.
 - Verification: each fix has a test shown to fail without it (the JS rules
   by source assertion until 7.C7); `cargo xtask ci`.
@@ -2194,9 +2214,14 @@ format times itself.
 - Stopgap in Task 7 (7.C6, batch C): a `storage` event on
   `cubeccino.v1.solves` from another tab puts the log in read-only mode with
   "Solves were changed in another tab; reload to continue", so nothing is
-  overwritten silently. Merging stays with Task 16. Known gap, left to Task
-  16: a change in another tab while this tab's first read is still pending
-  is ignored, so that read may merge stale data.
+  overwritten silently. Merging stays with Task 16.
+- Made safe in Task 7 (7.C10):
+  - Saves are a compare-and-write against the exact stored text, so a tab
+    whose baseline is stale goes read-only instead of overwriting.
+  - A `storage` event during the first read forces a re-read before saves
+    are enabled.
+  - What remains for Task 16 is real merging: today the second tab stops
+    saving and asks for a reload.
 
 ##### 7.C9 — The active puzzle is not persisted
 

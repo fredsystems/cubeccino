@@ -24,8 +24,9 @@ use crate::focus::{blur_element, focus_element};
 use crate::scramble::ActivePuzzle;
 use crate::settings::{
     HOLD_THRESHOLD_MAX_MS, HOLD_THRESHOLD_STEP_MS, change_settings, hold_threshold_from_input,
-    use_settings,
+    use_settings, use_settings_save,
 };
+use crate::storage::RETRY_SAVE_LABEL;
 use crate::theme::{Accent, Flavor, ThemeSettings};
 use crate::timer::controller::{TimerActivity, TimerHandle};
 
@@ -481,8 +482,35 @@ fn SettingsMenu() -> Element {
             InspectionPicker {}
             HoldThresholdSlider {}
             PrecisionPicker {}
+            SettingsSaveNotice {}
         },
     )
+}
+
+/// The notice that recent settings changes are not saved, with the button that
+/// tries once more. Draws nothing while the settings are saved or being saved.
+///
+/// The settings keep working in memory, and storage still holds what it last
+/// confirmed. Nothing retries by itself, so this is how a user whose storage
+/// has since freed up gets the changes saved without making another.
+#[component]
+fn SettingsSaveNotice() -> Element {
+    let save = use_settings_save();
+    let Some(failure) = save.status().failure() else {
+        return rsx! {};
+    };
+    let notice = failure.notice("Recent settings changes");
+    rsx! {
+        div { role: "status", class: "flex flex-col items-start gap-2 text-sm text-text",
+            p { "{notice}" }
+            button {
+                r#type: "button",
+                class: "rounded border border-overlay0 bg-base px-2 py-1 text-sm text-text hover:bg-mantle {FOCUS_RING}",
+                onclick: move |_| save.retry(),
+                "{RETRY_SAVE_LABEL}"
+            }
+        }
+    }
 }
 
 /// The "Theme" button and the popover panel it toggles.
@@ -677,6 +705,7 @@ mod tests {
     use std::fmt::Write;
 
     use super::*;
+    use crate::storage::{SaveFailure, SaveStatus};
 
     #[test]
     fn pressing_a_closed_menus_button_opens_it() {
@@ -874,6 +903,9 @@ mod tests {
         use_context_provider(|| ActivePuzzle(puzzle));
         use_context_provider(|| Signal::new(ThemeSettings::default()));
         use_context_provider(|| Signal::new(crate::settings::Settings::default()));
+        // A test that wants the settings unsaved puts a status in the root.
+        let status = try_consume_context::<SaveStatus>().unwrap_or(SaveStatus::Saved);
+        use_context_provider(|| crate::settings::SettingsSaveHandle::with_status(status));
         let on_start = use_callback(|()| {});
         let on_finish = use_callback(|_| {});
         let _timer = crate::timer::controller::use_timer_controller(on_start, on_finish);
@@ -1179,5 +1211,64 @@ mod tests {
             2,
             "the Settings and Theme buttons: {drawn}"
         );
+    }
+
+    // ---- the unsaved-settings notice ----
+
+    #[component]
+    fn NoticeHarness() -> Element {
+        let status = use_context::<SaveStatus>();
+        use_context_provider(|| crate::settings::SettingsSaveHandle::with_status(status));
+        rsx! { SettingsSaveNotice {} }
+    }
+
+    fn draw_notice(status: SaveStatus) -> String {
+        let mut dom = VirtualDom::new(NoticeHarness).with_root_context(status);
+        format!("{:?}", dom.rebuild_to_vec())
+    }
+
+    #[test]
+    fn a_failed_save_shows_the_notice_and_a_retry_button() {
+        for (failure, reason) in [
+            (SaveFailure::Storage, "storage is full or unavailable"),
+            (SaveFailure::Encoding, "the data could not be encoded"),
+        ] {
+            let drawn = draw_notice(SaveStatus::Unsaved(failure));
+            assert!(
+                drawn.contains(&format!("Recent settings changes are not saved: {reason}.")),
+                "{drawn}"
+            );
+            assert!(drawn.contains(RETRY_SAVE_LABEL), "{drawn}");
+            // Headless, a click cannot be delivered: that needs the renderer's
+            // event converter. The button's listener is what can be checked.
+            assert_eq!(
+                drawn.matches("NewEventListener { name: \"click\"").count(),
+                1,
+                "{drawn}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_settings_panel_carries_the_unsaved_notice() {
+        let probe = PuzzleProbe::default();
+        let status = SaveStatus::Unsaved(SaveFailure::Storage);
+        let mut dom = VirtualDom::new(SelectorHarness)
+            .with_root_context(probe)
+            .with_root_context(status);
+        let drawn = format!("{:?}", dom.rebuild_to_vec());
+        assert!(
+            drawn.contains("Recent settings changes are not saved"),
+            "{drawn}"
+        );
+    }
+
+    #[test]
+    fn a_saved_or_saving_settings_state_shows_no_notice() {
+        for status in [SaveStatus::Saved, SaveStatus::Saving] {
+            let drawn = draw_notice(status);
+            assert!(!drawn.contains("not saved"), "{status:?}: {drawn}");
+            assert!(!drawn.contains(RETRY_SAVE_LABEL), "{status:?}: {drawn}");
+        }
     }
 }
