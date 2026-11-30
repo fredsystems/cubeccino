@@ -160,7 +160,13 @@ enum Attempt {
 ///
 /// It also says whose press is down, which is what lets an abandoned trigger
 /// be told from one that merely shared the adapter: only the adapter whose
-/// press the timer accepted can have it abandoned.
+/// press the timer accepted can have it abandoned. A press the timer ignores
+/// (a finger on a timer a key is already holding) takes no ownership, so the
+/// key's hold stays the key's: see [`TimerController::takes_press`].
+///
+/// The shim abandons every trigger it was watching together, one message each,
+/// when the window loses focus, so the order of those messages does not matter:
+/// the owner's cancels the hold, and the others find nothing of theirs to end.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Trigger {
     /// Nothing is pressed.
@@ -220,6 +226,24 @@ impl TimerController {
                 self.timer.view(MonotonicMillis::new(0)).phase,
                 TimerPhase::Idle | TimerPhase::Stopped
             )
+    }
+
+    /// Whether the timer takes a press at `at`, as opposed to ignoring it.
+    ///
+    /// The timer takes a press from `Idle`, from inspection and while running;
+    /// it ignores one while a hold is under way (a second trigger cannot
+    /// restart it) and once a solve has stopped. Its `Idle` view also covers
+    /// the state that follows a press when inspection is on, where the press
+    /// is down and a second one is ignored: that is when [`Trigger`] is still
+    /// `Down`. This is the same as the timer having answered with an event or
+    /// moved to another phase, except that the move into that state shows no
+    /// change in the view.
+    fn takes_press(&self, at: MonotonicMillis) -> bool {
+        match self.timer.view(at).phase {
+            TimerPhase::Idle => self.trigger == Trigger::Up,
+            TimerPhase::Inspecting | TimerPhase::Running => true,
+            TimerPhase::Holding | TimerPhase::Ready | TimerPhase::Stopped => false,
+        }
     }
 
     /// Changes the timer's configuration.
@@ -324,7 +348,8 @@ impl TimerController {
             _ => {}
         }
         self.trigger = match input.kind {
-            TimerInput::Press => Trigger::Down(input.source),
+            TimerInput::Press if self.takes_press(input.at) => Trigger::Down(input.source),
+            TimerInput::Press => self.trigger,
             TimerInput::Release | TimerInput::Cancel => Trigger::Up,
         };
         match self.timer.handle(input.kind, input.at)? {
@@ -981,6 +1006,71 @@ mod tests {
     }
 
     #[test]
+    fn a_press_the_timer_ignores_takes_no_ownership_of_the_hold() {
+        // Space held to ready.
+        let mut controller = controller();
+        let _ = controller.handle(press(TimingSource::Keyboard, 1_000));
+        assert_eq!(controller.view(at(1_400)).phase, TimerPhase::Ready);
+        // A finger lands on the timer meanwhile: the timer ignores it.
+        assert_eq!(controller.handle(press(TimingSource::Touch, 1_500)), None);
+        assert_eq!(controller.view(at(1_550)).phase, TimerPhase::Ready);
+
+        // The finger's trigger is abandoned: it owns nothing, so the key's
+        // hold is left alone.
+        assert_eq!(controller.handle(abandon(TimingSource::Touch, 1_600)), None);
+        assert_eq!(controller.view(at(1_650)).phase, TimerPhase::Ready);
+        // The key's is abandoned: that one ends the hold.
+        assert_eq!(
+            controller.handle(abandon(TimingSource::Keyboard, 1_700)),
+            None
+        );
+        assert_eq!(controller.view(at(1_750)).phase, TimerPhase::Idle);
+    }
+
+    #[test]
+    fn with_inspection_on_a_second_press_while_the_first_is_down_is_ignored_too() {
+        let mut controller = wca_controller();
+        let _ = controller.handle(press(TimingSource::Keyboard, 1_000));
+        // The timer shows `Idle` but has taken the press; a finger is ignored.
+        assert_eq!(controller.handle(press(TimingSource::Touch, 1_100)), None);
+        assert_eq!(controller.handle(abandon(TimingSource::Touch, 1_200)), None);
+        // The key's release still starts inspection, so the hold was the key's
+        // until it ended.
+        assert_eq!(
+            controller.handle(release(TimingSource::Keyboard, 1_300)),
+            Some(ControllerEvent::AttemptStarted)
+        );
+    }
+
+    #[test]
+    fn a_press_the_timer_takes_does_own_the_hold_in_every_phase_that_takes_one() {
+        // From idle.
+        let mut controller = controller();
+        let _ = controller.handle(press(TimingSource::Touch, 1_000));
+        assert_eq!(controller.handle(abandon(TimingSource::Touch, 1_100)), None);
+        assert_eq!(controller.view(at(1_150)).phase, TimerPhase::Idle);
+        // From inspection.
+        let mut controller = wca_controller();
+        let _ = controller.handle(press(TimingSource::Keyboard, 1_000));
+        let _ = controller.handle(release(TimingSource::Keyboard, 1_050));
+        let _ = controller.handle(press(TimingSource::Touch, 2_000));
+        assert_eq!(controller.view(at(2_100)).phase, TimerPhase::Holding);
+        assert_eq!(controller.handle(abandon(TimingSource::Touch, 2_200)), None);
+        assert_eq!(
+            controller.view(at(2_300)).phase,
+            TimerPhase::Idle,
+            "a hold under inspection abandoned discards the attempt"
+        );
+        // From a running solve: the stop press is down until it is released.
+        let mut controller = self::controller();
+        start_solve(&mut controller, TimingSource::Keyboard, 5_000);
+        let _ = controller.handle(press(TimingSource::Touch, 6_000));
+        assert_eq!(controller.view(at(6_100)).phase, TimerPhase::Stopped);
+        assert_eq!(controller.handle(abandon(TimingSource::Touch, 6_200)), None);
+        assert!(controller.at_rest(), "the abandoned stop press is released");
+    }
+
+    #[test]
     fn an_abandon_from_the_other_adapter_leaves_a_hold_alone() {
         let mut controller = touch_held_to_ready();
         assert_eq!(
@@ -1014,16 +1104,36 @@ mod tests {
     }
 
     #[test]
-    fn an_abandon_ends_the_debt_of_a_dropped_press_the_shim_no_longer_tracks() {
+    fn a_blur_after_a_dropped_press_leaves_the_timer_idle_and_the_keyboard_usable() {
+        // A finger holds to ready while the dropped Shift+Space is still down.
         let mut controller = touch_held_to_ready();
         let _ = controller.handle(modified_press(1_500));
-        let _ = controller.handle(abandon(TimingSource::Keyboard, 1_600));
-        // The shim cleared its record of the key, so a release from the
-        // keyboard that does arrive is a real one, not the dropped press's.
+        // The shim abandons both triggers it was watching, the key first.
         assert_eq!(
-            controller.handle(release(TimingSource::Keyboard, 1_700)),
+            controller.handle(abandon(TimingSource::Keyboard, 1_600)),
+            None
+        );
+        assert_eq!(controller.handle(abandon(TimingSource::Touch, 1_600)), None);
+        assert_eq!(controller.view(at(1_700)).phase, TimerPhase::Idle);
+        assert!(controller.at_rest());
+        assert_eq!(
+            controller.dropped_press, None,
+            "the key is no longer tracked, so no release of it is owed"
+        );
+
+        // The shim forwards no release for either trigger now. A fresh key
+        // press and release afterwards behave as ever: the abandon spent the
+        // dropped press's debt, so nothing is swallowed.
+        assert_eq!(
+            controller.handle(press(TimingSource::Keyboard, 2_000)),
+            None
+        );
+        assert_eq!(controller.view(at(2_000)).phase, TimerPhase::Holding);
+        assert_eq!(
+            controller.handle(release(TimingSource::Keyboard, 2_500)),
             Some(ControllerEvent::AttemptStarted)
         );
+        assert_eq!(controller.view(at(2_600)).phase, TimerPhase::Running);
     }
 
     #[test]

@@ -2037,6 +2037,10 @@ format times itself.
     Fixed in Task 7 (7.C14) with a 10 s reply timeout. Left here: a
     timed-out write that lands late followed by a further change makes the
     tab read-only; the revision key would let it recover.
+  - U4 (7.C14 review): a first read that times out is treated as
+    unreadable, so the log is read-only for the session with the "could not
+    be read" notice. It errs on the safe side, but a timeout deserves its
+    own message, and perhaps a longer read limit.
 
 ##### 7.C5 — Components with props trip `clippy::empty_enums`
 
@@ -2230,9 +2234,9 @@ format times itself.
     must tell the shim when the timer is active (for example a document
     attribute) without the adapter taking timing decisions. Design that
     with the StackMat adapter.
-  - S8: the remaining source-shape tests (the dialog's placement outside
-    the sidebar, the settings focus target, `panel_span`) move to rendered
-    HTML with the harness.
+  - S8 and U7: the remaining source-shape tests move to rendered HTML with
+    the harness. They cover the dialog's placement outside the sidebar, the
+    settings focus target (now the Settings toggle), and `panel_span`.
 - Scheduling: Task 12 (StackMat app integration), which adds the third input
   adapter and reworks the adapter layer next to this shim.
 
@@ -2401,6 +2405,39 @@ format times itself.
 - **Done** in the commit that records this entry. Known limit, added to 7.C4
   (Task 16): if a timed-out write lands late and the user then changes the
   log, the next write sees a stale baseline and the tab goes read-only.
+- Review of the fix (U1–U7):
+  - U1: the timeout tests no longer sleep on the real clock; the delay is
+    injected and fired by the test.
+  - U2: an adapter owns the trigger only when the timer took its press.
+    The controller's `takes_press` mirrors the timer's rules for ignoring
+    a press, because `Timer::view` shows the inspection-start press as
+    `Idle`. That copy is recorded as 7.C15.
+  - U3: the abandon test sends both abandons, as the shim does after a
+    blur.
+  - U5: the timeout's leftover desktop reply slot is documented.
+  - U4 goes to 7.C4. U7 goes to 7.C7.
+  - U6, accepted: `futures-timer` 3.0.4 brings `gloo-timers` 0.4.1 next to
+    Dioxus's 0.3.0. `deny.toml` warns on duplicates and does not fail. The
+    alternative, calling `gloo-timers` 0.3 directly on wasm32, would need a
+    second timer path for native.
+
+##### 7.C15 — The controller copies the timer's rule for ignored presses
+
+- Surface point: review of 7.C14 (U2). To give trigger ownership only to a
+  press the timer took, `TimerController::takes_press` restates which
+  phases ignore a press. `cubeccino-timer` does not say whether an input
+  was taken: `Timer::handle` returns an event only for some transitions,
+  and its view hides the inspection-start state.
+- Impact: if the timer's rules change, the copy can drift silently. The
+  architecture rule is that the timer decides.
+- Scope of fix: `cubeccino-timer` (report whether an input was taken, for
+  example an outcome from `handle`), `cubeccino/src/timer/controller.rs`.
+- Approach: `Timer::handle` reports `Taken` or `Ignored` alongside the
+  optional event; the controller uses it and drops `takes_press`.
+- Verification: timer unit tests for every ignored (state, input) pair; the
+  controller's ownership tests unchanged.
+- Scheduling: Task 12 (StackMat app integration), which already changes
+  the timer's input surface for the StackMat's own time (3.C4).
 
 ##### 7.C12 — A deleted first solve leaves an empty session counted as unsaved
 

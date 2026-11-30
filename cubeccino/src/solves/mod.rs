@@ -3067,15 +3067,15 @@ mod tests {
         assert_eq!(stored_times(&memory), [1_000, 2_000]);
     }
 
-    /// How long the reply timer of these tests waits.
-    const SHORT_REPLY: std::time::Duration = std::time::Duration::from_millis(30);
-
-    /// The list over a backend whose replies are waited for only
-    /// [`SHORT_REPLY`].
-    fn list_over_with_short_replies(memory: &Memory) -> (VirtualDom, SolveLogHandle) {
+    /// The list over a backend whose replies are timed by `timer`, which the
+    /// test fires itself.
+    fn list_over_with_timer(
+        memory: &Memory,
+        timer: &'static crate::storage::testing::ManualTimer,
+    ) -> (VirtualDom, SolveLogHandle) {
         let probe = Probe::default();
         let mut dom = VirtualDom::new(ListHarness)
-            .with_root_context(LocalStore::new(memory.clone()).with_reply_timeout(SHORT_REPLY))
+            .with_root_context(LocalStore::new(memory.clone()).with_reply_timer(timer))
             .with_root_context(probe.clone());
         dom.rebuild_in_place();
         settle(&mut dom);
@@ -3083,23 +3083,24 @@ mod tests {
         (dom, handle)
     }
 
-    /// Lets the reply timer fire, and the app notice.
-    fn wait_out_the_reply(dom: &mut VirtualDom) {
-        std::thread::sleep(SHORT_REPLY * 4);
+    /// The reply timer fires, and the app notices.
+    fn time_out_the_reply(dom: &mut VirtualDom, timer: &crate::storage::testing::ManualTimer) {
+        timer.fire();
         settle(dom);
     }
 
     #[test]
     fn a_write_with_no_reply_ends_unsaved_and_a_later_change_is_attempted() {
         let memory = Memory::new();
-        let (mut dom, handle) = list_over_with_short_replies(&memory);
+        let timer = crate::storage::testing::ManualTimer::leaked();
+        let (mut dom, handle) = list_over_with_timer(&memory, timer);
         // The write is never answered, as if its script was never dispatched.
         memory.writes.set_mode(WriteMode::Hold);
         record(&dom, handle, 1_000);
         settle(&mut dom);
         assert_eq!(status_of(&dom, handle), SaveStatus::Saving);
 
-        wait_out_the_reply(&mut dom);
+        time_out_the_reply(&mut dom, timer);
         assert_eq!(
             status_of(&dom, handle),
             SaveStatus::Unsaved(SaveFailure::Storage),
@@ -3121,12 +3122,13 @@ mod tests {
     #[test]
     fn a_retry_after_a_write_that_landed_but_was_never_answered_succeeds() {
         let memory = Memory::new();
-        let (mut dom, handle) = list_over_with_short_replies(&memory);
+        let timer = crate::storage::testing::ManualTimer::leaked();
+        let (mut dom, handle) = list_over_with_timer(&memory, timer);
         // The write takes effect and its reply is lost.
         memory.writes.set_mode(WriteMode::LoseReply);
         record(&dom, handle, 1_000);
         settle(&mut dom);
-        wait_out_the_reply(&mut dom);
+        time_out_the_reply(&mut dom, timer);
         assert_eq!(
             status_of(&dom, handle),
             SaveStatus::Unsaved(SaveFailure::Storage)

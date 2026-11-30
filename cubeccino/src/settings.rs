@@ -1269,10 +1269,10 @@ mod tests {
     #[test]
     fn a_settings_write_with_no_reply_ends_unsaved_and_a_later_change_is_attempted() {
         let memory = Memory::new();
-        let short = std::time::Duration::from_millis(30);
+        let timer = crate::storage::testing::ManualTimer::leaked();
         let probe = Probe::default();
         let mut dom = VirtualDom::new(SettingsHarness)
-            .with_root_context(LocalStore::new(memory.clone()).with_reply_timeout(short))
+            .with_root_context(LocalStore::new(memory.clone()).with_reply_timer(timer))
             .with_root_context(probe.clone());
         dom.rebuild_in_place();
         let (settings, save) = probe.0.get().expect("the harness stores its signals");
@@ -1282,7 +1282,7 @@ mod tests {
         dom.in_runtime(|| change_settings(settings, |s| s.precision = Precision::Thousandths));
         settle(&mut dom);
         assert_eq!(save_status(&dom, save), SaveStatus::Saving);
-        std::thread::sleep(short * 4);
+        timer.fire();
         settle(&mut dom);
         assert_eq!(
             save_status(&dom, save),

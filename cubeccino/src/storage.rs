@@ -12,6 +12,7 @@
 //! [`StorageBackend`] so the store's behaviour is tested against an in-memory
 //! backend.
 
+use std::fmt::Debug;
 use std::future::Future;
 use std::pin::{Pin, pin};
 use std::task::Poll;
@@ -619,22 +620,59 @@ fn encode<T: Serialize>(key: &str, value: &T) -> Result<String, SaveError> {
     })
 }
 
-/// Waits for `reply`, but no longer than `limit`, whichever comes first.
+/// Where the time of a reply timeout comes from.
 ///
-/// The timer is [`futures_timer::Delay`], which runs on Rust's side, so it
-/// fires whether or not the script behind `reply` was ever dispatched. If it
-/// fires first the answer is [`StorageError::NoReply`] and `reply` is dropped.
+/// The app's is a real timer; a test puts in one it fires itself, so no test
+/// waits on the clock.
+pub trait ReplyTimer: Debug {
+    /// A future that completes once `limit` has passed.
+    fn delay(&self, limit: Duration) -> Pin<Box<dyn Future<Output = ()>>>;
+}
+
+/// The app's timer: [`futures_timer::Delay`], a helper thread on desktop and
+/// the browser's timer on wasm32.
+#[derive(Debug)]
+struct RealTimer;
+
+impl ReplyTimer for RealTimer {
+    fn delay(&self, limit: Duration) -> Pin<Box<dyn Future<Output = ()>>> {
+        Box::pin(Delay::new(limit))
+    }
+}
+
+/// The one real timer every store uses unless a test says otherwise.
+static REAL_TIMER: RealTimer = RealTimer;
+
+/// Waits for `reply`, but no longer than `limit` by `timer`, whichever comes
+/// first.
+///
+/// The timer runs on Rust's side, so it fires whether or not the script behind
+/// `reply` was ever dispatched. If it fires first the answer is
+/// [`StorageError::NoReply`] and `reply` is dropped.
+///
+/// Dropping the reply does not cancel the script on the other side. On
+/// desktop, the renderer keeps a registered slot for the reply of a script it
+/// never answered, and for one it answers after the future is gone, until the
+/// renderer drops it; a timed-out call leaves one such slot behind. The number
+/// of them is bounded by the number of attempts, and attempts are made only
+/// when the user changes something or presses Retry, never by themselves.
+#[expect(
+    clippy::future_not_send,
+    reason = "Dioxus runs futures on a single-threaded executor and `document::eval`'s \
+              future is not `Send` on wasm32"
+)]
 async fn within<T>(
+    timer: &dyn ReplyTimer,
     limit: Duration,
     reply: impl Future<Output = Result<T, StorageError>>,
 ) -> Result<T, StorageError> {
     let mut reply = pin!(reply);
-    let mut delay = Delay::new(limit);
+    let mut delay = timer.delay(limit);
     std::future::poll_fn(move |context| {
         if let Poll::Ready(result) = reply.as_mut().poll(context) {
             return Poll::Ready(result);
         }
-        match Pin::new(&mut delay).poll(context) {
+        match delay.as_mut().poll(context) {
             Poll::Ready(()) => Poll::Ready(Err(StorageError::NoReply)),
             Poll::Pending => Poll::Pending,
         }
@@ -650,8 +688,8 @@ async fn within<T>(
 pub struct LocalStore<B: StorageBackend = EvalStorage> {
     /// Where the JSON text is actually kept.
     backend: B,
-    /// How long a reply is waited for.
-    reply_timeout: Duration,
+    /// What a reply is timed by.
+    timer: &'static dyn ReplyTimer,
 }
 
 impl<B: StorageBackend + Default> Default for LocalStore<B> {
@@ -665,16 +703,15 @@ impl<B: StorageBackend> LocalStore<B> {
     pub const fn new(backend: B) -> Self {
         Self {
             backend,
-            reply_timeout: STORAGE_REPLY_TIMEOUT,
+            timer: &REAL_TIMER,
         }
     }
 
-    /// The same store waiting `reply_timeout` for a reply, so a test need not
-    /// wait out [`STORAGE_REPLY_TIMEOUT`].
+    /// The same store timing replies by `timer`, which a test fires itself.
     #[cfg(test)]
     #[must_use]
-    pub const fn with_reply_timeout(mut self, reply_timeout: Duration) -> Self {
-        self.reply_timeout = reply_timeout;
+    pub const fn with_reply_timer(mut self, timer: &'static dyn ReplyTimer) -> Self {
+        self.timer = timer;
         self
     }
 
@@ -722,7 +759,7 @@ impl<B: StorageBackend> LocalStore<B> {
     )]
     pub async fn load_with_text<T: DeserializeOwned>(&self, name: &str) -> LoadedText<T> {
         let key = storage_key(name);
-        match within(self.reply_timeout, self.backend.get(&key)).await {
+        match within(self.timer, STORAGE_REPLY_TIMEOUT, self.backend.get(&key)).await {
             Ok(Some(raw)) => LoadedText {
                 outcome: decode(&key, &raw).map_or(LoadOutcome::Unreadable, LoadOutcome::Loaded),
                 text: Some(raw),
@@ -756,7 +793,12 @@ impl<B: StorageBackend> LocalStore<B> {
     pub async fn save<T: Serialize>(&self, name: &str, value: &T) -> Result<(), SaveError> {
         let key = storage_key(name);
         let json = encode(&key, value)?;
-        Ok(within(self.reply_timeout, self.backend.set(&key, json)).await?)
+        Ok(within(
+            self.timer,
+            STORAGE_REPLY_TIMEOUT,
+            self.backend.set(&key, json),
+        )
+        .await?)
     }
 
     /// Saves `value` under `name` only if the text stored there is still
@@ -780,7 +822,8 @@ impl<B: StorageBackend> LocalStore<B> {
         let key = storage_key(name);
         let json = encode(&key, value)?;
         let outcome = within(
-            self.reply_timeout,
+            self.timer,
+            STORAGE_REPLY_TIMEOUT,
             self.backend.compare_and_set(&key, expected, json.clone()),
         )
         .await?;
@@ -799,7 +842,75 @@ pub mod testing {
     use std::sync::{Arc, Mutex};
     use std::task::{Poll, Waker};
 
-    use super::{CompareAndSet, StorageError};
+    use std::pin::Pin;
+    use std::time::Duration;
+
+    use super::{CompareAndSet, ReplyTimer, StorageError};
+
+    /// What one delay of a [`ManualTimer`] is waiting for.
+    #[derive(Default)]
+    struct DelayState {
+        elapsed: bool,
+        waker: Option<Waker>,
+    }
+
+    /// A reply timer that a test fires itself: no delay it hands out ends until
+    /// [`ManualTimer::fire`], so a test never waits on the clock.
+    #[derive(Debug, Default)]
+    pub struct ManualTimer {
+        delays: Mutex<Vec<Arc<Mutex<DelayState>>>>,
+        limits: Mutex<Vec<Duration>>,
+    }
+
+    impl std::fmt::Debug for DelayState {
+        fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter
+                .debug_struct("DelayState")
+                .field("elapsed", &self.elapsed)
+                .finish_non_exhaustive()
+        }
+    }
+
+    impl ManualTimer {
+        /// A timer that lives for the rest of the process, as a store's timer
+        /// must. A test makes one for itself.
+        pub fn leaked() -> &'static Self {
+            Box::leak(Box::default())
+        }
+
+        /// Ends every delay handed out so far, and wakes whoever waits on it.
+        pub fn fire(&self) {
+            for delay in self.delays.lock().unwrap().iter() {
+                let mut delay = delay.lock().unwrap();
+                delay.elapsed = true;
+                if let Some(waker) = delay.waker.take() {
+                    waker.wake();
+                }
+            }
+        }
+
+        /// The limit of every delay asked for, in order.
+        pub fn limits(&self) -> Vec<Duration> {
+            self.limits.lock().unwrap().clone()
+        }
+    }
+
+    impl ReplyTimer for ManualTimer {
+        fn delay(&self, limit: Duration) -> Pin<Box<dyn Future<Output = ()>>> {
+            let state = Arc::new(Mutex::new(DelayState::default()));
+            self.delays.lock().unwrap().push(Arc::clone(&state));
+            self.limits.lock().unwrap().push(limit);
+            Box::pin(std::future::poll_fn(move |context| {
+                let mut state = state.lock().unwrap();
+                if state.elapsed {
+                    Poll::Ready(())
+                } else {
+                    state.waker = Some(context.waker().clone());
+                    Poll::Pending
+                }
+            }))
+        }
+    }
 
     /// The entries of an in-memory backend, by full key.
     pub type Entries = Arc<Mutex<HashMap<String, String>>>;
@@ -1039,9 +1150,8 @@ mod tests {
     use std::task::{Context, Poll, Waker};
 
     use std::collections::HashMap;
-    use std::sync::Arc;
 
-    use super::testing::{Entries, WriteMode, Writes};
+    use super::testing::{Entries, ManualTimer, WriteMode, Writes};
     use super::*;
     use crate::eval_reply::testing::assert_guarded;
     use crate::theme::{Accent, Flavor, ThemeSettings};
@@ -1759,68 +1869,66 @@ mod tests {
         }
     }
 
-    /// Runs `future` to completion on this thread, parking between polls: the
-    /// reply timer's thread wakes it.
-    fn block_on<F: Future>(future: F) -> F::Output {
-        struct Unpark(std::thread::Thread);
-        impl std::task::Wake for Unpark {
-            fn wake(self: Arc<Self>) {
-                self.0.unpark();
-            }
-        }
-        let waker = Waker::from(Arc::new(Unpark(std::thread::current())));
-        let mut context = Context::from_waker(&waker);
+    /// Polls `future`, which has no reply and so must be pending; fires `timer`;
+    /// and polls again, when the call must be over.
+    fn after_firing<F: Future>(timer: &ManualTimer, future: F) -> F::Output {
         let mut future = pin!(future);
-        loop {
-            if let Poll::Ready(output) = future.as_mut().poll(&mut context) {
-                return output;
-            }
-            std::thread::park();
+        let mut context = Context::from_waker(Waker::noop());
+        assert!(
+            future.as_mut().poll(&mut context).is_pending(),
+            "no reply and no timeout yet"
+        );
+        timer.fire();
+        match future.as_mut().poll(&mut context) {
+            Poll::Ready(output) => output,
+            Poll::Pending => panic!("the timeout did not end the call"),
         }
     }
 
-    const SHORT: Duration = Duration::from_millis(30);
-
     #[test]
     fn a_reply_that_never_arrives_ends_every_call_in_no_reply() {
-        let store = LocalStore::new(NeverReplies).with_reply_timeout(SHORT);
-        let started = std::time::Instant::now();
+        let timer = ManualTimer::leaked();
+        let store = LocalStore::new(NeverReplies).with_reply_timer(timer);
         assert_eq!(
-            block_on(store.save("theme", &sample_theme())),
+            after_firing(timer, store.save("theme", &sample_theme())),
             Err(SaveError::Storage(StorageError::NoReply))
         );
         assert_eq!(
-            block_on(store.compare_and_save("theme", None, &sample_theme())),
+            after_firing(
+                timer,
+                store.compare_and_save("theme", None, &sample_theme())
+            ),
             Err(SaveError::Storage(StorageError::NoReply))
         );
-        let loaded = block_on(store.load_with_text::<ThemeSettings>("theme"));
+        let loaded = after_firing(timer, store.load_with_text::<ThemeSettings>("theme"));
         assert_eq!(loaded.outcome, LoadOutcome::Unreadable);
-        assert!(
-            started.elapsed() < Duration::from_secs(5),
-            "three calls of {SHORT:?} each, not ten seconds"
+        assert_eq!(
+            timer.limits(),
+            [STORAGE_REPLY_TIMEOUT; 3],
+            "each call is bounded by the same limit"
         );
     }
 
     #[test]
     fn a_held_write_times_out_and_a_prompt_reply_is_not_cut_short() {
-        let store = LocalStore::new(MemoryStorage::new(Failure::Never)).with_reply_timeout(SHORT);
+        let timer = ManualTimer::leaked();
+        let store = LocalStore::new(MemoryStorage::new(Failure::Never)).with_reply_timer(timer);
         store.backend.writes.set_mode(WriteMode::Hold);
         assert_eq!(
-            block_on(store.save("theme", &sample_theme())),
+            after_firing(timer, store.save("theme", &sample_theme())),
             Err(SaveError::Storage(StorageError::NoReply))
         );
         assert_eq!(store.backend.stored(THEME_KEY), None);
 
+        // A reply that comes at once beats a timer that is never fired.
         store.backend.writes.set_mode(WriteMode::Succeed);
-        assert_eq!(block_on(store.save("theme", &sample_theme())), Ok(()));
+        assert_eq!(ready(store.save("theme", &sample_theme())), Ok(()));
         assert!(store.backend.stored(THEME_KEY).is_some());
     }
 
     #[test]
-    fn the_reply_timeout_is_ten_seconds_by_default_and_a_no_reply_reads_as_a_storage_failure() {
+    fn the_reply_timeout_is_ten_seconds_and_a_no_reply_reads_as_a_storage_failure() {
         assert_eq!(STORAGE_REPLY_TIMEOUT, Duration::from_secs(10));
-        let store = LocalStore::new(MemoryStorage::new(Failure::Never));
-        assert_eq!(store.reply_timeout, STORAGE_REPLY_TIMEOUT);
         assert_eq!(
             SaveFailure::from(&SaveError::Storage(StorageError::NoReply)),
             SaveFailure::Storage,
