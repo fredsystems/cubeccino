@@ -13,7 +13,7 @@ use cubeccino_stats::{AverageResult, Window, rolling_averages};
 use dioxus::prelude::*;
 
 use super::detail::{DetailState, OpenSolve, SolveDetail};
-use super::{SolveLogHandle, SolveLogPhase, recorded_results};
+use super::{HighlightedSolves, SolveLogHandle, SolveLogPhase, recorded_results};
 use crate::layout::FOCUS_RING;
 use crate::scramble::ActivePuzzle;
 use crate::timer::display::DISPLAY_PRECISION;
@@ -24,7 +24,7 @@ const LONG_WINDOW: Window = Window::AverageOf(12);
 
 /// The keyboard focus ring for a row, drawn inside it: the list scrolls, which
 /// would clip the shared ring's outside offset.
-const ROW_FOCUS_RING: &str =
+pub(super) const ROW_FOCUS_RING: &str =
     "focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-accent";
 
 /// A mark beside a time that its penalty explains.
@@ -84,6 +84,18 @@ pub fn list_rows(solves: &[&Solve], precision: Precision) -> Vec<ListRow> {
     rows
 }
 
+/// The classes that give a row its left bar: a visible bar in the text colour
+/// when the row is highlighted, and one in the page colour, so the row does
+/// not shift, when it is not. The bar is a shape, so a highlight is not
+/// conveyed by colour alone; screen readers get "highlighted" as text.
+fn row_marker(highlighted: HighlightedSolves, id: SolveId) -> &'static str {
+    if highlighted.contains(id) {
+        "border-text"
+    } else {
+        "border-mantle"
+    }
+}
+
 /// An average's text, or a dash with a screen-reader label when there is none.
 fn average_cell(label: &str, value: Option<&str>) -> Element {
     rsx! {
@@ -141,6 +153,7 @@ fn UndoToast() -> Element {
 pub fn SolveList() -> Element {
     let solves = use_context::<SolveLogHandle>();
     let active = use_context::<ActivePuzzle>();
+    let highlighted = use_context::<HighlightedSolves>();
     let rows = use_memo(move || {
         let puzzle = active.get();
         solves.with_log(|log| list_rows(&log.solves_for(puzzle), DISPLAY_PRECISION))
@@ -179,7 +192,7 @@ pub fn SolveList() -> Element {
                         button {
                             r#type: "button",
                             aria_haspopup: "dialog",
-                            class: "grid w-full grid-cols-[2.5rem_1fr_4.5rem_4.5rem] items-baseline gap-2 rounded px-2 py-1 text-left hover:bg-base {ROW_FOCUS_RING}",
+                            class: "grid w-full grid-cols-[2.5rem_1fr_4.5rem_4.5rem] items-baseline gap-2 rounded border-l-4 {row_marker(highlighted, row.id)} px-2 py-1 text-left hover:bg-base {ROW_FOCUS_RING}",
                             onmounted: {
                                 let id = row.id;
                                 move |event| detail.register_row(id, event.data())
@@ -188,6 +201,9 @@ pub fn SolveList() -> Element {
                                 let open = OpenSolve { id: row.id, number: row.number };
                                 move |_| detail.open(open)
                             },
+                            if highlighted.contains(row.id) {
+                                span { class: "sr-only", "highlighted" }
+                            }
                             span { class: "font-mono tabular-nums text-subtext1", "{row.number}" }
                             span { class: "font-mono tabular-nums text-text",
                                 "{row.time}"

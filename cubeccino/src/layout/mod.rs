@@ -88,7 +88,7 @@ mod tests {
     use crate::timer::display::TimerTone;
 
     /// The sources scanned for colours that bypass the catppuccin tokens.
-    const SCANNED_SOURCES: [(&str, &str); 15] = [
+    const SCANNED_SOURCES: [(&str, &str); 16] = [
         ("layout/header.rs", include_str!("header.rs")),
         ("layout/sidebar.rs", include_str!("sidebar.rs")),
         ("layout/mod.rs", include_str!("mod.rs")),
@@ -109,6 +109,10 @@ mod tests {
         ("solves/mod.rs", include_str!("../solves/mod.rs")),
         ("solves/store.rs", include_str!("../solves/store.rs")),
         ("solves/list.rs", include_str!("../solves/list.rs")),
+        (
+            "solves/stats_panel.rs",
+            include_str!("../solves/stats_panel.rs"),
+        ),
         ("solves/detail.rs", include_str!("../solves/detail.rs")),
     ];
 
@@ -162,7 +166,7 @@ mod tests {
         ("new scramble button hover", "text", "crust"),
         ("solve badge and toast", "text", "surface0"),
         ("app name", "text", "mantle"),
-        ("disabled puzzle select", "subtext1", "mantle"),
+        ("puzzle select", "text", "mantle"),
         ("theme button", "text", "base"),
         ("theme button hover", "text", "crust"),
         ("theme panel group labels", "text", "surface0"),

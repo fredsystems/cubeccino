@@ -1840,6 +1840,33 @@ scramble and stats).
 Deliverable: the panel matches a hand-checked session in a manual test
 recorded in the PR.
 
+**Done (2026-11-29).**
+
+- `panel_model` runs `summarize` over recorded singles (5.C1). It shows the
+  count, "mean (n/m)" (the community session mean), the best single, and
+  current and best for mo3/ao5/ao12/ao50/ao100.
+- Highlighting: each statistic with solves behind it is an `aria-pressed`
+  toggle that highlights exactly those solves. The list marks them with a
+  left bar and sr-only text. The highlight clears on a puzzle switch or any
+  log change.
+- The header's selector lists every puzzle and writes `ActivePuzzle`. The
+  scramble, list and statistics follow, and a solve recorded after a switch
+  joins the new puzzle's session.
+- A 12-solve fixture (one `+2`, one DNF, values that truncate) is checked by
+  hand in the test. The task lead re-computed it: mean (11/12) `11.91`, best
+  ao5 `11.04` (solves 6–10), ao12 `12.11` in `Hundredths` and `12.115` in
+  `Thousandths`.
+- Deviations: `solves/mod.rs` (highlight context), `list.rs` (row marker),
+  `sidebar.rs` (the panel replaces the placeholder), and `layout/mod.rs`
+  (scan and contrast pairs).
+- Manual checks for the maintainer:
+  - Enter the 12 times of the `stats_panel` test fixture (three need a
+    penalty set in the dialog), then compare the panel with the values
+    above.
+  - Clicking a statistic highlights its solves, and clicking it again clears
+    the highlight.
+  - Switching the puzzle changes the scramble, the list and the statistics.
+
 #### 7.6 — Settings: inspection and hold threshold
 
 Scope: `cubeccino/src/settings.rs`, `cubeccino/src/layout/header.rs`,

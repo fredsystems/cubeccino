@@ -8,13 +8,15 @@
 //! [`store::SolveLog`] is the plain data and its mutations.
 //! [`use_solve_log`] keeps one in a signal, loads it from local storage at
 //! start and saves it after every change; [`SolveLogHandle`] is how components
-//! edit it. [`list::SolveList`] and [`detail::SolveDetail`] show it.
+//! edit it. [`list::SolveList`] and [`detail::SolveDetail`] show it, and
+//! [`stats_panel::StatsPanel`] summarises it.
 //!
 //! Saving never overwrites stored solves the app could not read: see
 //! [`SolveLogPhase`].
 
 pub mod detail;
 pub mod list;
+pub mod stats_panel;
 pub mod store;
 
 use cubeccino_core::{
@@ -22,10 +24,13 @@ use cubeccino_core::{
 };
 use dioxus::logger::tracing::warn;
 use dioxus::prelude::{
-    ReadableExt, Signal, WritableExt, spawn, use_context, use_effect, use_hook, use_signal,
+    ReadableExt, Signal, WritableExt, spawn, use_context, use_context_provider, use_effect,
+    use_hook, use_signal,
 };
+use stats_panel::{Highlight, StatKey};
 use store::{DeletedSolve, SolveLog, SolveLogError};
 
+use crate::scramble::ActivePuzzle;
 use crate::storage::{LoadOutcome, LocalStore, StorageBackend};
 use crate::timer::controller::{FinishedSolve, SolveContext, build_solve};
 
@@ -217,6 +222,72 @@ impl SolveLogHandle {
     }
 }
 
+/// The statistic whose solves the list highlights, shared through context.
+///
+/// A highlight is a set of solves picked out by position in the active
+/// puzzle's list, so it is dropped when the puzzle or the log changes: see
+/// [`use_highlighted_solves`].
+#[derive(Clone, Copy)]
+pub struct HighlightedSolves(Signal<Option<Highlight>>);
+
+impl HighlightedSolves {
+    /// Whether the list highlights the solve `id`. Subscribes the caller.
+    #[must_use]
+    pub fn contains(self, id: SolveId) -> bool {
+        self.0
+            .read()
+            .as_ref()
+            .is_some_and(|highlight| highlight.solves.contains(&id))
+    }
+
+    /// Whether `key` is the highlighted statistic. Subscribes the caller.
+    #[must_use]
+    pub fn is_pressed(self, key: StatKey) -> bool {
+        self.0
+            .read()
+            .as_ref()
+            .is_some_and(|highlight| highlight.key == key)
+    }
+
+    /// Highlights a statistic's solves, or clears the highlight if that
+    /// statistic is already the highlighted one.
+    pub fn toggle(self, highlight: Highlight) {
+        let mut state = self.0;
+        let pressed = state
+            .peek()
+            .as_ref()
+            .is_some_and(|current| current.key == highlight.key);
+        state.set(if pressed { None } else { Some(highlight) });
+    }
+
+    /// Clears the highlight.
+    pub fn clear(self) {
+        let mut state = self.0;
+        if state.peek().is_some() {
+            state.set(None);
+        }
+    }
+}
+
+/// Creates the [`HighlightedSolves`], provides it through context, and clears
+/// it whenever the active puzzle or the solve log changes.
+///
+/// Reads the [`SolveLogHandle`] and the [`ActivePuzzle`] from context, so it
+/// is called below the component that provides them. The clearing is an
+/// effect because it writes.
+pub fn use_highlighted_solves() -> HighlightedSolves {
+    let solves = use_context::<SolveLogHandle>();
+    let active = use_context::<ActivePuzzle>();
+    let highlighted = use_context_provider(|| HighlightedSolves(Signal::new(None)));
+    // Both reads subscribe the effect; neither value is needed.
+    use_effect(move || {
+        let _puzzle = active.get();
+        solves.with_log(|_| ());
+        highlighted.clear();
+    });
+    highlighted
+}
+
 /// Creates the solve log, loads it from the [`LocalStore`] over backend `B`
 /// in context, and saves it after every change once it is ready.
 ///
@@ -261,8 +332,9 @@ pub fn use_solve_log<B: StorageBackend + Clone + 'static>() -> SolveLogHandle {
 
 #[cfg(test)]
 mod tests {
-    use std::cell::Cell;
+    use std::cell::{Cell, RefCell};
     use std::collections::{HashMap, HashSet};
+    use std::fmt::Write;
     use std::future::Future;
     use std::rc::Rc;
     use std::sync::{Arc, Mutex};
@@ -767,6 +839,7 @@ mod tests {
         use_context_provider(|| handle);
         let puzzle = use_signal(|| Puzzle::Cube3x3);
         use_context_provider(|| crate::scramble::ActivePuzzle(puzzle));
+        use_highlighted_solves();
         use_context::<Probe>().0.set(Some(handle));
         rsx! { list::SolveList {} }
     }
@@ -891,6 +964,7 @@ mod tests {
         use_context_provider(|| handle);
         let puzzle = use_signal(|| Puzzle::Cube3x3);
         use_context_provider(|| crate::scramble::ActivePuzzle(puzzle));
+        use_highlighted_solves();
         let state = use_context_provider(detail::DetailState::new);
         use_context::<PruneProbe>()
             .0
@@ -977,5 +1051,247 @@ mod tests {
         dom.in_runtime(|| handle.delete(ids[0]));
         settle(&mut dom);
         assert_eq!(state.remembered_rows(), HashSet::from([ids[1]]));
+    }
+
+    // ---- the statistics panel, the highlight and puzzle switching ----
+
+    /// Everything the statistics harness hands to the test.
+    struct StatsSignals {
+        handle: SolveLogHandle,
+        puzzle: Signal<Puzzle>,
+        highlight: HighlightedSolves,
+        scramble: crate::scramble::ScrambleHandle,
+    }
+
+    #[derive(Clone, Default)]
+    struct StatsProbe(Rc<RefCell<Option<StatsSignals>>>);
+
+    /// The list and the panel, as the sidebar composes them, over a log, an
+    /// active puzzle and the scramble hook.
+    #[component]
+    fn StatsHarness() -> Element {
+        let handle = use_solve_log::<Memory>();
+        use_context_provider(|| handle);
+        let puzzle = use_signal(|| Puzzle::Cube3x3);
+        use_context_provider(|| crate::scramble::ActivePuzzle(puzzle));
+        let scramble = crate::scramble::use_scramble(puzzle);
+        let highlight = use_highlighted_solves();
+        *use_context::<StatsProbe>().0.borrow_mut() = Some(StatsSignals {
+            handle,
+            puzzle,
+            highlight,
+            scramble,
+        });
+        rsx! {
+            list::SolveList {}
+            stats_panel::StatsPanel {}
+        }
+    }
+
+    fn stats_session(times: &[u32]) -> (VirtualDom, StatsProbe) {
+        let probe = StatsProbe::default();
+        let mut dom = VirtualDom::new(StatsHarness)
+            .with_root_context(LocalStore::new(Memory::new()))
+            .with_root_context(probe.clone());
+        dom.rebuild_in_place();
+        settle(&mut dom);
+        let handle = probe.0.borrow().as_ref().unwrap().handle;
+        for &millis in times {
+            record(&dom, handle, millis);
+        }
+        settle(&mut dom);
+        (dom, probe)
+    }
+
+    /// Everything drawn while the app settles after a change.
+    fn settled_output(dom: &mut VirtualDom) -> String {
+        let mut drawn = String::new();
+        for _ in 0..8 {
+            write!(drawn, "{:?}", dom.render_immediate_to_vec())
+                .expect("writing to a String cannot fail");
+        }
+        drawn
+    }
+
+    fn row_highlight(
+        dom: &VirtualDom,
+        handle: SolveLogHandle,
+        label: &str,
+    ) -> stats_panel::Highlight {
+        let model = dom.in_runtime(|| {
+            handle.with_log(|log| {
+                stats_panel::panel_model(
+                    &log.solves_for(Puzzle::Cube3x3),
+                    crate::timer::display::DISPLAY_PRECISION,
+                )
+            })
+        });
+        model
+            .rows
+            .into_iter()
+            .find(|row| row.label == label)
+            .and_then(|row| row.highlight)
+            .unwrap_or_else(|| panic!("{label} has no highlight"))
+    }
+
+    const MARKED: &str = "border-l-4 border-text";
+
+    #[test]
+    fn pressing_a_statistic_highlights_exactly_its_rows_in_the_list() {
+        let (mut dom, probe) = stats_session(&[9_000, 8_000, 7_000, 10_000, 11_000, 9_500, 8_500]);
+        let (handle, highlight) = {
+            let signals = probe.0.borrow();
+            let signals = signals.as_ref().unwrap();
+            (signals.handle, signals.highlight)
+        };
+        let best_single = row_highlight(&dom, handle, "best single");
+        assert_eq!(best_single.solves.len(), 1);
+        let ao5 = row_highlight(&dom, handle, "ao5 current");
+        assert_eq!(ao5.solves.len(), 5);
+
+        dom.in_runtime(|| highlight.toggle(best_single.clone()));
+        let drawn = settled_output(&mut dom);
+        assert_eq!(drawn.matches(MARKED).count(), 1, "{drawn}");
+        assert!(
+            drawn.contains("aria-pressed"),
+            "the panel button reports it is pressed"
+        );
+
+        // Another statistic replaces it: the five rows of the ao5 are marked.
+        dom.in_runtime(|| highlight.toggle(ao5.clone()));
+        let drawn = settled_output(&mut dom);
+        for id in &ao5.solves {
+            assert!(dom.in_runtime(|| highlight.contains(*id)));
+        }
+        assert!(drawn.matches(MARKED).count() >= 1, "{drawn}");
+        let marked_now: usize = dom.in_runtime(|| {
+            handle.with_log(|log| {
+                log.solves_for(Puzzle::Cube3x3)
+                    .iter()
+                    .filter(|solve| highlight.contains(solve.id))
+                    .count()
+            })
+        });
+        assert_eq!(marked_now, 5, "exactly the ao5's solves are highlighted");
+    }
+
+    #[test]
+    fn pressing_the_highlighted_statistic_again_clears_the_highlight() {
+        let (mut dom, probe) = stats_session(&[9_000, 8_000, 7_000, 10_000, 11_000]);
+        let (handle, highlight) = {
+            let signals = probe.0.borrow();
+            let signals = signals.as_ref().unwrap();
+            (signals.handle, signals.highlight)
+        };
+        let ao5 = row_highlight(&dom, handle, "ao5 current");
+
+        dom.in_runtime(|| highlight.toggle(ao5.clone()));
+        let marked = settled_output(&mut dom);
+        assert_eq!(marked.matches(MARKED).count(), 5, "{marked}");
+
+        dom.in_runtime(|| highlight.toggle(ao5.clone()));
+        let cleared = settled_output(&mut dom);
+        assert!(
+            !cleared.contains(MARKED),
+            "no row stays marked after pressing it again: {cleared}"
+        );
+        for id in &ao5.solves {
+            assert!(!dom.in_runtime(|| highlight.contains(*id)));
+        }
+        assert!(!dom.in_runtime(|| highlight.is_pressed(ao5.key)));
+    }
+
+    #[test]
+    fn recording_a_solve_clears_the_highlight() {
+        let (mut dom, probe) = stats_session(&[9_000, 8_000, 7_000, 10_000, 11_000]);
+        let (handle, highlight) = {
+            let signals = probe.0.borrow();
+            let signals = signals.as_ref().unwrap();
+            (signals.handle, signals.highlight)
+        };
+        let ao5 = row_highlight(&dom, handle, "ao5 current");
+        dom.in_runtime(|| highlight.toggle(ao5.clone()));
+        settle(&mut dom);
+        assert!(dom.in_runtime(|| highlight.is_pressed(ao5.key)));
+
+        record(&dom, handle, 6_000);
+        settle(&mut dom);
+        assert!(!dom.in_runtime(|| highlight.is_pressed(ao5.key)));
+    }
+
+    #[test]
+    fn switching_the_puzzle_clears_the_highlight_and_shows_the_other_puzzles_statistics() {
+        let (mut dom, probe) = stats_session(&[9_000, 8_000, 7_000, 10_000, 11_000]);
+        let (handle, highlight, mut puzzle) = {
+            let signals = probe.0.borrow();
+            let signals = signals.as_ref().unwrap();
+            (signals.handle, signals.highlight, signals.puzzle)
+        };
+        for millis in [3_000, 4_000, 5_000] {
+            dom.in_runtime(|| {
+                handle.record_finished(
+                    finished(millis, Penalty::None),
+                    Puzzle::Cube2x2,
+                    scramble(),
+                );
+            });
+        }
+        settle(&mut dom);
+        let best = row_highlight(&dom, handle, "ao5 current");
+        dom.in_runtime(|| highlight.toggle(best.clone()));
+        settle(&mut dom);
+        assert!(dom.in_runtime(|| highlight.is_pressed(best.key)));
+
+        dom.in_runtime(|| puzzle.set(Puzzle::Cube2x2));
+        let drawn = settled_output(&mut dom);
+        assert!(!dom.in_runtime(|| highlight.is_pressed(best.key)));
+        for id in &best.solves {
+            assert!(!dom.in_runtime(|| highlight.contains(*id)));
+        }
+        assert!(
+            drawn.contains("mean (3/3)"),
+            "the 2x2 session has three solves: {drawn}"
+        );
+    }
+
+    #[test]
+    fn recording_after_a_puzzle_switch_uses_the_new_puzzles_session() {
+        let (mut dom, probe) = stats_session(&[9_000]);
+        let (handle, mut puzzle, scramble_handle) = {
+            let signals = probe.0.borrow();
+            let signals = signals.as_ref().unwrap();
+            (signals.handle, signals.puzzle, signals.scramble)
+        };
+        dom.in_runtime(|| puzzle.set(Puzzle::Cube2x2));
+        settle(&mut dom);
+
+        // What the app does when a solve finishes.
+        dom.in_runtime(|| {
+            let solved = scramble_handle
+                .current()
+                .expect("a scramble is drawn for the new puzzle");
+            assert_eq!(solved.puzzle(), Puzzle::Cube2x2);
+            handle.record_finished(
+                finished(4_000, Penalty::None),
+                solved.puzzle(),
+                solved.text().clone(),
+            );
+        });
+        settle(&mut dom);
+
+        let (three, two, sessions) = dom.in_runtime(|| {
+            handle.with_log(|log| {
+                (
+                    log.solves_for(Puzzle::Cube3x3).len(),
+                    log.solves_for(Puzzle::Cube2x2).len(),
+                    log.solves_for(Puzzle::Cube2x2)
+                        .iter()
+                        .map(|solve| solve.session_id)
+                        .collect::<HashSet<_>>()
+                        .len(),
+                )
+            })
+        });
+        assert_eq!((three, two, sessions), (1, 1, 1));
     }
 }

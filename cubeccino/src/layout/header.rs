@@ -7,10 +7,12 @@
 
 use std::rc::Rc;
 
+use cubeccino_core::Puzzle;
 use dioxus::logger::tracing::warn;
 use dioxus::prelude::*;
 
 use super::FOCUS_RING;
+use crate::scramble::ActivePuzzle;
 use crate::theme::{Accent, Flavor, ThemeSettings};
 
 /// The id of the theme menu's panel, referenced by the toggle button's
@@ -116,18 +118,49 @@ const fn accent_swatch_class(accent: Accent) -> &'static str {
     }
 }
 
+/// The puzzle for a `select` option value, which is the puzzle's WCA event
+/// id.
+fn puzzle_from_option(value: &str) -> Option<Puzzle> {
+    value.parse().ok()
+}
+
+/// Makes the puzzle named by the option `value` the active one.
+///
+/// A value that names no puzzle is logged and the active puzzle is kept: the
+/// options are generated from [`Puzzle::ALL`], so this only guards against a
+/// malformed event.
+fn switch_puzzle(active: ActivePuzzle, value: &str) {
+    if let Some(puzzle) = puzzle_from_option(value) {
+        let mut signal = active.0;
+        signal.set(puzzle);
+    } else {
+        warn!("ignoring an unknown puzzle option {value:?}");
+    }
+}
+
 /// The page header.
+///
+/// It reads the [`ActivePuzzle`] that the app provides; choosing a puzzle in
+/// the selector writes it, and the scramble, the solve list and the
+/// statistics follow it.
 #[component]
 pub fn Header() -> Element {
+    let active = use_context::<ActivePuzzle>();
     rsx! {
         header { class: "flex items-center gap-4 border-b border-surface0 bg-mantle px-4 py-2",
             h1 { class: "border-b-2 border-accent text-lg font-semibold text-text", "Cubeccino" }
-            // Only 3x3x3 exists until puzzle switching is built.
             select {
                 aria_label: "Puzzle",
-                disabled: true,
-                class: "rounded border border-overlay0 bg-mantle px-2 py-1 text-subtext1 disabled:cursor-not-allowed {FOCUS_RING}",
-                option { value: "3x3x3", "3x3x3" }
+                class: "rounded border border-overlay0 bg-mantle px-2 py-1 text-text {FOCUS_RING}",
+                onchange: move |event| switch_puzzle(active, &event.value()),
+                for puzzle in Puzzle::ALL {
+                    option {
+                        key: "{puzzle.wca_event_id()}",
+                        value: puzzle.wca_event_id(),
+                        selected: puzzle == active.get(),
+                        "{puzzle.display_name()}"
+                    }
+                }
             }
             ThemeMenu {}
         }
@@ -313,5 +346,85 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn every_puzzles_option_value_maps_back_to_it() {
+        for puzzle in Puzzle::ALL {
+            assert_eq!(puzzle_from_option(puzzle.wca_event_id()), Some(puzzle));
+        }
+    }
+
+    #[test]
+    fn option_values_that_name_no_puzzle_map_to_none() {
+        for value in ["", "3x3x3", "3x3", "333 ", "000", "Cube3x3", "888"] {
+            assert_eq!(puzzle_from_option(value), None, "{value:?}");
+        }
+    }
+
+    /// The puzzle signal and the active-puzzle context built from it.
+    #[derive(Clone, Default)]
+    struct PuzzleProbe(std::rc::Rc<std::cell::Cell<Option<Signal<Puzzle>>>>);
+
+    #[component]
+    fn SelectorHarness() -> Element {
+        let puzzle = use_signal(|| Puzzle::Cube3x3);
+        use_context_provider(|| ActivePuzzle(puzzle));
+        use_context_provider(|| Signal::new(ThemeSettings::default()));
+        use_context::<PuzzleProbe>().0.set(Some(puzzle));
+        rsx! { Header {} }
+    }
+
+    #[test]
+    fn a_change_writes_the_chosen_puzzle_to_the_active_puzzle() {
+        let probe = PuzzleProbe::default();
+        let mut dom = VirtualDom::new(SelectorHarness).with_root_context(probe.clone());
+        dom.rebuild_in_place();
+        let puzzle = probe.0.get().unwrap();
+        let active = ActivePuzzle(puzzle);
+
+        for chosen in Puzzle::ALL {
+            dom.in_runtime(|| switch_puzzle(active, chosen.wca_event_id()));
+            assert_eq!(dom.in_runtime(|| active.get()), chosen);
+        }
+    }
+
+    #[test]
+    fn an_unknown_value_keeps_the_active_puzzle() {
+        let probe = PuzzleProbe::default();
+        let mut dom = VirtualDom::new(SelectorHarness).with_root_context(probe.clone());
+        dom.rebuild_in_place();
+        let active = ActivePuzzle(probe.0.get().unwrap());
+
+        dom.in_runtime(|| switch_puzzle(active, "222"));
+        dom.in_runtime(|| switch_puzzle(active, "nonsense"));
+        assert_eq!(dom.in_runtime(|| active.get()), Puzzle::Cube2x2);
+    }
+
+    #[test]
+    fn the_selector_lists_every_puzzle_by_event_id_and_selects_the_active_one() {
+        let probe = PuzzleProbe::default();
+        let mut dom = VirtualDom::new(SelectorHarness).with_root_context(probe);
+        let drawn = format!("{:?}", dom.rebuild_to_vec());
+        for puzzle in Puzzle::ALL {
+            let value = format!("Text(\"{}\")", puzzle.wca_event_id());
+            assert!(drawn.contains(&value), "no option {value} in {drawn}");
+        }
+        assert_eq!(
+            drawn.matches("name: \"selected\"").count(),
+            Puzzle::ALL.len(),
+            "every option sets its selected state"
+        );
+        assert!(!drawn.contains("disabled"), "the selector is enabled");
+    }
+
+    #[test]
+    fn the_selector_no_longer_claims_only_one_puzzle_exists() {
+        let production = include_str!("header.rs")
+            .split("#[cfg(test)]\nmod tests")
+            .next()
+            .unwrap();
+        assert!(!production.contains("disabled: true"));
+        assert!(!production.contains("3x3x3"));
     }
 }
