@@ -27,6 +27,7 @@
 )]
 
 mod app;
+mod eval_reply;
 mod focus;
 mod layout;
 mod scramble;

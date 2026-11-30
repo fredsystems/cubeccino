@@ -976,6 +976,7 @@ mod tests {
             source: cubeccino_core::TimingSource::Keyboard,
             at: cubeccino_timer::MonotonicMillis::new(t),
             wall_clock: cubeccino_core::UtcMillis::from_millis(0),
+            modifiers: crate::timer::input::PressModifiers::None,
         }
     }
 

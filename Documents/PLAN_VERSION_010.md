@@ -2217,10 +2217,10 @@ format times itself.
   - F6: checks of static attributes and `key`s that remain source
     assertions could move to rendered HTML (for example through
     `dioxus-ssr`).
-  - P7 (PR fix review): the modifier filter also blocks a Space press that
-    should stop a running solve. The shim cannot know the timer's state, so
-    the fix forwards modified presses with a flag and lets the controller
-    decide.
+  - P7 (PR fix review): the modifier filter also blocked a Space press that
+    should stop a running solve. **Fixed in 7.C11**: the shim forwards
+    modified presses flagged, and the controller feeds them to the timer
+    only while it is running. Only the behavioural JS test is left here.
 - Scheduling: Task 12 (StackMat app integration), which adds the third input
   adapter and reworks the adapter layer next to this shim.
 
@@ -2242,8 +2242,13 @@ format times itself.
   "Solves were changed in another tab; reload to continue", so nothing is
   overwritten silently. Merging stays with Task 16.
 - Made safe in Task 7 (7.C10):
-  - Saves are a compare-and-write against the exact stored text, so a tab
-    whose baseline is stale goes read-only instead of overwriting.
+  - Saves are a compare-and-write against the exact stored text. A tab
+    whose baseline is stale goes read-only when its `storage` event arrives,
+    instead of overwriting. The check does not serialise writes across
+    tabs: two tabs can both pass it before either write reaches the other,
+    and the later write then replaces the earlier tab's solves in storage.
+    Those solves survive only in the earlier tab's memory, which goes
+    read-only when the event arrives.
   - A `storage` event during the first read forces a re-read before saves
     are enabled.
   - What remains for Task 16 is real merging: today the second tab stops
@@ -2259,6 +2264,66 @@ format times itself.
 - Verification: a headless test restores the stored puzzle.
 - Scheduling: Task 8 (8.1, the cube store persists "selected cube per
   puzzle").
+
+##### 7.C11 — Second PR review round
+
+- Surface point: CodeRabbit's re-review of PR #8 (12 comments, each
+  verified against the code).
+- Storage and input (first commit):
+  - 4734862293: on desktop, a throwing eval script left its query
+    registered forever (`dioxus-desktop` 0.7.10 `query.rs` closes only on
+    success). Every script that can throw (the three storage scripts, copy
+    scramble) is wrapped by `eval_reply::guarded`. A refusal comes back as
+    a reply and maps to `StorageError::Refused { kind }`, and every
+    `EvalStorage` method checks its reply.
+  - 4734862288 and 4734862298: after a refused write, the worker re-checks
+    what is pending. If the user has reverted to what storage holds, the
+    status is `Saved`.
+  - 4734862259: after a refused write, a newer, distinct snapshot that was
+    coalesced behind it gets one attempt. The failed snapshot itself is
+    never retried by itself. This applies to theme, settings and the solve
+    log.
+  - 4734862274: Space belongs to the page when a control has keyboard focus
+    (`:focus-visible`), so Space activates Retry or Undo. A button focused
+    by a mouse click keeps Space for the timer. A release already owed is
+    still forwarded.
+  - 4734862301: a modified Space press is forwarded flagged, without
+    `preventDefault`. The controller feeds it to the timer only while it is
+    running, so it stops a solve and never starts one.
+  - 4734862283: no cheap detection exists. A tab's re-read sees its own
+    process's cache, and both tabs in the race already receive a `storage`
+    event that makes them read-only. The window is now documented
+    precisely in the code and in 7.C8, which keeps it for Task 16. A test
+    shows both tabs stop saving and the earlier one keeps its solves.
+  - 4734862306: the 7.C8 text now states the cross-tab limit.
+- 7.1 manual checks, revised:
+  - Space in a text field, or with a dialog open, does nothing.
+  - Tab to a button such as Retry saving or Undo and press Space: the
+    button activates and the timer does not start.
+  - Click "New scramble" or a menu toggle with the mouse, then press Space:
+    the timer starts as usual.
+  - A Space press with Shift, Ctrl, Alt or Meta stops a running solve, and
+    does nothing at rest.
+- Scope of fix: `cubeccino/src/`, `cubeccino/assets/timer_input.js`.
+- Verification: each fix has a test shown to fail without it; `cargo xtask
+  ci`.
+- Scheduling: Task 7, before merge.
+
+##### 7.C12 — A deleted first solve leaves an empty session counted as unsaved
+
+- Surface point: review of 7.C10 (P4). If the very first solve on an empty
+  store fails to save and is then deleted, the log still holds the default
+  session that solve created. The log therefore differs from the (empty)
+  baseline, and the "not saved" notice stays until a retry succeeds.
+- Impact: a misleading notice in a rare sequence. No data is at risk.
+- Scope of fix: `cubeccino/src/solves/store.rs` (and the save decision in
+  `cubeccino/src/solves/mod.rs`).
+- Approach: prune a default session that has no solves and was never
+  stored, or do not count an empty session as unsaved data.
+- Verification: a headless test with an empty store: a failed write, then a
+  delete, clears the notice.
+- Scheduling: Task 8 (8.1), whose cube store also reworks what the local
+  log persists.
 
 ---
 

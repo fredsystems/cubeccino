@@ -1104,6 +1104,7 @@ mod tests {
             source: TimingSource::Keyboard,
             at: MonotonicMillis::new(t),
             wall_clock: UtcMillis::from_millis(0),
+            modifiers: crate::timer::input::PressModifiers::None,
         };
         dom.in_runtime(|| {
             let _ = timer.handle_input(input(TimerInput::Press, 1_000));
@@ -1123,6 +1124,7 @@ mod tests {
                 source: cubeccino_core::TimingSource::Keyboard,
                 at: cubeccino_timer::MonotonicMillis::new(2_000),
                 wall_clock: cubeccino_core::UtcMillis::from_millis(0),
+                modifiers: crate::timer::input::PressModifiers::None,
             });
         });
 
@@ -1149,5 +1151,89 @@ mod tests {
         settle(&mut dom);
         // 300 ms is no longer a long enough hold: nothing starts.
         assert_eq!(press_and_release(&dom, timer, 300), TimerPhase::Idle);
+    }
+
+    #[test]
+    fn a_write_refused_after_the_settings_were_reverted_leaves_them_saved() {
+        let memory = Memory::new();
+        let (mut dom, settings, save) = start_with_save(&memory);
+        settle(&mut dom);
+        memory.writes.set_mode(WriteMode::Hold);
+        dom.in_runtime(|| change_settings(settings, |s| s.precision = Precision::Thousandths));
+        settle(&mut dom);
+        dom.in_runtime(|| change_settings(settings, |s| s.precision = Precision::Hundredths));
+        settle(&mut dom);
+        assert_eq!(save_status(&dom, save), SaveStatus::Saving);
+
+        memory.writes.set_mode(WriteMode::Fail);
+        settle(&mut dom);
+        assert_eq!(
+            save_status(&dom, save),
+            SaveStatus::Saved,
+            "storage already holds what the settings are again"
+        );
+        assert_eq!(memory.writes.attempts(), 1);
+    }
+
+    #[test]
+    fn a_newer_setting_that_came_in_behind_a_refused_write_gets_one_attempt() {
+        let memory = Memory::new();
+        let (mut dom, settings, save) = start_with_save(&memory);
+        settle(&mut dom);
+        memory.writes.set_mode(WriteMode::Hold);
+        dom.in_runtime(|| change_settings(settings, |s| s.precision = Precision::Thousandths));
+        settle(&mut dom);
+        dom.in_runtime(|| change_settings(settings, |s| s.timer.inspection = InspectionMode::Wca));
+        settle(&mut dom);
+
+        memory.writes.set_mode(WriteMode::Fail);
+        settle(&mut dom);
+        let attempted: Vec<Settings> = memory
+            .writes
+            .attempted()
+            .iter()
+            .map(|text| serde_json::from_str(text).unwrap())
+            .collect();
+        assert_eq!(
+            attempted,
+            [
+                Settings {
+                    precision: Precision::Thousandths,
+                    ..Settings::default()
+                },
+                wca_thousandths(300)
+            ]
+        );
+        assert_eq!(
+            save_status(&dom, save),
+            SaveStatus::Unsaved(SaveFailure::Storage)
+        );
+        for _ in 0..3 {
+            settle(&mut dom);
+        }
+        assert_eq!(
+            memory.writes.attempts(),
+            2,
+            "no snapshot is retried by itself"
+        );
+    }
+
+    #[test]
+    fn a_newer_setting_that_the_store_accepts_is_saved_after_a_refused_one() {
+        let memory = Memory::new();
+        let (mut dom, settings, save) = start_with_save(&memory);
+        settle(&mut dom);
+        memory.writes.set_mode(WriteMode::Hold);
+        dom.in_runtime(|| change_settings(settings, |s| s.precision = Precision::Thousandths));
+        settle(&mut dom);
+        dom.in_runtime(|| change_settings(settings, |s| s.timer.inspection = InspectionMode::Wca));
+        settle(&mut dom);
+
+        memory.writes.fail_next(1);
+        memory.writes.set_mode(WriteMode::Succeed);
+        settle(&mut dom);
+        assert_eq!(stored_settings(&memory), wca_thousandths(300));
+        assert_eq!(save_status(&dom, save), SaveStatus::Saved);
+        assert_eq!(memory.writes.attempts(), 2);
     }
 }

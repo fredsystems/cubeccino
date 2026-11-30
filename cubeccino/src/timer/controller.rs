@@ -28,7 +28,7 @@ use dioxus::prelude::{
     use_resource, use_signal,
 };
 
-use super::input::{RawTimerInput, use_timer_input};
+use super::input::{PressModifiers, RawTimerInput, use_timer_input};
 
 /// Resolves, in the webview, with `performance.now()` floored to whole
 /// milliseconds at the next animation frame.
@@ -247,6 +247,10 @@ impl TimerController {
     /// Feeds one raw input to the timer. Returns what the app should react to,
     /// if anything.
     ///
+    /// A press with [`PressModifiers::Held`] reaches the timer only while a
+    /// solve is running, where it stops the solve like any press; in every
+    /// other phase it is ignored.
+    ///
     /// [`ControllerEvent::AttemptStarted`] is returned once per attempt: when
     /// inspection starts, or when the solve starts if no inspection came
     /// first. [`ControllerEvent::Finished`] carries the solve; its source is
@@ -264,6 +268,19 @@ impl TimerController {
     /// Feeds `input` to the timer and turns the event it causes into a
     /// controller event, if it causes one.
     fn apply_event(&mut self, input: RawTimerInput) -> Option<ControllerEvent> {
+        // A press with a modifier held is the page's or the system's, not a
+        // trigger, except that it stops a solve in progress: the shim cannot
+        // know the phase, so the decision is made here. Anywhere else it is
+        // dropped whole, as if it had not been forwarded, so Shift+Space never
+        // starts a hold or inspection. Its release is not affected: it reaches
+        // the timer like any release, and a release with no press behind it
+        // is ignored.
+        if input.kind == TimerInput::Press
+            && input.modifiers == PressModifiers::Held
+            && self.timer.view(input.at).phase != TimerPhase::Running
+        {
+            return None;
+        }
         self.trigger = match input.kind {
             TimerInput::Press => Trigger::Down,
             TimerInput::Release | TimerInput::Cancel => Trigger::Up,
@@ -647,6 +664,15 @@ mod tests {
             wall_clock: UtcMillis::from_millis(
                 1_000_000 + i64::try_from(t).expect("test times fit i64"),
             ),
+            modifiers: PressModifiers::None,
+        }
+    }
+
+    /// A keyboard press with a modifier held: Shift+Space, say.
+    fn modified_press(t: u64) -> RawTimerInput {
+        RawTimerInput {
+            modifiers: PressModifiers::Held,
+            ..press(TimingSource::Keyboard, t)
         }
     }
 
@@ -703,6 +729,79 @@ mod tests {
             .expect("the stop press finishes the solve");
         assert_eq!(finished.raw_time, raw(10_250));
         assert_eq!(finished.penalty, Penalty::None);
+    }
+
+    #[test]
+    fn a_press_with_a_modifier_stops_a_running_solve() {
+        let mut controller = controller();
+        start_solve(&mut controller, TimingSource::Keyboard, 5_000);
+        let finished = controller
+            .handle(modified_press(15_250))
+            .and_then(ControllerEvent::finished)
+            .expect("Shift+Space stops the solve");
+        assert_eq!(finished.raw_time, raw(10_250));
+        // Its release is the normal way back to rest.
+        assert_eq!(
+            controller.handle(release(TimingSource::Keyboard, 15_400)),
+            None
+        );
+        assert_eq!(
+            controller.view(at(15_500)).phase,
+            TimerPhase::Idle,
+            "the release after a stop ends in Idle as usual"
+        );
+    }
+
+    #[test]
+    fn a_press_with_a_modifier_in_idle_starts_nothing() {
+        for mut controller in [controller(), wca_controller()] {
+            assert_eq!(controller.handle(modified_press(1_000)), None);
+            assert_eq!(controller.view(at(1_000)).phase, TimerPhase::Idle);
+            // Held as long as you like, then released: still nothing.
+            assert_eq!(
+                controller.handle(release(TimingSource::Keyboard, 2_000)),
+                None
+            );
+            assert_eq!(controller.view(at(2_000)).phase, TimerPhase::Idle);
+            assert!(controller.at_rest(), "no press is left outstanding");
+        }
+    }
+
+    #[test]
+    fn a_press_with_a_modifier_during_inspection_starts_nothing() {
+        let mut controller = wca_controller();
+        let started = events(
+            &mut controller,
+            &[
+                press(TimingSource::Keyboard, 1_000),
+                release(TimingSource::Keyboard, 1_050),
+            ],
+        );
+        assert_eq!(attempt_started(&started), 1, "inspection is under way");
+        assert_eq!(controller.view(at(2_000)).phase, TimerPhase::Inspecting);
+
+        assert_eq!(controller.handle(modified_press(2_000)), None);
+        assert_eq!(
+            controller.view(at(2_100)).phase,
+            TimerPhase::Inspecting,
+            "no hold began"
+        );
+        assert_eq!(
+            controller.handle(release(TimingSource::Keyboard, 2_500)),
+            None
+        );
+        assert_eq!(controller.view(at(2_600)).phase, TimerPhase::Inspecting);
+    }
+
+    #[test]
+    fn a_press_with_a_modifier_after_a_stop_does_not_leave_the_stopped_phase() {
+        let mut controller = controller();
+        start_solve(&mut controller, TimingSource::Keyboard, 5_000);
+        let _ = controller.handle(press(TimingSource::Keyboard, 6_000));
+        let _ = controller.handle(release(TimingSource::Keyboard, 6_100));
+        let before = controller.view(at(7_000)).phase;
+        assert_eq!(controller.handle(modified_press(7_000)), None);
+        assert_eq!(controller.view(at(7_000)).phase, before);
     }
 
     #[test]

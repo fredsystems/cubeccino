@@ -12,12 +12,18 @@
 // "cancel", `source` is "keyboard" or "touch", `t` is `performance.now()`
 // floored to whole milliseconds (the monotonic clock durations are measured
 // on), and `wall` is `Date.now()` (the wall clock, only for stamping a solve).
+// A Space press made with Shift, Ctrl, Alt or Meta held also carries
+// `modified: true`; the key is absent otherwise.
 
 const FIELD_SELECTOR =
   'input, textarea, select, [contenteditable]:not([contenteditable="false"])';
 const DIALOG_SELECTOR =
   'dialog[open], [role="dialog"], [role="alertdialog"], [aria-modal="true"]';
 const SURFACE_SELECTOR = "[data-timer-surface]";
+// The elements that act on Space themselves: a button, a link, a disclosure
+// summary or anything the user can tab to.
+const CONTROL_SELECTOR =
+  'button, [role="button"], a[href], summary, [tabindex]:not([tabindex="-1"])';
 const POINTER_IGNORE_SELECTOR =
   "button, a[href], input, select, textarea, label, summary, [contenteditable], [data-timer-ignore]";
 
@@ -32,8 +38,12 @@ let spaceDown = false;
 // last lifts.
 const activePointers = new Set();
 
-function send(kind, source, t, wall) {
-  dioxus.send({ kind, source, t, wall });
+function send(kind, source, t, wall, modified) {
+  const message = { kind, source, t, wall };
+  if (modified === true) {
+    message.modified = true;
+  }
+  dioxus.send(message);
 }
 
 function elementOf(node) {
@@ -59,18 +69,50 @@ function keyBelongsToPage(event) {
   return insideField(event) || dialogOpen();
 }
 
+// Whether the focused element is a control that is showing keyboard focus, so
+// Space is the page's: it activates the button, the link or the summary.
+//
+// `:focus-visible` is what tells a control the user reached by keyboard from
+// one a mouse click focused. Current engines do not match it for a button
+// focused by a click, so clicking "New scramble" or a menu toggle and then
+// pressing Space still times, as it must: the click left focus on the control
+// only as a side effect, and the timer is what Space is for. A control the
+// user tabbed to, or that the app focused for a keyboard user (the retry and
+// undo buttons), matches, and keeps its Space.
+function controlHasKeyboardFocus() {
+  const focused = elementOf(document.activeElement);
+  return (
+    focused !== null &&
+    focused.matches(":focus-visible") &&
+    focused.matches(CONTROL_SELECTOR)
+  );
+}
+
+// Whether a Space event belongs to the page rather than to the timer: a text
+// field, an open dialog, or a control showing keyboard focus.
+function spaceBelongsToPage(event) {
+  return keyBelongsToPage(event) || controlHasKeyboardFocus();
+}
+
 function onKeyDown(event) {
   const t = Math.floor(performance.now());
   const wall = Date.now();
 
   if (event.code === "Space") {
-    // A press is admitted only without a modifier: Shift+Space, like Ctrl,
-    // Alt and Meta with Space, belongs to the page or the system. The release
-    // of a press already forwarded still goes out, below.
-    if (event.ctrlKey || event.altKey || event.metaKey || event.shiftKey) {
+    if (spaceBelongsToPage(event)) {
       return;
     }
-    if (keyBelongsToPage(event)) {
+    // A press made with Shift, Ctrl, Alt or Meta held is forwarded with a flag
+    // and left alone: the shim does not know whether the timer will consume
+    // it (it does only to stop a solve in progress, when the page is inert
+    // anyway), so the browser's own handling of the key is not cancelled. Its
+    // release is forwarded like any other, below.
+    if (event.ctrlKey || event.altKey || event.metaKey || event.shiftKey) {
+      if (event.repeat) {
+        return;
+      }
+      spaceDown = true;
+      send("press", "keyboard", t, wall, true);
       return;
     }
     // The timer consumes the key: no page scroll, no button activation.
@@ -111,7 +153,7 @@ function onKeyUp(event) {
     event.altKey ||
     event.metaKey ||
     event.shiftKey ||
-    keyBelongsToPage(event)
+    spaceBelongsToPage(event)
   ) {
     return;
   }

@@ -18,6 +18,8 @@ use dioxus::prelude::{ReadableExt, Signal, WritableExt, spawn};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
+use crate::eval_reply::{Reply, guarded, ok_reply};
+
 /// The prefix of every key the app writes to `localStorage`.
 ///
 /// The version segment lets a later, incompatible value layout live under a
@@ -41,6 +43,14 @@ pub enum StorageError {
     /// two replies. Holds what it returned.
     #[error("local storage script gave an unexpected reply: {0}")]
     Reply(String),
+    /// The script ran and the browser refused the operation: it threw, for
+    /// example `QuotaExceededError` when the store is full or `SecurityError`
+    /// when storage is disabled. Holds the exception's name.
+    #[error("local storage refused the operation: {kind}")]
+    Refused {
+        /// The exception's name.
+        kind: String,
+    },
 }
 
 /// What a conditional write found.
@@ -76,8 +86,15 @@ pub trait StorageBackend {
     /// between this tab's check and its write, or not have reached this tab's
     /// process yet. What the check does is narrow the window in which a stale
     /// copy overwrites another tab's write to the time a write takes to reach
-    /// the other tab's process; the `storage` event, which makes the log
-    /// read-only, covers the rest.
+    /// the other tab's process.
+    ///
+    /// Inside that window two tabs can both pass the check before either
+    /// write reaches the other: each writes, the later write replaces the
+    /// earlier tab's text in storage, and the earlier tab's changes survive
+    /// only in its own memory. That tab learns of it from the `storage` event
+    /// for the other tab's write, which makes it stop saving. Nothing here
+    /// can see the loss sooner: reading the key back returns this tab's own
+    /// renderer's copy, which still holds what it just wrote.
     async fn compare_and_set(
         &self,
         key: &str,
@@ -96,21 +113,28 @@ pub fn js_string(text: &str) -> String {
 }
 
 /// Builds the script that returns the value stored under `key`, or `null`.
+///
+/// Reading can throw (`SecurityError` when storage is disabled), so the script
+/// is [`guarded`].
 fn get_script(key: &str) -> String {
-    format!("return localStorage.getItem({});", js_string(key))
+    guarded(&ok_reply(&format!(
+        "localStorage.getItem({})",
+        js_string(key)
+    )))
 }
 
 /// Builds the script that stores `value` under `key`.
 ///
-/// It ends in `return null;` because the web evaluator treats a script that
-/// returns nothing as a failed one. An exception from `setItem` (the quota
-/// exceeded, storage disabled) makes the evaluation fail instead.
+/// `setItem` throws when the quota is exceeded or storage is disabled, so the
+/// script is [`guarded`]: the exception comes back as a refusal and the script
+/// still resolves.
 fn set_script(key: &str, value: &str) -> String {
-    format!(
-        "localStorage.setItem({}, {});\nreturn null;",
+    guarded(&format!(
+        "localStorage.setItem({}, {});\n{}",
         js_string(key),
         js_string(value),
-    )
+        ok_reply("null"),
+    ))
 }
 
 /// What the conditional-write script returns when it did not write.
@@ -127,20 +151,22 @@ const WRITTEN_REPLY: &str = "written";
 /// is not atomic across tabs, and the check narrows the window for losing
 /// that race to the time a write takes to reach the other tab's process (see
 /// [`StorageBackend::compare_and_set`]). No stored value is `null` in
-/// JavaScript, which is what `expected: None` is compared with. It returns
-/// [`CHANGED_REPLY`] or [`WRITTEN_REPLY`] and nothing else; an exception from
-/// `setItem` fails the evaluation.
+/// JavaScript, which is what `expected: None` is compared with. Its ok reply
+/// carries [`CHANGED_REPLY`] or [`WRITTEN_REPLY`] and nothing else; an
+/// exception from `setItem` comes back as a refusal, as for [`set_script`].
 fn compare_and_set_script(key: &str, expected: Option<&str>, value: &str) -> String {
     let key = js_string(key);
     let expected = expected.map_or_else(|| "null".to_owned(), js_string);
     let value = js_string(value);
-    format!(
+    let changed = ok_reply(&js_string(CHANGED_REPLY));
+    let written = ok_reply(&js_string(WRITTEN_REPLY));
+    guarded(&format!(
         "if (localStorage.getItem({key}) !== {expected}) {{\n  \
-           return \"{CHANGED_REPLY}\";\n\
+           {changed}\n\
          }}\n\
          localStorage.setItem({key}, {value});\n\
-         return \"{WRITTEN_REPLY}\";"
-    )
+         {written}"
+    ))
 }
 
 /// Reads the reply of [`compare_and_set_script`].
@@ -152,10 +178,21 @@ fn parse_compare_reply(reply: &str) -> Result<CompareAndSet, StorageError> {
     }
 }
 
+/// The result of a guarded storage script: its value, or the refusal as a
+/// matchable [`StorageError::Refused`].
+fn storage_result<T>(reply: Reply<T>) -> Result<T, StorageError> {
+    match reply {
+        Reply::Ok { value } => Ok(value),
+        Reply::Refused { kind } => Err(StorageError::Refused { kind }),
+    }
+}
+
 /// The production backend: `localStorage`, reached through `document::eval`.
 ///
-/// An exception in the script, such as the quota being exceeded or storage
-/// being disabled, comes back as an evaluator error rather than a panic.
+/// An exception in a script, such as the quota being exceeded or storage
+/// being disabled, is caught in the script and comes back as
+/// [`StorageError::Refused`]. A failure of the evaluator itself comes back as
+/// [`StorageError::Script`].
 #[derive(Debug, Clone, Copy, Default)]
 pub struct EvalStorage;
 
@@ -166,10 +203,11 @@ impl StorageBackend for EvalStorage {
                   future is not `Send` on wasm32"
     )]
     async fn get(&self, key: &str) -> Result<Option<String>, StorageError> {
-        document::eval(&get_script(key))
-            .join::<Option<String>>()
+        let reply = document::eval(&get_script(key))
+            .join::<Reply<Option<String>>>()
             .await
-            .map_err(|error| StorageError::Script(error.to_string()))
+            .map_err(|error| StorageError::Script(error.to_string()))?;
+        storage_result(reply)
     }
 
     #[expect(
@@ -178,11 +216,11 @@ impl StorageBackend for EvalStorage {
                   future is not `Send` on wasm32"
     )]
     async fn set(&self, key: &str, value: String) -> Result<(), StorageError> {
-        document::eval(&set_script(key, &value))
-            .join::<Option<String>>()
+        let reply = document::eval(&set_script(key, &value))
+            .join::<Reply<()>>()
             .await
-            .map(|_| ())
-            .map_err(|error| StorageError::Script(error.to_string()))
+            .map_err(|error| StorageError::Script(error.to_string()))?;
+        storage_result(reply)
     }
 
     #[expect(
@@ -197,10 +235,10 @@ impl StorageBackend for EvalStorage {
         value: String,
     ) -> Result<CompareAndSet, StorageError> {
         let reply = document::eval(&compare_and_set_script(key, expected, &value))
-            .join::<String>()
+            .join::<Reply<String>>()
             .await
             .map_err(|error| StorageError::Script(error.to_string()))?;
-        parse_compare_reply(&reply)
+        parse_compare_reply(&storage_result(reply)?)
     }
 }
 
@@ -400,14 +438,49 @@ pub fn begin_save(mut status: Signal<SaveStatus>) -> SaveRequest {
     request
 }
 
+/// What a save loop does after a refused write of `failed`, given what is
+/// pending now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AfterFailure {
+    /// Nothing is pending: the change was undone while the write was out, so
+    /// storage already holds what the app holds.
+    Settled,
+    /// The same snapshot is still pending. It is not retried by the loop; the
+    /// caller's retry, or its next change, makes the next attempt.
+    GiveUp,
+    /// A different snapshot is pending, which came in behind the one that
+    /// failed and was never attempted. It gets one attempt of its own.
+    AttemptNewer,
+}
+
+/// Decides what follows a refused write of `failed`, with `pending` read again
+/// afterwards against the baseline storage last confirmed.
+///
+/// A snapshot is never attempted twice in a row by the loop, so the number of
+/// attempts is bounded by the number of changes the user makes.
+#[must_use]
+pub fn after_failed_write<T: PartialEq>(failed: &T, pending: Option<&T>) -> AfterFailure {
+    match pending {
+        None => AfterFailure::Settled,
+        Some(now) if now == failed => AfterFailure::GiveUp,
+        Some(_) => AfterFailure::AttemptNewer,
+    }
+}
+
 /// Saves a plain value, one write at a time, until nothing is left to save.
 ///
 /// `pending` returns what storage should hold now, or `None` when it already
 /// does. `saved` is told each value that storage confirmed, so the caller's
 /// baseline moves only for a write that took. After a confirmed write the
 /// loop asks `pending` again, which is where changes made during the write are
-/// coalesced into the next one. A failed write ends the loop in
-/// [`SaveStatus::Unsaved`]: it is never retried here.
+/// coalesced into the next one.
+///
+/// After a refused write the loop asks `pending` again too, against the
+/// baseline storage last confirmed: if the change was undone meanwhile the
+/// status is [`SaveStatus::Saved`]; if a different value has come in behind
+/// the one that failed it gets one attempt; if the same value is still pending
+/// the status is [`SaveStatus::Unsaved`] and the loop ends, without retrying
+/// it. See [`after_failed_write`].
 #[expect(
     clippy::future_not_send,
     reason = "Dioxus runs futures on a single-threaded executor and `document::eval`'s \
@@ -421,19 +494,36 @@ async fn save_until_settled<B, T>(
     saved: impl Fn(T),
 ) where
     B: StorageBackend + Clone,
-    T: Serialize,
+    T: Serialize + PartialEq,
 {
+    let mut failed: Option<(T, SaveFailure)> = None;
     loop {
-        let Some(value) = pending() else {
+        let wanted = pending();
+        if let Some((last, failure)) = &failed {
+            match after_failed_write(last, wanted.as_ref()) {
+                AfterFailure::Settled => {
+                    status.set(SaveStatus::Saved);
+                    return;
+                }
+                AfterFailure::GiveUp => {
+                    status.set(SaveStatus::Unsaved(*failure));
+                    return;
+                }
+                AfterFailure::AttemptNewer => {}
+            }
+        }
+        let Some(value) = wanted else {
             status.set(SaveStatus::Saved);
             return;
         };
         match store.save(name, &value).await {
-            Ok(()) => saved(value),
+            Ok(()) => {
+                failed = None;
+                saved(value);
+            }
             Err(error) => {
                 warn!("could not save {name} to local storage: {error}");
-                status.set(SaveStatus::Unsaved(SaveFailure::from(&error)));
-                return;
+                failed = Some((value, SaveFailure::from(&error)));
             }
         }
     }
@@ -453,7 +543,7 @@ pub fn save_in_background<B, T>(
     saved: impl Fn(T) + 'static,
 ) where
     B: StorageBackend + Clone + 'static,
-    T: Serialize + 'static,
+    T: Serialize + PartialEq + 'static,
 {
     if begin_save(status) == SaveRequest::Begin {
         spawn(save_until_settled(
@@ -623,6 +713,22 @@ pub mod testing {
         Hold,
     }
 
+    /// The refusal of a full store.
+    fn refused() -> StorageError {
+        StorageError::Refused {
+            kind: "QuotaExceededError".to_owned(),
+        }
+    }
+
+    /// Uses up one of the failures promised by [`Writes::fail_next`], if any
+    /// is left.
+    fn take_failure(state: &Mutex<State>) -> bool {
+        let mut state = state.lock().unwrap();
+        let failing = state.failures_left > 0;
+        state.failures_left = state.failures_left.saturating_sub(1);
+        failing
+    }
+
     /// What must hold for a write to take effect.
     enum Condition {
         /// Nothing: a plain write.
@@ -637,6 +743,11 @@ pub mod testing {
         attempts: usize,
         /// The text of every write that took effect, in order.
         applied: Vec<String>,
+        /// The text of every write that was started, in order, whether or not
+        /// it took effect.
+        attempted: Vec<String>,
+        /// How many more writes fail before writes succeed again.
+        failures_left: usize,
     }
 
     /// The write behaviour of an in-memory backend, shared by its clones.
@@ -655,6 +766,8 @@ pub mod testing {
                 waker: None,
                 attempts: 0,
                 applied: Vec::new(),
+                attempted: Vec::new(),
+                failures_left: 0,
             })))
         }
     }
@@ -667,6 +780,17 @@ pub mod testing {
             if let Some(waker) = state.waker.take() {
                 waker.wake();
             }
+        }
+
+        /// Makes the next `count` writes that complete fail, then lets writes
+        /// succeed again.
+        pub fn fail_next(&self, count: usize) {
+            self.0.lock().unwrap().failures_left = count;
+        }
+
+        /// The text of every write that was started, in order.
+        pub fn attempted(&self) -> Vec<String> {
+            self.0.lock().unwrap().attempted.clone()
         }
 
         /// How many writes were started, however they ended.
@@ -713,7 +837,11 @@ pub mod testing {
             condition: &Condition,
             value: String,
         ) -> impl Future<Output = Result<CompareAndSet, StorageError>> + use<> {
-            self.0.lock().unwrap().attempts += 1;
+            {
+                let mut state = self.0.lock().unwrap();
+                state.attempts += 1;
+                state.attempted.push(value.clone());
+            }
             let state = Arc::clone(&self.0);
             let entries = Arc::clone(entries);
             let key = key.to_owned();
@@ -729,9 +857,8 @@ pub mod testing {
                         state.lock().unwrap().waker = Some(context.waker().clone());
                         Poll::Pending
                     }
-                    WriteMode::Fail => {
-                        Poll::Ready(Err(StorageError::Script("QuotaExceededError".to_owned())))
-                    }
+                    WriteMode::Fail => Poll::Ready(Err(refused())),
+                    WriteMode::Succeed if take_failure(&state) => Poll::Ready(Err(refused())),
                     WriteMode::Succeed => {
                         let mut entries = entries.lock().unwrap();
                         let unchanged = expected
@@ -762,6 +889,7 @@ mod tests {
 
     use super::testing::{Entries, WriteMode, Writes};
     use super::*;
+    use crate::eval_reply::testing::assert_guarded;
     use crate::theme::{Accent, Flavor, ThemeSettings};
 
     /// Whether a [`MemoryStorage`] reads succeed.
@@ -971,11 +1099,16 @@ mod tests {
     fn scripts_embed_the_key_and_value_as_json_string_literals() {
         assert_eq!(
             get_script("cubeccino.v1.theme"),
-            "return localStorage.getItem(\"cubeccino.v1.theme\");"
+            guarded(
+                "return { \"status\": \"ok\", \"value\": localStorage.getItem(\"cubeccino.v1.theme\") };"
+            )
         );
         assert_eq!(
             set_script("cubeccino.v1.theme", "{}"),
-            "localStorage.setItem(\"cubeccino.v1.theme\", \"{}\");\nreturn null;"
+            guarded(
+                "localStorage.setItem(\"cubeccino.v1.theme\", \"{}\");\n\
+                 return { \"status\": \"ok\", \"value\": null };"
+            )
         );
     }
 
@@ -986,12 +1119,17 @@ mod tests {
 
         assert_eq!(
             get_script(key),
-            "return localStorage.getItem(\"a\\\"b\\\\c\\nd\");"
+            guarded(
+                "return { \"status\": \"ok\", \"value\": localStorage.getItem(\"a\\\"b\\\\c\\nd\") };"
+            )
         );
         assert_eq!(
             set_script(key, value),
-            "localStorage.setItem(\"a\\\"b\\\\c\\nd\", \
-             \"x\\\"); alert(1); (\\\"\\\\\\n\");\nreturn null;"
+            guarded(
+                "localStorage.setItem(\"a\\\"b\\\\c\\nd\", \
+                 \"x\\\"); alert(1); (\\\"\\\\\\n\");\n\
+                 return { \"status\": \"ok\", \"value\": null };"
+            )
         );
     }
 
@@ -1004,9 +1142,9 @@ mod tests {
         let result = ready(store.save("theme", &sample_theme()));
         assert_eq!(
             result,
-            Err(SaveError::Storage(StorageError::Script(
-                "QuotaExceededError".to_owned()
-            )))
+            Err(SaveError::Storage(StorageError::Refused {
+                kind: "QuotaExceededError".to_owned()
+            }))
         );
         assert_eq!(store.backend.stored(THEME_KEY), None);
     }
@@ -1124,32 +1262,35 @@ mod tests {
         let script = compare_and_set_script("cubeccino.v1.solves", Some("[1]"), "[1,2]");
         assert_eq!(
             script,
-            "if (localStorage.getItem(\"cubeccino.v1.solves\") !== \"[1]\") {\n  \
-               return \"changed\";\n\
-             }\n\
-             localStorage.setItem(\"cubeccino.v1.solves\", \"[1,2]\");\n\
-             return \"written\";"
+            guarded(
+                "if (localStorage.getItem(\"cubeccino.v1.solves\") !== \"[1]\") {\n  \
+                   return { \"status\": \"ok\", \"value\": \"changed\" };\n\
+                 }\n\
+                 localStorage.setItem(\"cubeccino.v1.solves\", \"[1,2]\");\n\
+                 return { \"status\": \"ok\", \"value\": \"written\" };"
+            )
         );
         // One synchronous script: no awaiting between the read and the write.
         assert!(!script.contains("await"));
         assert!(!script.contains("then"));
         assert_eq!(script.matches("localStorage.getItem").count(), 1);
         assert_eq!(script.matches("localStorage.setItem").count(), 1);
-        // The only values it can return.
+        // The only values it can return: two ok replies and the refusal.
         let returns: Vec<&str> = script
             .lines()
             .filter(|line| line.contains("return"))
             .collect();
-        assert_eq!(returns.len(), 2);
-        assert!(returns[0].contains("\"changed\""));
-        assert!(returns[1].contains("\"written\""));
+        assert_eq!(returns.len(), 3);
+        assert!(returns[0].contains("\"value\": \"changed\""));
+        assert!(returns[1].contains("\"value\": \"written\""));
+        assert!(returns[2].contains("\"status\": \"refused\""));
     }
 
     #[test]
     fn the_conditional_script_expects_null_for_no_stored_value() {
         let script = compare_and_set_script("k", None, "v");
         assert!(
-            script.starts_with("if (localStorage.getItem(\"k\") !== null) {"),
+            script.starts_with("try {\nif (localStorage.getItem(\"k\") !== null) {"),
             "{script}"
         );
     }
@@ -1239,6 +1380,87 @@ mod tests {
         assert_eq!(
             status_when_nothing_to_save(SaveStatus::Saved),
             SaveStatus::Saved
+        );
+    }
+
+    #[test]
+    fn every_storage_script_catches_an_exception_and_returns_a_reply() {
+        // A script whose operation throws must still resolve, or the desktop
+        // renderer keeps its query for good: the exception comes back as a
+        // refusal instead.
+        assert_guarded(&get_script("k"));
+        assert_guarded(&set_script("k", "v"));
+        assert_guarded(&compare_and_set_script("k", Some("e"), "v"));
+        assert_guarded(&compare_and_set_script("k", None, "v"));
+    }
+
+    #[test]
+    fn a_refusal_becomes_a_matchable_error_and_a_value_passes_through() {
+        assert_eq!(
+            storage_result(Reply::Refused {
+                kind: "QuotaExceededError".to_owned()
+            }),
+            Err::<(), _>(StorageError::Refused {
+                kind: "QuotaExceededError".to_owned()
+            })
+        );
+        assert_eq!(
+            storage_result(Reply::Ok {
+                value: Some("x".to_owned())
+            }),
+            Ok(Some("x".to_owned()))
+        );
+        assert_eq!(storage_result(Reply::Ok { value: () }), Ok(()));
+    }
+
+    #[test]
+    fn a_reply_off_the_wire_reaches_the_storage_result() {
+        // The shapes the scripts reply with, decoded as `EvalStorage` does.
+        let written: Reply<String> =
+            serde_json::from_str(r#"{"status":"ok","value":"written"}"#).unwrap();
+        assert_eq!(
+            parse_compare_reply(&storage_result(written).unwrap()),
+            Ok(CompareAndSet::Written)
+        );
+        let refused: Reply<String> =
+            serde_json::from_str(r#"{"status":"refused","kind":"SecurityError"}"#).unwrap();
+        assert_eq!(
+            storage_result(refused),
+            Err(StorageError::Refused {
+                kind: "SecurityError".to_owned()
+            })
+        );
+        let bad: Reply<String> = serde_json::from_str(r#"{"status":"ok","value":"x"}"#).unwrap();
+        assert_eq!(
+            parse_compare_reply(&storage_result(bad).unwrap()),
+            Err(StorageError::Reply("x".to_owned()))
+        );
+        assert!(serde_json::from_str::<Reply<Option<String>>>(r#"{"value":"x"}"#).is_err());
+    }
+
+    #[test]
+    fn after_a_refused_write_the_loop_settles_gives_up_or_attempts_the_newer_value() {
+        assert_eq!(after_failed_write(&1, None), AfterFailure::Settled);
+        assert_eq!(after_failed_write(&1, Some(&1)), AfterFailure::GiveUp);
+        assert_eq!(after_failed_write(&1, Some(&2)), AfterFailure::AttemptNewer);
+    }
+
+    #[test]
+    fn every_eval_storage_method_checks_the_reply_of_its_script() {
+        let production = include_str!("storage.rs")
+            .split("#[cfg(test)]\nmod tests")
+            .next()
+            .expect("the file has a production part");
+        let backend = production
+            .split("impl StorageBackend for EvalStorage {")
+            .nth(1)
+            .and_then(|rest| rest.split("/// Decodes the stored text").next())
+            .expect("the evaluator backend");
+        assert_eq!(backend.matches("storage_result(").count(), 3, "{backend}");
+        assert_eq!(backend.matches("document::eval(").count(), 3);
+        assert!(
+            !backend.contains(".map(|_| ())"),
+            "a reply is not thrown away: {backend}"
         );
     }
 }

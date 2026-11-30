@@ -23,6 +23,29 @@ use serde::Deserialize;
 /// component is mounted.
 const SHIM: &str = include_str!("../../assets/timer_input.js");
 
+/// Whether a modifier key (Shift, Ctrl, Alt or Meta) was held with a press.
+///
+/// Only the keyboard's Space can carry one. The timer takes such a press only
+/// to stop a solve in progress; see [`TimerController::handle`].
+///
+/// [`TimerController::handle`]: super::controller::TimerController::handle
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(from = "bool")]
+pub enum PressModifiers {
+    /// No modifier was held.
+    #[default]
+    None,
+    /// At least one modifier was held.
+    Held,
+}
+
+impl From<bool> for PressModifiers {
+    /// Reads the shim's `modified` flag, where JSON has no other way to say it.
+    fn from(held: bool) -> Self {
+        if held { Self::Held } else { Self::None }
+    }
+}
+
 /// One edge reported by the shim, before the timer state machine sees it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RawTimerInput {
@@ -36,6 +59,9 @@ pub struct RawTimerInput {
     /// `Date.now()` read beside `at`, for stamping the solve it ends. The
     /// wall clock is read here because `SystemTime::now()` panics on wasm32.
     pub wall_clock: UtcMillis,
+    /// Whether a modifier key was held with a press. [`PressModifiers::None`]
+    /// for every other edge.
+    pub modifiers: PressModifiers,
 }
 
 /// Why a message from the shim was rejected.
@@ -68,6 +94,9 @@ struct WireMessage {
     t: u64,
     /// `Date.now()`.
     wall: i64,
+    /// Whether a modifier key was held; absent from the message when not.
+    #[serde(default)]
+    modified: PressModifiers,
 }
 
 /// Turns one message from the shim into a [`RawTimerInput`].
@@ -76,7 +105,8 @@ struct WireMessage {
 ///
 /// Returns [`InputMessageError`] when the value is not an object with a text
 /// `kind` and `source`, a non-negative integer `t` and an integer `wall`, or
-/// when `kind` or `source` names nothing the shim may send.
+/// a `modified` that is present and not a boolean, or when `kind` or `source`
+/// names nothing the shim may send.
 pub fn parse_message(value: serde_json::Value) -> Result<RawTimerInput, InputMessageError> {
     // A derived `Deserialize` also reads a positional array into the struct, so
     // `["release", "touch", 1250, 0]` would pass; only an object is a message.
@@ -103,6 +133,7 @@ pub fn parse_message(value: serde_json::Value) -> Result<RawTimerInput, InputMes
         source,
         at: MonotonicMillis::new(wire.t),
         wall_clock: UtcMillis::from_millis(wire.wall),
+        modifiers: wire.modified,
     })
 }
 
@@ -191,6 +222,7 @@ mod tests {
                 source: TimingSource::Touch,
                 at: MonotonicMillis::new(1_250),
                 wall_clock: UtcMillis::from_millis(1_764_374_400_000),
+                modifiers: PressModifiers::None,
             })
         );
     }
@@ -319,28 +351,127 @@ mod tests {
 
     /// The shim's behaviour is checked by a separate harness; here the source
     /// is checked, whitespace-insensitively since prettier reflows it.
-    #[test]
-    fn the_shim_admits_a_space_press_only_without_any_modifier() {
+    /// The shim's `onKeyDown` handler, whitespace-flattened.
+    fn keydown_source() -> String {
         let flat = SHIM.split_whitespace().collect::<Vec<_>>().join(" ");
-        let keydown = flat
-            .split("function onKeyDown(event) {")
+        flat.split("function onKeyDown(event) {")
             .nth(1)
             .and_then(|rest| rest.split("function onKeyUp(event) {").next())
-            .expect("the shim has a keydown handler");
+            .expect("the shim has a keydown handler")
+            .to_owned()
+    }
+
+    #[test]
+    fn a_modified_space_press_is_forwarded_flagged_and_not_prevented() {
+        let keydown = keydown_source();
         let space = keydown
             .split("if (event.code === \"Space\") {")
             .nth(1)
             .expect("keydown handles Space");
-        let admission = space
-            .split(") {")
-            .next()
-            .expect("the first condition of the Space branch");
-        for modifier in ["ctrlKey", "altKey", "metaKey", "shiftKey"] {
+        let modifiers = [
+            "event.ctrlKey",
+            "event.altKey",
+            "event.metaKey",
+            "event.shiftKey",
+        ];
+        let branch_start = space
+            .find("if (event.ctrlKey")
+            .expect("the modifier branch");
+        let branch = &space[branch_start..];
+        for modifier in modifiers {
             assert!(
-                admission.contains(&format!("event.{modifier}")),
-                "a Space press with {modifier} must not be admitted: {admission}"
+                branch
+                    .split(") {")
+                    .next()
+                    .is_some_and(|test| test.contains(modifier)),
+                "a press with {modifier} takes the modifier branch"
             );
         }
+        // The branch ends at its `return;` after the flagged send; it has no
+        // `preventDefault`, and the flagged send comes before the unmodified
+        // path's `preventDefault`.
+        let flagged = branch
+            .find("send(\"press\", \"keyboard\", t, wall, true)")
+            .expect("a modified press is sent with the flag");
+        let prevented = branch
+            .find("event.preventDefault()")
+            .expect("an unmodified press is prevented");
+        assert!(
+            flagged < prevented,
+            "the modified branch returns before any preventDefault: {branch}"
+        );
+        let modified_branch = &branch[..flagged];
+        assert!(
+            !modified_branch.contains("preventDefault"),
+            "a modified press is not prevented: {modified_branch}"
+        );
+        // It still owes its release, and a repeat is not a second press: the
+        // repeat guard is the one early return before the send.
+        assert!(modified_branch.contains("spaceDown = true;"));
+        assert!(modified_branch.contains("if (event.repeat) { return; }"));
+        assert_eq!(
+            modified_branch.matches("return;").count(),
+            1,
+            "nothing else leaves the branch before the send: {modified_branch}"
+        );
+    }
+
+    #[test]
+    fn an_unmodified_space_press_is_still_prevented_and_sent_without_the_flag() {
+        let keydown = keydown_source();
+        assert!(keydown.contains(
+            "event.preventDefault(); if (event.repeat) { return; } spaceDown = true; send(\"press\", \"keyboard\", t, wall);"
+        ));
+    }
+
+    #[test]
+    fn the_shim_adds_the_modified_key_only_to_a_flagged_message() {
+        let flat = SHIM.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            flat.contains(
+                "if (modified === true) { message.modified = true; } dioxus.send(message);"
+            )
+        );
+    }
+
+    #[test]
+    fn page_controls_with_keyboard_focus_keep_space_and_clicked_ones_do_not() {
+        let flat = SHIM.split_whitespace().collect::<Vec<_>>().join(" ");
+        // The rule: a focused control that matches `:focus-visible`.
+        assert!(
+            flat.contains(
+                "focused.matches(\":focus-visible\") && focused.matches(CONTROL_SELECTOR)"
+            )
+        );
+        for control in [
+            "button",
+            "[role=\"button\"]",
+            "a[href]",
+            "summary",
+            "[tabindex]:not([tabindex=\"-1\"])",
+        ] {
+            assert!(
+                flat.contains(control),
+                "the control selector lacks {control}"
+            );
+        }
+        // Both edges of Space consult it, so the keyup that activates the
+        // button is not cancelled either.
+        let keydown = keydown_source();
+        assert!(keydown.contains("if (spaceBelongsToPage(event)) { return; }"));
+        let keyup = flat
+            .split("function onKeyUp(event) {")
+            .nth(1)
+            .and_then(|rest| rest.split("function surfaceTarget").next())
+            .expect("the shim has a keyup handler");
+        assert!(keyup.contains("spaceBelongsToPage(event)"));
+        // Escape is not a Space: it keeps the narrower rule.
+        assert!(
+            keydown.contains("if (event.repeat || keyBelongsToPage(event)) {"),
+            "Escape does not give way to a focused control"
+        );
+        // And the page rule comes from `:focus-visible`, not from focus alone.
+        assert!(!flat.contains("document.activeElement.tagName"));
     }
 
     #[test]
@@ -389,5 +520,34 @@ mod tests {
             dom.render_immediate_to_vec();
         }
         assert_eq!(delivered.0.get(), 0);
+    }
+
+    #[test]
+    fn the_modified_flag_is_read_true_false_and_absent() {
+        let with = |modified: serde_json::Value| json!({ "kind": "press", "source": "keyboard", "t": 5, "wall": 0, "modified": modified });
+        assert_eq!(
+            parse_message(with(json!(true))).map(|input| input.modifiers),
+            Ok(PressModifiers::Held)
+        );
+        assert_eq!(
+            parse_message(with(json!(false))).map(|input| input.modifiers),
+            Ok(PressModifiers::None)
+        );
+        assert_eq!(
+            parse_message(message("press", "keyboard")).map(|input| input.modifiers),
+            Ok(PressModifiers::None),
+            "absent means no modifier"
+        );
+    }
+
+    #[test]
+    fn a_modified_flag_that_is_not_a_boolean_is_malformed() {
+        for bad in [json!("true"), json!(1), json!(null)] {
+            let value = json!({ "kind": "press", "source": "keyboard", "t": 5, "wall": 0, "modified": bad });
+            assert!(
+                matches!(parse_message(value), Err(InputMessageError::Malformed(_))),
+                "modified = {bad}"
+            );
+        }
     }
 }

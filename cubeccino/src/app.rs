@@ -1032,4 +1032,58 @@ mod tests {
             "the first write, then one holding the last choice"
         );
     }
+
+    #[test]
+    fn a_newer_theme_that_came_in_behind_a_refused_write_gets_one_attempt() {
+        let storage = SharedMemory::default();
+        let (mut dom, theme) = start(&storage);
+        settle(&mut dom);
+
+        storage.writes.set_mode(WriteMode::Hold);
+        set_theme(&dom, theme, frappe());
+        settle(&mut dom);
+        set_theme(&dom, theme, latte());
+        settle(&mut dom);
+        assert_eq!(storage.writes.attempts(), 1);
+
+        storage.writes.set_mode(WriteMode::Fail);
+        settle(&mut dom);
+        assert_eq!(
+            storage.writes.attempted(),
+            [
+                r#"{"flavor":"frappe","accent":"red"}"#,
+                r#"{"flavor":"latte","accent":"teal"}"#
+            ],
+            "the newer theme was attempted once, the failed one not again"
+        );
+        for _ in 0..3 {
+            settle(&mut dom);
+        }
+        assert_eq!(
+            storage.writes.attempts(),
+            2,
+            "no snapshot is retried by itself"
+        );
+    }
+
+    #[test]
+    fn a_newer_theme_that_the_store_accepts_is_saved_after_a_refused_one() {
+        let storage = SharedMemory::default();
+        let (mut dom, theme) = start(&storage);
+        settle(&mut dom);
+        storage.writes.set_mode(WriteMode::Hold);
+        set_theme(&dom, theme, frappe());
+        settle(&mut dom);
+        set_theme(&dom, theme, latte());
+        settle(&mut dom);
+
+        storage.writes.fail_next(1);
+        storage.writes.set_mode(WriteMode::Succeed);
+        settle(&mut dom);
+        assert_eq!(
+            storage.stored("theme").as_deref(),
+            Some(r#"{"flavor":"latte","accent":"teal"}"#)
+        );
+        assert_eq!(storage.writes.attempts(), 2);
+    }
 }

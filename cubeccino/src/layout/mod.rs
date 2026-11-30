@@ -975,6 +975,7 @@ mod tests {
             source: TimingSource::Keyboard,
             at: MonotonicMillis::new(t),
             wall_clock: UtcMillis::from_millis(0),
+            modifiers: crate::timer::input::PressModifiers::None,
         }
     }
 

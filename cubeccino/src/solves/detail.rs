@@ -19,6 +19,7 @@ use dioxus::logger::tracing::warn;
 use dioxus::prelude::*;
 
 use super::SolveLogHandle;
+use crate::eval_reply::{Reply, guarded, ok_reply};
 use crate::focus::focus_element;
 use crate::layout::FOCUS_RING;
 use crate::settings::use_precision;
@@ -92,11 +93,15 @@ pub fn comment_error_message(error: &CoreError) -> String {
 ///
 /// `text` is embedded as a JSON string, which is a valid JavaScript string
 /// literal, so quotes, backslashes and control characters in a scramble can
-/// never end the literal early or inject script. It ends in `return null;`
-/// because the web evaluator treats a script that returns nothing as failed.
+/// never end the literal early or inject script. A refused clipboard write
+/// rejects, so the script is [`guarded`]: the refusal comes back as a reply and
+/// the script still resolves.
 fn copy_script(text: &str) -> String {
     let literal = serde_json::Value::String(text.to_owned()).to_string();
-    format!("await navigator.clipboard.writeText({literal});\nreturn null;")
+    guarded(&format!(
+        "await navigator.clipboard.writeText({literal});\n{}",
+        ok_reply("null")
+    ))
 }
 
 /// One of the two empty focusable elements that bracket the dialog and keep
@@ -353,8 +358,12 @@ pub fn SolveDetail() -> Element {
                             onclick: move |_| {
                                 let script = copy_script(&copy_text);
                                 spawn(async move {
-                                    match document::eval(&script).join::<serde_json::Value>().await {
-                                        Ok(_) => copy_status.set(CopyStatus::Copied),
+                                    match document::eval(&script).join::<Reply<()>>().await {
+                                        Ok(Reply::Ok { .. }) => copy_status.set(CopyStatus::Copied),
+                                        Ok(Reply::Refused { kind }) => {
+                                            warn!("the clipboard refused the scramble: {kind}");
+                                            copy_status.set(CopyStatus::Failed);
+                                        }
                                         Err(error) => {
                                             warn!("could not copy the scramble: {error}");
                                             copy_status.set(CopyStatus::Failed);
@@ -446,6 +455,7 @@ pub fn SolveDetail() -> Element {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::eval_reply::testing::assert_guarded;
 
     #[test]
     fn empty_and_whitespace_comment_input_removes_the_comment() {
@@ -492,8 +502,12 @@ mod tests {
     fn the_copy_script_embeds_the_scramble_as_a_json_string() {
         assert_eq!(
             copy_script("R U R' U'"),
-            "await navigator.clipboard.writeText(\"R U R' U'\");\nreturn null;"
+            guarded(&format!(
+                "await navigator.clipboard.writeText(\"R U R' U'\");\n{}",
+                ok_reply("null")
+            ))
         );
+        assert_guarded(&copy_script("R U R' U'"));
     }
 
     #[test]
@@ -501,7 +515,10 @@ mod tests {
         let hostile = "x\"); alert(1); (\"\\\n";
         assert_eq!(
             copy_script(hostile),
-            "await navigator.clipboard.writeText(\"x\\\"); alert(1); (\\\"\\\\\\n\");\nreturn null;"
+            guarded(&format!(
+                "await navigator.clipboard.writeText(\"x\\\"); alert(1); (\\\"\\\\\\n\");\n{}",
+                ok_reply("null")
+            ))
         );
     }
 

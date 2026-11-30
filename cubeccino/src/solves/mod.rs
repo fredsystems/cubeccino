@@ -16,9 +16,12 @@
 //! storage still holds the text this tab last read or wrote. That narrows the
 //! window in which a stale tab overwrites another tab's solves, to the time a
 //! write takes to reach the other tab's process, but does not close it:
-//! `localStorage` is not atomic across tabs, and the `storage` event, which
-//! makes the log read-only, covers the rest. The list says so if a write does
-//! not take: see [`SaveStatus`].
+//! `localStorage` is not atomic across tabs. Two tabs can both pass the check
+//! before either write reaches the other; the later write then replaces the
+//! earlier tab's solves in storage, and those solves survive only in the
+//! earlier tab's memory, which goes read-only when the `storage` event for the
+//! other tab's write arrives. The list says so if a write does not take: see
+//! [`SaveStatus`].
 
 pub mod detail;
 pub mod list;
@@ -40,8 +43,9 @@ use store::{DeletedSolve, SolveLog, SolveLogError};
 use crate::scramble::{ActivePuzzle, CurrentScramble};
 use crate::settings::use_settings;
 use crate::storage::{
-    ConditionalSave, LoadOutcome, LoadedText, LocalStore, SaveFailure, SaveRequest, SaveStatus,
-    StorageBackend, begin_save, clear_stale_failure, js_string, storage_key,
+    AfterFailure, ConditionalSave, LoadOutcome, LoadedText, LocalStore, SaveFailure, SaveRequest,
+    SaveStatus, StorageBackend, after_failed_write, begin_save, clear_stale_failure, js_string,
+    storage_key,
 };
 use crate::timer::controller::{FinishedSolve, SolveContext, build_solve};
 
@@ -67,7 +71,10 @@ pub enum ReadOnlyReason {
     /// and it may be recoverable, with a log that lacks it.
     Unreadable,
     /// Another tab changed the stored log. This tab's copy is out of date, so
-    /// saving it would erase that tab's solves.
+    /// saving it would erase that tab's solves. This tab's own solves since
+    /// stay in memory. If the other tab's write replaced solves this tab had
+    /// already saved (both passed the check before either write arrived), they
+    /// survive only here, until the tab closes.
     ChangedElsewhere,
 }
 
@@ -305,7 +312,9 @@ struct LogSaveSignals {
 /// wrote. If it does not, another tab has written since: nothing is written,
 /// and the log goes read-only with its solves kept in memory. The check is
 /// not atomic across tabs, so it narrows the window for a lost race rather
-/// than closing it: see [`StorageBackend::compare_and_set`]. A failed write
+/// than closing it, and a tab that loses one finds out from the `storage`
+/// event, not from this loop: see [`StorageBackend::compare_and_set`]. A
+/// failed write
 /// leaves the baseline alone and ends in [`SaveStatus::Unsaved`]; it is not
 /// retried here. After a confirmed write the log is looked at again, which is
 /// where changes made during the write are coalesced into the next one.
@@ -324,14 +333,32 @@ async fn save_log_until_settled<B: StorageBackend + Clone>(
         mut stored,
         mut status,
     } = signals;
+    // The snapshot whose write was refused last, and why.
+    let mut failed: Option<(SolveLog, SaveFailure)> = None;
     loop {
         let snapshot = log.peek().clone();
         let baseline = stored.peek().clone();
         let current_phase = *phase.peek();
-        if save_decision(current_phase, &snapshot, baseline.as_ref()) == SolveSave::Skip {
+        let wanted = (save_decision(current_phase, &snapshot, baseline.as_ref())
+            == SolveSave::Save)
+            .then_some(snapshot);
+        if let Some((last, failure)) = &failed {
+            match after_failed_write(last, wanted.as_ref()) {
+                AfterFailure::Settled => {
+                    status.set(SaveStatus::Saved);
+                    return;
+                }
+                AfterFailure::GiveUp => {
+                    status.set(SaveStatus::Unsaved(*failure));
+                    return;
+                }
+                AfterFailure::AttemptNewer => {}
+            }
+        }
+        let Some(snapshot) = wanted else {
             status.set(SaveStatus::Saved);
             return;
-        }
+        };
         let expected = baseline
             .as_ref()
             .and_then(|baseline| baseline.text.as_deref());
@@ -339,10 +366,13 @@ async fn save_log_until_settled<B: StorageBackend + Clone>(
             .compare_and_save(SOLVES_STORAGE_NAME, expected, &snapshot)
             .await
         {
-            Ok(ConditionalSave::Written(text)) => stored.set(Some(StoredLog {
-                log: snapshot,
-                text: Some(text),
-            })),
+            Ok(ConditionalSave::Written(text)) => {
+                failed = None;
+                stored.set(Some(StoredLog {
+                    log: snapshot,
+                    text: Some(text),
+                }));
+            }
             Ok(ConditionalSave::Changed) => {
                 warn!("the saved solves were changed in another tab; this tab will not save");
                 let now = *phase.peek();
@@ -358,8 +388,7 @@ async fn save_log_until_settled<B: StorageBackend + Clone>(
             }
             Err(error) => {
                 warn!("could not save the solves to local storage: {error}");
-                status.set(SaveStatus::Unsaved(SaveFailure::from(&error)));
-                return;
+                failed = Some((snapshot, SaveFailure::from(&error)));
             }
         }
     }
@@ -2773,5 +2802,121 @@ mod tests {
         settle(&mut dom);
         assert_eq!(memory.writes.attempts(), 0, "nothing was written");
         assert_eq!(stored_times(&memory), [1_000, 2_000]);
+    }
+
+    #[test]
+    fn a_write_refused_after_the_user_reverted_leaves_the_log_saved() {
+        let memory = Memory::holding(&log_text(&recorded_log(&[500])));
+        let (mut dom, handle) = list_over(&memory);
+        memory.writes.set_mode(WriteMode::Hold);
+        record(&dom, handle, 1_000);
+        settle(&mut dom);
+        let id = dom.in_runtime(|| handle.with_log(|log| log.solves_for(Puzzle::Cube3x3)[1].id));
+        dom.in_runtime(|| handle.delete(id));
+        settle(&mut dom);
+        assert_eq!(status_of(&dom, handle), SaveStatus::Saving);
+
+        memory.writes.set_mode(WriteMode::Fail);
+        settle(&mut dom);
+        assert_eq!(
+            status_of(&dom, handle),
+            SaveStatus::Saved,
+            "the log is what storage confirmed again"
+        );
+        assert_eq!(memory.writes.attempts(), 1, "and nothing is retried");
+    }
+
+    #[test]
+    fn a_newer_snapshot_that_came_in_behind_a_refused_write_gets_one_attempt() {
+        let memory = Memory::new();
+        let (mut dom, handle) = list_over(&memory);
+        memory.writes.set_mode(WriteMode::Hold);
+        record(&dom, handle, 1_000);
+        settle(&mut dom);
+        record(&dom, handle, 2_000);
+        settle(&mut dom);
+
+        memory.writes.set_mode(WriteMode::Fail);
+        settle(&mut dom);
+        let attempted: Vec<Vec<u32>> = memory
+            .writes
+            .attempted()
+            .iter()
+            .map(|text| raw_times(&serde_json::from_str(text).unwrap()))
+            .collect();
+        assert_eq!(attempted, [vec![1_000], vec![1_000, 2_000]]);
+        assert_eq!(
+            status_of(&dom, handle),
+            SaveStatus::Unsaved(SaveFailure::Storage)
+        );
+        for _ in 0..3 {
+            settle(&mut dom);
+        }
+        assert_eq!(
+            memory.writes.attempts(),
+            2,
+            "no snapshot is retried by itself"
+        );
+    }
+
+    #[test]
+    fn a_newer_snapshot_that_the_store_accepts_is_saved_after_a_refused_one() {
+        let memory = Memory::new();
+        let (mut dom, handle) = list_over(&memory);
+        memory.writes.set_mode(WriteMode::Hold);
+        record(&dom, handle, 1_000);
+        settle(&mut dom);
+        record(&dom, handle, 2_000);
+        settle(&mut dom);
+
+        memory.writes.fail_next(1);
+        memory.writes.set_mode(WriteMode::Succeed);
+        settle(&mut dom);
+        assert_eq!(stored_times(&memory), [1_000, 2_000]);
+        assert_eq!(status_of(&dom, handle), SaveStatus::Saved);
+        assert_eq!(memory.writes.attempts(), 2);
+    }
+
+    #[test]
+    fn two_tabs_that_both_pass_the_check_both_stop_saving_and_the_loser_keeps_its_solves() {
+        // Both tabs hold the baseline [X]. A saves [X, A]. B's write passed its
+        // own check before A's reached it, so it replaced A's text in storage:
+        // that is simulated by writing [X, B] directly, the one thing the
+        // atomic in-memory backend cannot do. Each tab then hears of the
+        // other's write.
+        let base = recorded_log(&[1_000]);
+        let memory = Memory::holding(&log_text(&base));
+        let (mut dom_a, a) = start(&memory);
+        let (mut dom_b, b) = start(&memory);
+        settle(&mut dom_a);
+        settle(&mut dom_b);
+
+        record(&dom_a, a, 2_000);
+        settle(&mut dom_a);
+        assert_eq!(stored_times(&memory), [1_000, 2_000]);
+        record(&dom_b, b, 3_000);
+        memory.seed(SOLVES_KEY, &log_text(&with_solve(&base, 3_000)));
+
+        dom_a.in_runtime(|| storage_changed(a.phase, a.watch));
+        dom_b.in_runtime(|| storage_changed(b.phase, b.watch));
+        settle(&mut dom_a);
+        settle(&mut dom_b);
+        let read_only = SolveLogPhase::ReadOnly(ReadOnlyReason::ChangedElsewhere);
+        assert_eq!(phase_of(&dom_a, a), read_only);
+        assert_eq!(phase_of(&dom_b, b), read_only);
+        assert_eq!(
+            raw_times(&snapshot(&dom_a, a)),
+            [1_000, 2_000],
+            "the replaced solve survives in the earlier tab's memory"
+        );
+
+        // Neither tab writes again.
+        let attempts = memory.writes.attempts();
+        record(&dom_a, a, 4_000);
+        record(&dom_b, b, 5_000);
+        settle(&mut dom_a);
+        settle(&mut dom_b);
+        assert_eq!(memory.writes.attempts(), attempts);
+        assert_eq!(stored_times(&memory), [1_000, 3_000]);
     }
 }
