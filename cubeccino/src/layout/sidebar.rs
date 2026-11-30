@@ -8,6 +8,8 @@
 
 use dioxus::prelude::*;
 
+use crate::solves::list::SolveList;
+
 /// The id of the sidebar's content, referenced by the handle's
 /// `aria-controls`.
 const SHEET_CONTENT_ID: &str = "sidebar-content";
@@ -106,7 +108,7 @@ pub fn Sidebar() -> Element {
                 class: "flex flex-col gap-6 p-4 {state().content_visibility_class()}",
                 section {
                     h2 { class: "mb-2 text-lg font-semibold", "Solves" }
-                    p { class: "text-subtext1", "No solves yet." }
+                    SolveList {}
                 }
                 section {
                     h2 { class: "mb-2 text-lg font-semibold", "Statistics" }

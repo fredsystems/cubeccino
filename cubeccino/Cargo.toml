@@ -18,6 +18,7 @@ ignored = ["getrandom", "wasm-bindgen"]
 [dependencies]
 cubeccino-core = { workspace = true, features = ["id-generation"] }
 cubeccino-scramble = { workspace = true }
+cubeccino-stats = { workspace = true }
 cubeccino-timer = { workspace = true }
 dioxus.workspace = true
 rand = { workspace = true, features = ["thread_rng"] }

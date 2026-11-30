@@ -124,6 +124,18 @@ fn decode<T: DeserializeOwned>(key: &str, raw: &str) -> Option<T> {
     }
 }
 
+/// What reading a stored value found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LoadOutcome<T> {
+    /// Nothing is stored under the key.
+    Absent,
+    /// A value was stored and decoded.
+    Loaded(T),
+    /// Something is stored, or the store could not be read, but no value came
+    /// out of it: a backend failure or text that does not decode.
+    Unreadable,
+}
+
 /// Persists serde values under namespaced keys in a [`StorageBackend`].
 #[derive(Debug, Clone, Copy, Default)]
 pub struct LocalStore<B: StorageBackend = EvalStorage> {
@@ -141,20 +153,43 @@ impl<B: StorageBackend> LocalStore<B> {
     ///
     /// Returns `None` when nothing is saved, when the backend cannot be read,
     /// and when the saved text cannot be decoded as a `T`; the last two are
-    /// logged.
+    /// logged. A caller that must not overwrite what it could not read uses
+    /// [`LocalStore::load_checked`] instead.
     #[expect(
         clippy::future_not_send,
         reason = "Dioxus runs futures on a single-threaded executor and `document::eval`'s \
                   future is not `Send` on wasm32"
     )]
     pub async fn load<T: DeserializeOwned>(&self, name: &str) -> Option<T> {
+        match self.load_checked(name).await {
+            LoadOutcome::Loaded(value) => Some(value),
+            LoadOutcome::Absent | LoadOutcome::Unreadable => None,
+        }
+    }
+
+    /// Loads the value saved under `name`, telling an empty store apart from
+    /// one that could not be read.
+    ///
+    /// [`LoadOutcome::Unreadable`] covers a backend failure and text that does
+    /// not decode as a `T`, and is logged. The difference matters to a value
+    /// the app keeps writing back, such as the solve log: saving over stored
+    /// data that could not be read would destroy it, so such a caller stops
+    /// saving instead of treating the failure as "nothing stored".
+    #[expect(
+        clippy::future_not_send,
+        reason = "Dioxus runs futures on a single-threaded executor and `document::eval`'s \
+                  future is not `Send` on wasm32"
+    )]
+    pub async fn load_checked<T: DeserializeOwned>(&self, name: &str) -> LoadOutcome<T> {
         let key = storage_key(name);
         match self.backend.get(&key).await {
-            Ok(Some(raw)) => decode(&key, &raw),
-            Ok(None) => None,
+            Ok(Some(raw)) => {
+                decode(&key, &raw).map_or(LoadOutcome::Unreadable, LoadOutcome::Loaded)
+            }
+            Ok(None) => LoadOutcome::Absent,
             Err(error) => {
                 warn!("could not read {key} from local storage: {error}");
-                None
+                LoadOutcome::Unreadable
             }
         }
     }
@@ -320,6 +355,42 @@ mod tests {
     fn load_when_the_backend_read_fails_is_none() {
         let store = LocalStore::new(MemoryStorage::new(Failure::OnRead));
         assert_eq!(ready(store.load::<ThemeSettings>("theme")), None);
+    }
+
+    #[test]
+    fn load_checked_reports_a_stored_value_as_loaded() {
+        let store = LocalStore::new(MemoryStorage::new(Failure::Never));
+        store.save("theme", &sample_theme());
+        assert_eq!(
+            ready(store.load_checked::<ThemeSettings>("theme")),
+            LoadOutcome::Loaded(sample_theme())
+        );
+    }
+
+    #[test]
+    fn load_checked_reports_an_empty_store_as_absent() {
+        let store = LocalStore::new(MemoryStorage::new(Failure::Never));
+        assert_eq!(
+            ready(store.load_checked::<ThemeSettings>("theme")),
+            LoadOutcome::Absent
+        );
+    }
+
+    #[test]
+    fn load_checked_reports_undecodable_text_and_a_failed_read_as_unreadable() {
+        for raw in ["{not json", "42", r#"{"flavor":"neon"}"#, ""] {
+            let store = LocalStore::new(MemoryStorage::with_entry("cubeccino.v1.theme", raw));
+            assert_eq!(
+                ready(store.load_checked::<ThemeSettings>("theme")),
+                LoadOutcome::Unreadable,
+                "{raw:?}"
+            );
+        }
+        let failing = LocalStore::new(MemoryStorage::new(Failure::OnRead));
+        assert_eq!(
+            ready(failing.load_checked::<ThemeSettings>("theme")),
+            LoadOutcome::Unreadable
+        );
     }
 
     #[test]

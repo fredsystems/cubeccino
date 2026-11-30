@@ -1139,6 +1139,7 @@ version = "0.1.0-alpha.0"
 dependencies = [
  "cubeccino-core",
  "cubeccino-scramble",
+ "cubeccino-stats",
  "cubeccino-timer",
  "dioxus",
  "getrandom 0.4.3",

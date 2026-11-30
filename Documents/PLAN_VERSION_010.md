@@ -986,6 +986,11 @@ and count, so a wrong count with an equal value fails.
   and `10.009` in `Thousandths` (raw milliseconds).
 - Scheduling: Task 7, which owns both the core helper and the app wiring,
   before the statistics panel displays averages.
+- **Done** in 7.4, where the list's per-row averages are the first averages
+  shown. `SolveResult::recorded` uses `format_result`'s truncation function,
+  with boundary tests. The app's `recorded_results` feeds every statistic.
+  Five 10.009 s singles give an ao5 of `10.00` in `Hundredths` and `10.009`
+  in `Thousandths`.
 
 ##### 5.C2 — First-party path dependency without a version or workspace entry
 
@@ -1785,6 +1790,44 @@ scramble, and delete (with undo toast).
 
 Deliverable: unit tests for `SolveLog` mutations and persistence round-trip.
 
+**Done (2026-11-29).**
+
+- `SolveLog` (plain Rust): one default session per puzzle, created on demand,
+  plus record, penalty and comment edits, delete and restore at the original
+  index, and `merge_loaded`. Stored text is re-validated on decode.
+- Persistence:
+  - `LocalStore::load_checked` separates `Absent` from `Unreadable`.
+  - Unreadable stored solves put the log in `ReadOnly`: solves work in
+    memory, are never saved over the old data, and the list shows a notice.
+  - A solve recorded while the read is pending is merged, not lost.
+- Recording: `app.rs` records against the scramble that was solved, with its
+  puzzle, before drawing the next one. The `TODO(task-07)` hand-off and the
+  dead-code expectations from 7.2 and 7.3 are gone.
+- The list shows solves newest first, with the chronological number, the
+  penalised time, a `+2` badge, and per-row ao5/ao12. The rolling averages
+  are computed once per log change from recorded results (5.C1).
+- The detail dialog (`role="dialog"`, `aria-modal`):
+  - sets the penalty, saves a validated comment, copies the scramble and
+    deletes;
+  - Escape closes it, and focus returns to the row;
+  - the undo toast stays until it is dismissed, undone, or the next solve is
+    recorded.
+- Deviations:
+  - `session_for` returns a `Result` (`SessionName::new` is fallible).
+  - The dialog and rows are components without props; see 7.C5.
+  - `storage.rs` gained `load_checked`.
+  - Also touched: `sidebar.rs` (the list replaces the placeholder),
+    `layout/mod.rs` (scan and contrast pairs), and `timer/display.rs` (the one
+    shared precision const, still `TODO(task-07)` until 7.6).
+- Save cost at 10 000 solves (release): compare 35–99 µs, clone 0.48 ms,
+  serialise 1.9 ms, about 3 MB of JSON. See 7.C4.
+- Manual checks for the maintainer:
+  - Solves persist across a reload on web and desktop.
+  - Penalty changes, comment edits and deletes persist, and Undo restores the
+    solve in its place.
+  - "Copy scramble" puts the text on the clipboard.
+  - Space does nothing while the dialog is open, and Escape closes it.
+
 #### 7.5 — Statistics panel and puzzle selector
 
 Scope: `cubeccino/src/solves/stats_panel.rs`, `cubeccino/src/layout/header.rs`.
@@ -1888,6 +1931,44 @@ format times itself.
 - Scheduling: Task 23 (PWA and release workflow), which owns the production
   web bundle. Deferred because the cost is a few hundred bytes of
   token-only CSS.
+
+##### 7.C4 — A full `localStorage` loses new solves silently
+
+- Surface point: 7.4 review. Each change rewrites the whole log, at about
+  300 bytes per solve, so the usual 5 MB quota is reached near 17 000 solves.
+  `StorageBackend::set` is fire-and-forget: a quota error is only logged, and
+  the user is not told.
+- Impact: beyond the quota, new solves live only in memory and are lost on
+  reload, with no visible warning.
+- Scope of fix: `cubeccino/src/storage.rs` (report write failures),
+  `cubeccino/src/solves/` (show a notice and stop claiming the log is saved).
+- Approach: have `set` return its outcome asynchronously, and set a
+  "not saved" state shown in the list, as `ReadOnly` is.
+- Verification: a headless test with a backend whose writes fail shows the
+  notice.
+- Scheduling: Task 16 (sync and local-data import), which reads this store
+  and moves solves to the server, removing the quota as the limit. No
+  realistic v0.1 user reaches 17 000 solves before then.
+
+##### 7.C5 — Components with props trip `clippy::empty_enums`
+
+- Surface point: 7.4. `#[component]` with any prop derives `Props`, and
+  `dioxus-core-macro` 0.7.10 (`src/props/mod.rs`, lines 1221 and 1329)
+  emits empty enums for compile-time field checks. The workspace denies
+  `clippy::nursery`, which includes `empty_enums`, and the macro's own
+  `#[allow]` list omits it.
+- Impact: no app component can take props. 7.4 shares state through context
+  instead (`DetailState`), which is workable but awkward for reusable
+  components.
+- Scope of fix: the workspace `Cargo.toml` lints, or the app crate's lint
+  table.
+- Approach: an orchestrator or maintainer decision. Options are to allow
+  `empty_enums` in the app crate with the reason, or to keep components
+  without props. Also report upstream to `DioxusLabs/dioxus` that the
+  derive's allow list should include `clippy::empty_enums`.
+- Verification: a component with a prop passes `cargo xtask lint-clippy`.
+- Scheduling: Task 8, before 8.2, whose cube picker and page are the next
+  components that would take props.
 
 ---
 

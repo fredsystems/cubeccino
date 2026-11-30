@@ -50,13 +50,6 @@ pub struct FinishedSolve {
 
 /// What a solve is recorded against: everything about it the timer does not
 /// know.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "TODO(task-07): consumed when finished solves are handed to the solve log"
-    )
-)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SolveContext {
     /// The puzzle being solved.
@@ -73,13 +66,6 @@ pub struct SolveContext {
 ///
 /// The identifier is a parameter so tests are deterministic; production passes
 /// [`SolveId::generate`].
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "TODO(task-07): consumed when finished solves are handed to the solve log"
-    )
-)]
 #[must_use]
 pub fn build_solve(finished: FinishedSolve, context: SolveContext, id: SolveId) -> Solve {
     Solve {

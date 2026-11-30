@@ -47,13 +47,6 @@ impl CurrentScramble {
     }
 
     /// The puzzle the scramble is for.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "TODO(task-07): read when the finished solve is recorded with its puzzle"
-        )
-    )]
     #[must_use]
     pub const fn puzzle(&self) -> Puzzle {
         self.scramble.puzzle()
@@ -96,13 +89,6 @@ pub struct ActivePuzzle(pub Signal<Puzzle>);
 
 impl ActivePuzzle {
     /// The active puzzle. Subscribes the caller.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "TODO(task-07): read when the finished solve is recorded with its puzzle"
-        )
-    )]
     #[must_use]
     pub fn get(self) -> Puzzle {
         *self.0.read()

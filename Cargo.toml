@@ -26,6 +26,7 @@ conv2 = "0.4.2"
 criterion = "0.8.2"
 cubeccino-core = { path = "cubeccino-core", version = "0.1.0-alpha.0" }
 cubeccino-scramble = { path = "cubeccino-scramble", version = "0.1.0-alpha.0" }
+cubeccino-stats = { path = "cubeccino-stats", version = "0.1.0-alpha.0" }
 cubeccino-timer = { path = "cubeccino-timer", version = "0.1.0-alpha.0" }
 # Dioxus and its CLI (`dx`, from the dev shell) must stay on the same minor
 # line; the dev shell's `dioxus-cli` is the version `dx` reports.

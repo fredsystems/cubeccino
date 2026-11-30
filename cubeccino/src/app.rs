@@ -6,11 +6,12 @@
 //! The root component and its context providers.
 
 use cubeccino_core::Puzzle;
-use dioxus::logger::tracing::info;
+use dioxus::logger::tracing::warn;
 use dioxus::prelude::*;
 
 use crate::layout;
 use crate::scramble::{ActivePuzzle, use_scramble};
+use crate::solves::use_solve_log;
 use crate::storage::{EvalStorage, LocalStore, StorageBackend};
 use crate::theme::ThemeSettings;
 use crate::theme::apply::apply_theme;
@@ -284,10 +285,18 @@ pub fn App() -> Element {
     let scramble = use_scramble(puzzle);
     use_context_provider(|| scramble);
 
-    // TODO(task-07): hand the finished solve to the solve log. Until it
-    // exists the solve is only logged.
+    let solves = use_solve_log::<EvalStorage>();
+    use_context_provider(|| solves);
+
+    // The solve is recorded against the scramble it was solved from, then the
+    // next scramble is drawn. The puzzle comes from that scramble, not from
+    // the active puzzle, which may have changed meanwhile.
     let on_finish = use_callback(move |finished: FinishedSolve| {
-        info!("solve finished: {finished:?}");
+        if let Some(solved) = scramble.current() {
+            solves.record_finished(finished, solved.puzzle(), solved.text().clone());
+        } else {
+            warn!("a solve finished with no scramble, so it was not recorded");
+        }
         scramble.regenerate();
     });
     let _timer = use_timer_controller(on_finish);

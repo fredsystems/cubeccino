@@ -88,7 +88,7 @@ mod tests {
     use crate::timer::display::TimerTone;
 
     /// The sources scanned for colours that bypass the catppuccin tokens.
-    const SCANNED_SOURCES: [(&str, &str); 11] = [
+    const SCANNED_SOURCES: [(&str, &str); 15] = [
         ("layout/header.rs", include_str!("header.rs")),
         ("layout/sidebar.rs", include_str!("sidebar.rs")),
         ("layout/mod.rs", include_str!("mod.rs")),
@@ -106,6 +106,10 @@ mod tests {
             "scramble/preview.rs",
             include_str!("../scramble/preview.rs"),
         ),
+        ("solves/mod.rs", include_str!("../solves/mod.rs")),
+        ("solves/store.rs", include_str!("../solves/store.rs")),
+        ("solves/list.rs", include_str!("../solves/list.rs")),
+        ("solves/detail.rs", include_str!("../solves/detail.rs")),
     ];
 
     /// The generated palette that defines every flavour's colours.
@@ -150,12 +154,13 @@ mod tests {
     /// listed here escapes the contrast check. The timer digits are not here:
     /// they are large text, checked against [`LARGE_TEXT_CONTRAST`] for every
     /// timer state instead.
-    const TEXT_BACKGROUND_PAIRS: [(&str, &str, &str); 18] = [
+    const TEXT_BACKGROUND_PAIRS: [(&str, &str, &str); 19] = [
         ("page text", "text", "base"),
         ("timer label", "subtext1", "base"),
         ("scramble text", "text", "base"),
         ("new scramble button", "text", "base"),
         ("new scramble button hover", "text", "crust"),
+        ("solve badge and toast", "text", "surface0"),
         ("app name", "text", "mantle"),
         ("disabled puzzle select", "subtext1", "mantle"),
         ("theme button", "text", "base"),

@@ -23,7 +23,7 @@ use super::controller::TimerHandle;
 ///
 /// This is the WCA precision (hundredths below 10 minutes), the default.
 // TODO(task-07): the settings subtask supplies the user's choice instead.
-const DISPLAY_PRECISION: Precision = Precision::Hundredths;
+pub const DISPLAY_PRECISION: Precision = Precision::Hundredths;
 
 /// Zero milliseconds, shown before the first solve and while holding.
 ///

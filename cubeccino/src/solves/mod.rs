@@ -1,0 +1,981 @@
+// Copyright (C) 2026 Fred Clausen
+// Use of this source code is governed by an MIT-style
+// license that can be found in the LICENSE file or at
+// https://opensource.org/licenses/MIT.
+
+//! The solve log as the app uses it: recording, persistence and statistics.
+//!
+//! [`store::SolveLog`] is the plain data and its mutations.
+//! [`use_solve_log`] keeps one in a signal, loads it from local storage at
+//! start and saves it after every change; [`SolveLogHandle`] is how components
+//! edit it. [`list::SolveList`] and [`detail::SolveDetail`] show it.
+//!
+//! Saving never overwrites stored solves the app could not read: see
+//! [`SolveLogPhase`].
+
+pub mod detail;
+pub mod list;
+pub mod store;
+
+use cubeccino_core::{
+    Penalty, Precision, Puzzle, ScrambleText, SessionId, Solve, SolveId, SolveResult,
+};
+use dioxus::logger::tracing::warn;
+use dioxus::prelude::{
+    ReadableExt, Signal, WritableExt, spawn, use_context, use_effect, use_hook, use_signal,
+};
+use store::{DeletedSolve, SolveLog, SolveLogError};
+
+use crate::storage::{LoadOutcome, LocalStore, StorageBackend};
+use crate::timer::controller::{FinishedSolve, SolveContext, build_solve};
+
+/// The name the solve log is saved under (`cubeccino.v1.solves`).
+const SOLVES_STORAGE_NAME: &str = "solves";
+
+/// Where the solve log is in its life with local storage.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SolveLogPhase {
+    /// The stored log is still being read. Solves recorded now are kept in
+    /// memory and merged with it when it arrives; nothing is saved yet.
+    Loading,
+    /// The stored log was read, or there was none. Every change is saved.
+    Ready,
+    /// Something is stored that could not be read. Solves work in memory but
+    /// are never saved: writing would replace the unreadable data, which may
+    /// be recoverable, with a log that lacks it.
+    ReadOnly,
+}
+
+/// Whether the log should be written to storage now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SolveSave {
+    /// Leave storage as it is.
+    Skip,
+    /// Write the log.
+    Save,
+}
+
+/// Merges what storage held into `log` and says what phase follows.
+///
+/// Also returns the log as it is stored, if it is known: the baseline that
+/// the next save is compared with, so loading alone writes nothing back.
+fn apply_load(
+    log: &mut SolveLog,
+    outcome: LoadOutcome<SolveLog>,
+) -> (SolveLogPhase, Option<SolveLog>) {
+    match outcome {
+        LoadOutcome::Loaded(stored) => {
+            let baseline = stored.clone();
+            log.merge_loaded(stored);
+            (SolveLogPhase::Ready, Some(baseline))
+        }
+        LoadOutcome::Absent => (SolveLogPhase::Ready, Some(SolveLog::default())),
+        LoadOutcome::Unreadable => (SolveLogPhase::ReadOnly, None),
+    }
+}
+
+/// Whether to write `log`, given the phase and the log as last stored.
+///
+/// Only a [`SolveLogPhase::Ready`] log is written, and only when it differs
+/// from what storage holds.
+fn save_decision(phase: SolveLogPhase, log: &SolveLog, stored: Option<&SolveLog>) -> SolveSave {
+    match phase {
+        SolveLogPhase::Loading | SolveLogPhase::ReadOnly => SolveSave::Skip,
+        SolveLogPhase::Ready if stored == Some(log) => SolveSave::Skip,
+        SolveLogPhase::Ready => SolveSave::Save,
+    }
+}
+
+/// Records a finished solve of `puzzle` with the scramble it was solved from.
+///
+/// The solve joins the puzzle's default session, which is created on demand
+/// with the id from `new_session`. No cube is selected yet.
+///
+/// # Errors
+///
+/// Returns the error from [`SolveLog::session_for`].
+fn record_into(
+    log: &mut SolveLog,
+    finished: FinishedSolve,
+    puzzle: Puzzle,
+    scramble: ScrambleText,
+    new_session: impl FnOnce() -> SessionId,
+    solve_id: SolveId,
+) -> Result<(), SolveLogError> {
+    let session_id = log.session_for(puzzle, finished.recorded_at, new_session)?;
+    let context = SolveContext {
+        puzzle,
+        session_id,
+        scramble,
+        cube_id: None,
+    };
+    log.record(build_solve(finished, context, solve_id));
+    Ok(())
+}
+
+/// The results of `solves`, in the order given, as `precision` records them.
+///
+/// Statistics are computed from these, not from the raw milliseconds: with
+/// [`Precision::Hundredths`] each single is first truncated as a competition
+/// records it (WCA Regulations 9f1 and 9f2), so an average matches one worked
+/// out from the written times. `cubeccino-stats` stays precision-agnostic.
+#[must_use]
+pub fn recorded_results(solves: &[&Solve], precision: Precision) -> Vec<SolveResult> {
+    solves
+        .iter()
+        .map(|solve| solve.result().recorded(precision))
+        .collect()
+}
+
+/// The solve log and its edit operations, shared through context.
+#[derive(Clone, Copy)]
+pub struct SolveLogHandle {
+    log: Signal<SolveLog>,
+    phase: Signal<SolveLogPhase>,
+    /// The most recently deleted solve, offered for undo until it is
+    /// dismissed, undone or the next solve is recorded.
+    undo: Signal<Option<DeletedSolve>>,
+}
+
+impl SolveLogHandle {
+    /// Reads the log. Subscribes the caller.
+    pub fn with_log<R>(self, read: impl FnOnce(&SolveLog) -> R) -> R {
+        read(&self.log.read())
+    }
+
+    /// The phase of the log. Subscribes the caller.
+    #[must_use]
+    pub fn phase(self) -> SolveLogPhase {
+        *self.phase.read()
+    }
+
+    /// The solve whose deletion can be undone, if any. Subscribes the caller.
+    #[must_use]
+    pub fn undoable(self) -> Option<SolveId> {
+        self.undo.read().as_ref().map(|deleted| deleted.solve().id)
+    }
+
+    /// Records a finished solve of `puzzle` and dismisses the undo offer.
+    ///
+    /// The puzzle is the one the solved scramble was for, which can differ
+    /// from the active puzzle if it changed meanwhile. A failure is logged and
+    /// nothing is recorded.
+    pub fn record_finished(self, finished: FinishedSolve, puzzle: Puzzle, scramble: ScrambleText) {
+        let (mut log, mut undo) = (self.log, self.undo);
+        let outcome = record_into(
+            &mut log.write(),
+            finished,
+            puzzle,
+            scramble,
+            SessionId::generate,
+            SolveId::generate(),
+        );
+        match outcome {
+            Ok(()) => undo.set(None),
+            Err(error) => warn!("could not record the solve: {error}"),
+        }
+    }
+
+    /// Changes a solve's penalty. A failure is logged.
+    pub fn set_penalty(self, id: SolveId, penalty: Penalty) {
+        let mut log = self.log;
+        if let Err(error) = log.write().set_penalty(id, penalty) {
+            warn!("could not change the penalty: {error}");
+        }
+    }
+
+    /// Changes a solve's comment. A failure is logged.
+    pub fn set_comment(self, id: SolveId, comment: Option<cubeccino_core::Comment>) {
+        let mut log = self.log;
+        if let Err(error) = log.write().set_comment(id, comment) {
+            warn!("could not change the comment: {error}");
+        }
+    }
+
+    /// Deletes a solve and offers to undo it. A failure is logged.
+    pub fn delete(self, id: SolveId) {
+        let (mut log, mut undo) = (self.log, self.undo);
+        match log.write().delete(id) {
+            Ok(deleted) => undo.set(Some(deleted)),
+            Err(error) => warn!("could not delete the solve: {error}"),
+        }
+    }
+
+    /// Puts the last deleted solve back and clears the offer.
+    pub fn undo(self) {
+        let (mut log, mut undo) = (self.log, self.undo);
+        let deleted = undo.write().take();
+        if let Some(deleted) = deleted {
+            log.write().restore(deleted);
+        }
+    }
+
+    /// Drops the offer to undo the last deletion.
+    pub fn dismiss_undo(self) {
+        let mut undo = self.undo;
+        undo.set(None);
+    }
+}
+
+/// Creates the solve log, loads it from the [`LocalStore`] over backend `B`
+/// in context, and saves it after every change once it is ready.
+///
+/// A stored log that cannot be read puts the log in [`SolveLogPhase::ReadOnly`]
+/// and is logged once; it is never overwritten.
+pub fn use_solve_log<B: StorageBackend + Clone + 'static>() -> SolveLogHandle {
+    let store = use_context::<LocalStore<B>>();
+    let mut log = use_signal(SolveLog::default);
+    let mut phase = use_signal(|| SolveLogPhase::Loading);
+    let mut stored = use_signal(|| None::<SolveLog>);
+    let undo = use_signal(|| None::<DeletedSolve>);
+
+    let load_store = store.clone();
+    use_hook(move || {
+        spawn(async move {
+            let outcome = load_store
+                .load_checked::<SolveLog>(SOLVES_STORAGE_NAME)
+                .await;
+            let (next, baseline) = apply_load(&mut log.write(), outcome);
+            if next == SolveLogPhase::ReadOnly {
+                warn!("saved solves could not be read; new solves will not be saved");
+            }
+            stored.set(baseline);
+            phase.set(next);
+        })
+    });
+
+    // Both signals are read so the effect reruns for a change to either.
+    use_effect(move || {
+        let current_phase = phase();
+        let current = log.read();
+        if save_decision(current_phase, &current, stored.peek().as_ref()) == SolveSave::Save {
+            store.save(SOLVES_STORAGE_NAME, &*current);
+            let snapshot = current.clone();
+            drop(current);
+            stored.set(Some(snapshot));
+        }
+    });
+
+    SolveLogHandle { log, phase, undo }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+    use std::collections::{HashMap, HashSet};
+    use std::future::Future;
+    use std::rc::Rc;
+    use std::sync::{Arc, Mutex};
+    use std::task::{Poll, Waker};
+
+    use cubeccino_core::{RawTime, TimingSource, UtcMillis};
+    use cubeccino_stats::{Window, rolling_averages};
+    use dioxus::prelude::*;
+
+    use super::*;
+    use crate::storage::StorageError;
+
+    const H: Precision = Precision::Hundredths;
+    const T: Precision = Precision::Thousandths;
+
+    fn finished(millis: u32, penalty: Penalty) -> FinishedSolve {
+        FinishedSolve {
+            raw_time: RawTime::from_millis(millis).unwrap(),
+            penalty,
+            source: TimingSource::Keyboard,
+            recorded_at: UtcMillis::from_millis(1_764_374_400_000),
+        }
+    }
+
+    fn scramble() -> ScrambleText {
+        ScrambleText::new("R U R' U'").unwrap()
+    }
+
+    fn recorded_log(times: &[u32]) -> SolveLog {
+        let mut log = SolveLog::default();
+        for &millis in times {
+            record_into(
+                &mut log,
+                finished(millis, Penalty::None),
+                Puzzle::Cube3x3,
+                scramble(),
+                SessionId::generate,
+                SolveId::generate(),
+            )
+            .unwrap();
+        }
+        log
+    }
+
+    fn raw_times(log: &SolveLog) -> Vec<u32> {
+        log.solves_for(Puzzle::Cube3x3)
+            .iter()
+            .map(|solve| solve.raw_time.millis())
+            .collect()
+    }
+
+    #[test]
+    fn recording_creates_the_default_session_once_and_uses_the_finished_stamp() {
+        let log = recorded_log(&[9_000, 8_000]);
+        assert_eq!(log.solves_for(Puzzle::Cube3x3).len(), 2);
+        let solve = log.solves_for(Puzzle::Cube3x3)[0];
+        assert_eq!(solve.puzzle, Puzzle::Cube3x3);
+        assert_eq!(solve.recorded_at, UtcMillis::from_millis(1_764_374_400_000));
+        assert_eq!(solve.cube_id, None);
+        assert_eq!(solve.comment, None);
+        assert_eq!(
+            log.solves_for(Puzzle::Cube3x3)[0].session_id,
+            log.solves_for(Puzzle::Cube3x3)[1].session_id
+        );
+    }
+
+    #[test]
+    fn recording_uses_the_puzzle_it_is_given_not_another() {
+        let mut log = SolveLog::default();
+        record_into(
+            &mut log,
+            finished(3_000, Penalty::None),
+            Puzzle::Cube2x2,
+            scramble(),
+            SessionId::generate,
+            SolveId::generate(),
+        )
+        .unwrap();
+        assert_eq!(log.solves_for(Puzzle::Cube3x3), Vec::<&Solve>::new());
+        assert_eq!(log.solves_for(Puzzle::Cube2x2).len(), 1);
+    }
+
+    #[test]
+    fn loading_a_stored_log_merges_it_and_the_phase_is_ready() {
+        let mut memory = recorded_log(&[3_000]);
+        let stored = recorded_log(&[1_000, 2_000]);
+        let (phase, baseline) = apply_load(&mut memory, LoadOutcome::Loaded(stored.clone()));
+        assert_eq!(phase, SolveLogPhase::Ready);
+        assert_eq!(baseline, Some(stored));
+        assert_eq!(raw_times(&memory), [1_000, 2_000, 3_000]);
+    }
+
+    #[test]
+    fn loading_nothing_is_ready_with_an_empty_baseline_and_keeps_memory() {
+        let mut memory = recorded_log(&[3_000]);
+        let (phase, baseline) = apply_load(&mut memory, LoadOutcome::Absent);
+        assert_eq!(phase, SolveLogPhase::Ready);
+        assert_eq!(baseline, Some(SolveLog::default()));
+        assert_eq!(raw_times(&memory), [3_000]);
+    }
+
+    #[test]
+    fn an_unreadable_store_is_read_only_with_no_baseline_and_keeps_memory() {
+        let mut memory = recorded_log(&[3_000]);
+        let (phase, baseline) = apply_load(&mut memory, LoadOutcome::Unreadable);
+        assert_eq!(phase, SolveLogPhase::ReadOnly);
+        assert_eq!(baseline, None);
+        assert_eq!(raw_times(&memory), [3_000]);
+    }
+
+    #[test]
+    fn only_a_ready_log_that_differs_from_storage_is_saved() {
+        let log = recorded_log(&[1_000]);
+        let other = recorded_log(&[2_000]);
+        let empty = SolveLog::default();
+        for phase in [SolveLogPhase::Loading, SolveLogPhase::ReadOnly] {
+            assert_eq!(
+                save_decision(phase, &log, None),
+                SolveSave::Skip,
+                "{phase:?}"
+            );
+            assert_eq!(
+                save_decision(phase, &log, Some(&other)),
+                SolveSave::Skip,
+                "{phase:?}"
+            );
+        }
+        let ready = SolveLogPhase::Ready;
+        assert_eq!(save_decision(ready, &log, Some(&log)), SolveSave::Skip);
+        assert_eq!(save_decision(ready, &log, Some(&other)), SolveSave::Save);
+        assert_eq!(save_decision(ready, &log, Some(&empty)), SolveSave::Save);
+        assert_eq!(save_decision(ready, &log, None), SolveSave::Save);
+        assert_eq!(save_decision(ready, &empty, Some(&empty)), SolveSave::Skip);
+    }
+
+    /// Five singles of 10.009 s: recorded as 10.00 s each, the average is
+    /// `10.00` in hundredths; the raw milliseconds average to `10.009`.
+    #[test]
+    fn an_average_of_recorded_singles_differs_from_one_of_raw_milliseconds() {
+        let log = recorded_log(&[10_009; 5]);
+        let solves = log.solves_for(Puzzle::Cube3x3);
+        for (precision, expected) in [(H, "10.00"), (T, "10.009")] {
+            let recorded = recorded_results(&solves, precision);
+            let averages = rolling_averages(&recorded, Window::AverageOf(5));
+            let text = averages
+                .last()
+                .copied()
+                .flatten()
+                .expect("five solves make an ao5")
+                .format(precision);
+            assert_eq!(text, expected, "{precision:?}");
+        }
+    }
+
+    #[test]
+    fn recorded_results_apply_the_penalty_before_recording() {
+        let mut log = SolveLog::default();
+        record_into(
+            &mut log,
+            finished(10_009, Penalty::PlusTwo),
+            Puzzle::Cube3x3,
+            scramble(),
+            SessionId::generate,
+            SolveId::generate(),
+        )
+        .unwrap();
+        record_into(
+            &mut log,
+            finished(10_009, Penalty::Dnf),
+            Puzzle::Cube3x3,
+            scramble(),
+            SessionId::generate,
+            SolveId::generate(),
+        )
+        .unwrap();
+        let recorded = recorded_results(&log.solves_for(Puzzle::Cube3x3), H);
+        assert_eq!(recorded.len(), 2);
+        assert_eq!(
+            recorded[0],
+            SolveResult::Time(cubeccino_core::SolveTime::from_millis(12_000).unwrap())
+        );
+        assert_eq!(recorded[1], SolveResult::Dnf);
+    }
+
+    // ---- headless tests over an in-memory storage backend ----
+
+    /// Whether reads of the backend complete.
+    enum ReadGate {
+        Open,
+        Closed(Option<Waker>),
+    }
+
+    /// Whether reads succeed.
+    #[derive(Clone, Copy)]
+    enum ReadOutcome {
+        Succeed,
+        Fail,
+    }
+
+    #[derive(Clone)]
+    struct Memory {
+        entries: Arc<Mutex<HashMap<String, String>>>,
+        gate: Arc<Mutex<ReadGate>>,
+        outcome: ReadOutcome,
+    }
+
+    impl Memory {
+        fn new() -> Self {
+            Self {
+                entries: Arc::default(),
+                gate: Arc::new(Mutex::new(ReadGate::Open)),
+                outcome: ReadOutcome::Succeed,
+            }
+        }
+
+        fn holding(raw: &str) -> Self {
+            let memory = Self::new();
+            memory
+                .entries
+                .lock()
+                .unwrap()
+                .insert("cubeccino.v1.solves".to_owned(), raw.to_owned());
+            memory
+        }
+
+        fn with_closed_reads(self) -> Self {
+            *self.gate.lock().unwrap() = ReadGate::Closed(None);
+            self
+        }
+
+        fn with_failing_reads(mut self) -> Self {
+            self.outcome = ReadOutcome::Fail;
+            self
+        }
+
+        fn open_reads(&self) {
+            let previous = std::mem::replace(&mut *self.gate.lock().unwrap(), ReadGate::Open);
+            if let ReadGate::Closed(Some(waker)) = previous {
+                waker.wake();
+            }
+        }
+
+        fn stored(&self) -> Option<String> {
+            self.entries
+                .lock()
+                .unwrap()
+                .get("cubeccino.v1.solves")
+                .cloned()
+        }
+
+        fn stored_log(&self) -> Option<SolveLog> {
+            self.stored()
+                .map(|raw| serde_json::from_str(&raw).expect("the saved log decodes"))
+        }
+    }
+
+    impl StorageBackend for Memory {
+        fn get(&self, key: &str) -> impl Future<Output = Result<Option<String>, StorageError>> {
+            let entries = Arc::clone(&self.entries);
+            let gate = Arc::clone(&self.gate);
+            let key = key.to_owned();
+            let outcome = self.outcome;
+            std::future::poll_fn(move |context| match &mut *gate.lock().unwrap() {
+                ReadGate::Open => Poll::Ready(match outcome {
+                    ReadOutcome::Succeed => Ok(entries.lock().unwrap().get(&key).cloned()),
+                    ReadOutcome::Fail => Err(StorageError::Script("storage disabled".to_owned())),
+                }),
+                ReadGate::Closed(waker) => {
+                    *waker = Some(context.waker().clone());
+                    Poll::Pending
+                }
+            })
+        }
+
+        fn set(&self, key: &str, value: String) {
+            self.entries.lock().unwrap().insert(key.to_owned(), value);
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct Probe(Rc<Cell<Option<SolveLogHandle>>>);
+
+    #[component]
+    fn LogHarness() -> Element {
+        let handle = use_solve_log::<Memory>();
+        use_context::<Probe>().0.set(Some(handle));
+        rsx! {}
+    }
+
+    fn start(memory: &Memory) -> (VirtualDom, SolveLogHandle) {
+        let probe = Probe::default();
+        let mut dom = VirtualDom::new(LogHarness)
+            .with_root_context(LocalStore::new(memory.clone()))
+            .with_root_context(probe.clone());
+        dom.rebuild_in_place();
+        let handle = probe.0.get().expect("the harness stores its handle");
+        (dom, handle)
+    }
+
+    fn settle(dom: &mut VirtualDom) {
+        for _ in 0..8 {
+            dom.render_immediate_to_vec();
+        }
+    }
+
+    fn snapshot(dom: &VirtualDom, handle: SolveLogHandle) -> SolveLog {
+        dom.in_runtime(|| handle.with_log(Clone::clone))
+    }
+
+    fn record(dom: &VirtualDom, handle: SolveLogHandle, millis: u32) {
+        dom.in_runtime(|| {
+            handle.record_finished(finished(millis, Penalty::None), Puzzle::Cube3x3, scramble());
+        });
+    }
+
+    #[test]
+    fn a_stored_log_is_loaded_and_a_new_solve_is_saved_after_it() {
+        let stored = recorded_log(&[1_000, 2_000]);
+        let memory = Memory::holding(&serde_json::to_string(&stored).unwrap());
+        let (mut dom, handle) = start(&memory);
+        settle(&mut dom);
+
+        assert_eq!(dom.in_runtime(|| handle.phase()), SolveLogPhase::Ready);
+        assert_eq!(snapshot(&dom, handle), stored);
+        assert_eq!(
+            memory.stored_log(),
+            Some(stored),
+            "loading alone writes nothing new"
+        );
+
+        record(&dom, handle, 3_000);
+        settle(&mut dom);
+        let saved = memory.stored_log().unwrap();
+        assert_eq!(raw_times(&saved), [1_000, 2_000, 3_000]);
+        assert_eq!(saved, snapshot(&dom, handle));
+    }
+
+    #[test]
+    fn nothing_is_written_until_the_first_solve_when_nothing_was_stored() {
+        let memory = Memory::new();
+        let (mut dom, handle) = start(&memory);
+        settle(&mut dom);
+        assert_eq!(dom.in_runtime(|| handle.phase()), SolveLogPhase::Ready);
+        assert_eq!(memory.stored(), None);
+
+        record(&dom, handle, 1_000);
+        settle(&mut dom);
+        assert_eq!(raw_times(&memory.stored_log().unwrap()), [1_000]);
+    }
+
+    #[test]
+    fn unreadable_stored_text_is_never_overwritten() {
+        let memory = Memory::holding("{ this is not a solve log");
+        let (mut dom, handle) = start(&memory);
+        settle(&mut dom);
+        assert_eq!(dom.in_runtime(|| handle.phase()), SolveLogPhase::ReadOnly);
+
+        record(&dom, handle, 1_000);
+        dom.in_runtime(|| {
+            handle.set_penalty(
+                handle.with_log(|log| log.solves_for(Puzzle::Cube3x3)[0].id),
+                Penalty::Dnf,
+            );
+        });
+        settle(&mut dom);
+
+        assert_eq!(
+            memory.stored().as_deref(),
+            Some("{ this is not a solve log")
+        );
+        assert_eq!(
+            raw_times(&snapshot(&dom, handle)),
+            [1_000],
+            "solves still work in memory"
+        );
+    }
+
+    #[test]
+    fn a_failed_read_leaves_the_log_read_only_and_saves_nothing() {
+        let memory = Memory::new().with_failing_reads();
+        let (mut dom, handle) = start(&memory);
+        settle(&mut dom);
+        record(&dom, handle, 1_000);
+        settle(&mut dom);
+        assert_eq!(dom.in_runtime(|| handle.phase()), SolveLogPhase::ReadOnly);
+        assert_eq!(memory.stored(), None);
+    }
+
+    #[test]
+    fn stored_text_with_an_over_long_comment_is_unreadable_and_kept() {
+        let mut stored = recorded_log(&[1_000]);
+        let id = stored.solves_for(Puzzle::Cube3x3)[0].id;
+        stored
+            .set_comment(
+                id,
+                Some(cubeccino_core::Comment::new("placeholder").unwrap()),
+            )
+            .unwrap();
+        let raw = serde_json::to_string(&stored)
+            .unwrap()
+            .replace("placeholder", &"a".repeat(501));
+        let memory = Memory::holding(&raw);
+        let (mut dom, handle) = start(&memory);
+        settle(&mut dom);
+        assert_eq!(dom.in_runtime(|| handle.phase()), SolveLogPhase::ReadOnly);
+        assert_eq!(memory.stored().as_deref(), Some(raw.as_str()));
+    }
+
+    #[test]
+    fn a_solve_recorded_while_the_read_is_pending_is_merged_not_lost() {
+        let stored = recorded_log(&[1_000, 2_000]);
+        let memory = Memory::holding(&serde_json::to_string(&stored).unwrap()).with_closed_reads();
+        let (mut dom, handle) = start(&memory);
+        settle(&mut dom);
+        assert_eq!(dom.in_runtime(|| handle.phase()), SolveLogPhase::Loading);
+
+        record(&dom, handle, 3_000);
+        settle(&mut dom);
+        assert_eq!(
+            memory.stored_log(),
+            Some(stored),
+            "nothing is saved while the read is pending"
+        );
+
+        memory.open_reads();
+        settle(&mut dom);
+        assert_eq!(dom.in_runtime(|| handle.phase()), SolveLogPhase::Ready);
+        let merged = snapshot(&dom, handle);
+        assert_eq!(raw_times(&merged), [1_000, 2_000, 3_000]);
+        assert_eq!(memory.stored_log(), Some(merged));
+    }
+
+    #[test]
+    fn edits_and_deletes_are_saved_and_undo_restores_the_solve() {
+        let memory = Memory::new();
+        let (mut dom, handle) = start(&memory);
+        settle(&mut dom);
+        for millis in [1_000, 2_000, 3_000] {
+            record(&dom, handle, millis);
+        }
+        let ids: Vec<SolveId> = dom.in_runtime(|| {
+            handle.with_log(|log| {
+                log.solves_for(Puzzle::Cube3x3)
+                    .iter()
+                    .map(|s| s.id)
+                    .collect()
+            })
+        });
+
+        dom.in_runtime(|| handle.set_penalty(ids[0], Penalty::PlusTwo));
+        dom.in_runtime(|| handle.delete(ids[1]));
+        settle(&mut dom);
+        assert_eq!(dom.in_runtime(|| handle.undoable()), Some(ids[1]));
+        let saved = memory.stored_log().unwrap();
+        assert_eq!(raw_times(&saved), [1_000, 3_000]);
+        assert_eq!(saved.solve(ids[0]).unwrap().penalty, Penalty::PlusTwo);
+
+        dom.in_runtime(|| handle.undo());
+        settle(&mut dom);
+        assert_eq!(dom.in_runtime(|| handle.undoable()), None);
+        assert_eq!(
+            raw_times(&memory.stored_log().unwrap()),
+            [1_000, 2_000, 3_000]
+        );
+    }
+
+    #[test]
+    fn recording_the_next_solve_dismisses_the_undo_offer() {
+        let memory = Memory::new();
+        let (mut dom, handle) = start(&memory);
+        settle(&mut dom);
+        record(&dom, handle, 1_000);
+        let id = dom.in_runtime(|| handle.with_log(|log| log.solves_for(Puzzle::Cube3x3)[0].id));
+        dom.in_runtime(|| handle.delete(id));
+        assert_eq!(dom.in_runtime(|| handle.undoable()), Some(id));
+
+        record(&dom, handle, 2_000);
+        assert_eq!(dom.in_runtime(|| handle.undoable()), None);
+    }
+
+    #[test]
+    fn dismissing_the_undo_offer_keeps_the_solve_deleted() {
+        let memory = Memory::new();
+        let (mut dom, handle) = start(&memory);
+        settle(&mut dom);
+        record(&dom, handle, 1_000);
+        let id = dom.in_runtime(|| handle.with_log(|log| log.solves_for(Puzzle::Cube3x3)[0].id));
+        dom.in_runtime(|| handle.delete(id));
+        dom.in_runtime(|| handle.dismiss_undo());
+        assert_eq!(dom.in_runtime(|| handle.undoable()), None);
+        assert_eq!(raw_times(&snapshot(&dom, handle)), Vec::<u32>::new());
+    }
+
+    // ---- the list and the dialog, rendered headlessly ----
+
+    #[derive(Clone, Default)]
+    struct DetailProbe(Rc<Cell<Option<(SolveLogHandle, detail::DetailState)>>>);
+
+    #[component]
+    fn ListHarness() -> Element {
+        let handle = use_solve_log::<Memory>();
+        use_context_provider(|| handle);
+        let puzzle = use_signal(|| Puzzle::Cube3x3);
+        use_context_provider(|| crate::scramble::ActivePuzzle(puzzle));
+        use_context::<Probe>().0.set(Some(handle));
+        rsx! { list::SolveList {} }
+    }
+
+    #[component]
+    fn DialogHarness() -> Element {
+        let handle = use_solve_log::<Memory>();
+        use_context_provider(|| handle);
+        let state = use_context_provider(detail::DetailState::new);
+        use_context::<DetailProbe>().0.set(Some((handle, state)));
+        // As in the list, the dialog is mounted only while a solve is open.
+        rsx! {
+            if state.current().is_some() {
+                detail::SolveDetail {}
+            }
+        }
+    }
+
+    fn rendered(dom: &mut VirtualDom) -> String {
+        format!("{:?}", dom.render_immediate_to_vec())
+    }
+
+    fn position(haystack: &str, needle: &str) -> usize {
+        haystack
+            .find(needle)
+            .unwrap_or_else(|| panic!("{needle:?} is not rendered in {haystack}"))
+    }
+
+    #[test]
+    fn the_list_renders_the_newest_solve_first() {
+        let probe = Probe::default();
+        let mut dom = VirtualDom::new(ListHarness)
+            .with_root_context(LocalStore::new(Memory::new()))
+            .with_root_context(probe.clone());
+        dom.rebuild_in_place();
+        settle(&mut dom);
+        let handle = probe.0.get().unwrap();
+        record(&dom, handle, 9_000);
+        record(&dom, handle, 8_000);
+        record(&dom, handle, 7_000);
+
+        let drawn = rendered(&mut dom);
+        let (newest, middle, oldest) = (
+            position(&drawn, "7.00"),
+            position(&drawn, "8.00"),
+            position(&drawn, "9.00"),
+        );
+        assert!(newest < middle && middle < oldest, "{drawn}");
+    }
+
+    #[test]
+    fn the_list_marks_an_unreadable_store_and_keeps_showing_new_solves() {
+        let probe = Probe::default();
+        let memory = Memory::holding("garbage");
+        let mut dom = VirtualDom::new(ListHarness)
+            .with_root_context(LocalStore::new(memory.clone()))
+            .with_root_context(probe.clone());
+        dom.rebuild_in_place();
+        settle(&mut dom);
+        let handle = probe.0.get().unwrap();
+        record(&dom, handle, 9_000);
+        let drawn = rendered(&mut dom);
+        assert!(drawn.contains("9.00"), "{drawn}");
+        assert_eq!(memory.stored().as_deref(), Some("garbage"));
+    }
+
+    #[test]
+    fn the_dialog_shows_the_open_solve_with_its_number_time_scramble_and_comment() {
+        let probe = DetailProbe::default();
+        let mut dom = VirtualDom::new(DialogHarness)
+            .with_root_context(LocalStore::new(Memory::new()))
+            .with_root_context(probe.clone());
+        dom.rebuild_in_place();
+        settle(&mut dom);
+        let (handle, state) = probe.0.get().unwrap();
+        record(&dom, handle, 9_870);
+        let id = dom.in_runtime(|| handle.with_log(|log| log.solves_for(Puzzle::Cube3x3)[0].id));
+        let comment = cubeccino_core::Comment::new("good <b>cross</b>").unwrap();
+        dom.in_runtime(|| handle.set_comment(id, Some(comment)));
+        dom.in_runtime(|| state.open(detail::OpenSolve { id, number: 1 }));
+
+        let drawn = rendered(&mut dom);
+        assert!(drawn.contains("Solve 1"), "{drawn}");
+        assert!(drawn.contains("9.87"), "{drawn}");
+        assert!(drawn.contains("R U R"), "{drawn}");
+        assert!(
+            drawn.contains("good <b>cross</b>"),
+            "the comment is data: {drawn}"
+        );
+    }
+
+    #[test]
+    fn the_dialog_draws_nothing_once_its_solve_is_deleted() {
+        let probe = DetailProbe::default();
+        let mut dom = VirtualDom::new(DialogHarness)
+            .with_root_context(LocalStore::new(Memory::new()))
+            .with_root_context(probe.clone());
+        dom.rebuild_in_place();
+        settle(&mut dom);
+        let (handle, state) = probe.0.get().unwrap();
+        record(&dom, handle, 9_870);
+        let id = dom.in_runtime(|| handle.with_log(|log| log.solves_for(Puzzle::Cube3x3)[0].id));
+        dom.in_runtime(|| state.open(detail::OpenSolve { id, number: 1 }));
+        dom.in_runtime(|| handle.delete(id));
+        let drawn = rendered(&mut dom);
+        assert!(!drawn.contains("9.87"), "{drawn}");
+    }
+
+    /// The handle, dialog state and active-puzzle signal of the pruning
+    /// harness.
+    type PruneSignals = (SolveLogHandle, detail::DetailState, Signal<Puzzle>);
+
+    /// Hands the pruning harness's signals to the test.
+    #[derive(Clone, Default)]
+    struct PruneProbe(Rc<Cell<Option<PruneSignals>>>);
+
+    /// A list whose `DetailState` the test can reach, with the active puzzle
+    /// as a signal the test can change.
+    #[component]
+    fn PruneHarness() -> Element {
+        let handle = use_solve_log::<Memory>();
+        use_context_provider(|| handle);
+        let puzzle = use_signal(|| Puzzle::Cube3x3);
+        use_context_provider(|| crate::scramble::ActivePuzzle(puzzle));
+        let state = use_context_provider(detail::DetailState::new);
+        use_context::<PruneProbe>()
+            .0
+            .set(Some((handle, state, puzzle)));
+        rsx! { list::SolveList {} }
+    }
+
+    fn solve_ids(dom: &VirtualDom, handle: SolveLogHandle, puzzle: Puzzle) -> Vec<SolveId> {
+        dom.in_runtime(|| {
+            handle.with_log(|log| {
+                log.solves_for(puzzle)
+                    .iter()
+                    .map(|solve| solve.id)
+                    .collect()
+            })
+        })
+    }
+
+    #[test]
+    fn switching_the_puzzle_prunes_the_remembered_rows_to_the_ones_shown() {
+        let probe = PruneProbe::default();
+        let mut dom = VirtualDom::new(PruneHarness)
+            .with_root_context(LocalStore::new(Memory::new()))
+            .with_root_context(probe.clone());
+        dom.rebuild_in_place();
+        settle(&mut dom);
+        let (handle, state, mut puzzle) = probe.0.get().unwrap();
+
+        for millis in [9_000, 8_000] {
+            record(&dom, handle, millis);
+        }
+        dom.in_runtime(|| {
+            handle.record_finished(finished(3_000, Penalty::None), Puzzle::Cube2x2, scramble());
+        });
+        settle(&mut dom);
+        let three = solve_ids(&dom, handle, Puzzle::Cube3x3);
+        let two = solve_ids(&dom, handle, Puzzle::Cube2x2);
+        assert_eq!((three.len(), two.len()), (2, 1));
+
+        // A headless render fires no mounted events, so stand in for them: a
+        // row registers after it mounts, which is after the list's effect ran.
+        for id in &three {
+            dom.in_runtime(|| state.register_row(*id, Rc::new(MountedData::new(()))));
+        }
+        assert_eq!(state.remembered_rows(), three.iter().copied().collect());
+
+        // Switching puzzles changes the rows, which runs the effect.
+        dom.in_runtime(|| puzzle.set(Puzzle::Cube2x2));
+        settle(&mut dom);
+        let remembered = state.remembered_rows();
+        assert!(
+            three.iter().all(|id| !remembered.contains(id)),
+            "no 3x3 row is remembered after switching to 2x2: {remembered:?}"
+        );
+
+        for id in &two {
+            dom.in_runtime(|| state.register_row(*id, Rc::new(MountedData::new(()))));
+        }
+        assert_eq!(state.remembered_rows(), two.iter().copied().collect());
+
+        // Switching back drops the 2x2 row and the 3x3 rows are shown again.
+        dom.in_runtime(|| puzzle.set(Puzzle::Cube3x3));
+        settle(&mut dom);
+        assert_eq!(state.remembered_rows(), HashSet::new());
+    }
+
+    #[test]
+    fn a_deleted_solves_row_is_pruned_too() {
+        let probe = PruneProbe::default();
+        let mut dom = VirtualDom::new(PruneHarness)
+            .with_root_context(LocalStore::new(Memory::new()))
+            .with_root_context(probe.clone());
+        dom.rebuild_in_place();
+        settle(&mut dom);
+        let (handle, state, _) = probe.0.get().unwrap();
+        for millis in [9_000, 8_000] {
+            record(&dom, handle, millis);
+        }
+        settle(&mut dom);
+        let ids = solve_ids(&dom, handle, Puzzle::Cube3x3);
+        for id in &ids {
+            dom.in_runtime(|| state.register_row(*id, Rc::new(MountedData::new(()))));
+        }
+        dom.in_runtime(|| handle.delete(ids[0]));
+        settle(&mut dom);
+        assert_eq!(state.remembered_rows(), HashSet::from([ids[1]]));
+    }
+}

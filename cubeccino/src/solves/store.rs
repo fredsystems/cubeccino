@@ -1,0 +1,594 @@
+// Copyright (C) 2026 Fred Clausen
+// Use of this source code is governed by an MIT-style
+// license that can be found in the LICENSE file or at
+// https://opensource.org/licenses/MIT.
+
+//! The solve log: sessions and their solves, as plain data.
+//!
+//! [`SolveLog`] keeps solves in recording order and is edited through methods
+//! that return typed errors, so every mutation is unit-tested without a UI.
+//! It serialises to the JSON text kept in local storage; deserialising goes
+//! through the `cubeccino-core` types, which re-validate every field, so
+//! hand-edited or imported text cannot smuggle in an out-of-range time or an
+//! over-long comment.
+
+use cubeccino_core::{
+    Comment, CoreError, Penalty, Puzzle, Session, SessionId, SessionName, Solve, SolveId, UtcMillis,
+};
+use serde::{Deserialize, Serialize};
+
+/// Why a mutation of the log failed.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum SolveLogError {
+    /// No solve in the log has this identifier.
+    #[error("no solve with id {0}")]
+    UnknownSolve(SolveId),
+    /// A session's name was rejected. The names come from
+    /// [`Puzzle::display_name`], so this does not happen for any puzzle.
+    #[error("invalid session name: {0}")]
+    SessionName(CoreError),
+}
+
+/// A solve taken out of the log, with the place it held, so it can be put
+/// back.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeletedSolve {
+    solve: Solve,
+    index: usize,
+}
+
+impl DeletedSolve {
+    /// The deleted solve.
+    #[must_use]
+    pub const fn solve(&self) -> &Solve {
+        &self.solve
+    }
+}
+
+/// Every session and solve the user has recorded.
+///
+/// Solves are in recording order, oldest first. A puzzle's default session is
+/// the first session of that puzzle, created on demand by
+/// [`SolveLog::session_for`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SolveLog {
+    sessions: Vec<Session>,
+    solves: Vec<Solve>,
+}
+
+impl SolveLog {
+    /// The default session of `puzzle`: the first session of that puzzle.
+    fn default_session(&self, puzzle: Puzzle) -> Option<&Session> {
+        self.sessions
+            .iter()
+            .find(|session| session.puzzle == puzzle)
+    }
+
+    /// The identifier of `puzzle`'s default session, creating the session on
+    /// demand.
+    ///
+    /// A new session is named after the puzzle and stamped with `created_at`;
+    /// `new_id` is only called when one is created, so the caller supplies
+    /// identifiers and the log stays deterministic in tests.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveLogError::SessionName`] if the puzzle's name is not a
+    /// valid session name, which no puzzle's is.
+    pub fn session_for(
+        &mut self,
+        puzzle: Puzzle,
+        created_at: UtcMillis,
+        new_id: impl FnOnce() -> SessionId,
+    ) -> Result<SessionId, SolveLogError> {
+        if let Some(session) = self.default_session(puzzle) {
+            return Ok(session.id);
+        }
+        let name = SessionName::new(puzzle.display_name()).map_err(SolveLogError::SessionName)?;
+        let id = new_id();
+        self.sessions.push(Session {
+            id,
+            puzzle,
+            name,
+            created_at,
+        });
+        Ok(id)
+    }
+
+    /// Appends a solve.
+    pub fn record(&mut self, solve: Solve) {
+        self.solves.push(solve);
+    }
+
+    /// The solve with this identifier.
+    #[must_use]
+    pub fn solve(&self, id: SolveId) -> Option<&Solve> {
+        self.solves.iter().find(|solve| solve.id == id)
+    }
+
+    fn solve_mut(&mut self, id: SolveId) -> Result<&mut Solve, SolveLogError> {
+        self.solves
+            .iter_mut()
+            .find(|solve| solve.id == id)
+            .ok_or(SolveLogError::UnknownSolve(id))
+    }
+
+    /// Replaces a solve's penalty. The raw time is kept, so the penalty can
+    /// be changed again.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveLogError::UnknownSolve`] if there is no such solve.
+    pub fn set_penalty(&mut self, id: SolveId, penalty: Penalty) -> Result<(), SolveLogError> {
+        self.solve_mut(id)?.penalty = penalty;
+        Ok(())
+    }
+
+    /// Replaces a solve's comment; `None` removes it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveLogError::UnknownSolve`] if there is no such solve.
+    pub fn set_comment(
+        &mut self,
+        id: SolveId,
+        comment: Option<Comment>,
+    ) -> Result<(), SolveLogError> {
+        self.solve_mut(id)?.comment = comment;
+        Ok(())
+    }
+
+    /// Removes a solve, keeping what [`SolveLog::restore`] needs to put it
+    /// back.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveLogError::UnknownSolve`] if there is no such solve.
+    pub fn delete(&mut self, id: SolveId) -> Result<DeletedSolve, SolveLogError> {
+        let index = self
+            .solves
+            .iter()
+            .position(|solve| solve.id == id)
+            .ok_or(SolveLogError::UnknownSolve(id))?;
+        Ok(DeletedSolve {
+            solve: self.solves.remove(index),
+            index,
+        })
+    }
+
+    /// Puts a deleted solve back at the place it held, or at the end if the
+    /// log has fewer solves now. A solve that is already in the log is left
+    /// alone, so restoring twice does not duplicate it.
+    pub fn restore(&mut self, deleted: DeletedSolve) {
+        if self.solve(deleted.solve.id).is_some() {
+            return;
+        }
+        let index = deleted.index.min(self.solves.len());
+        self.solves.insert(index, deleted.solve);
+    }
+
+    /// The solves of `puzzle`'s default session, oldest first.
+    #[must_use]
+    pub fn solves_for(&self, puzzle: Puzzle) -> Vec<&Solve> {
+        let Some(session) = self.default_session(puzzle) else {
+            return Vec::new();
+        };
+        self.solves
+            .iter()
+            .filter(|solve| solve.session_id == session.id)
+            .collect()
+    }
+
+    /// Folds the log stored on disk together with what was recorded in memory
+    /// while it was still being read.
+    ///
+    /// The stored log comes first. A session recorded in memory for a puzzle
+    /// the stored log already has is folded into the stored session: its
+    /// solves are re-pointed to the stored session. A solve whose identifier
+    /// is already stored is dropped, the stored copy winning; the rest are
+    /// appended after the stored solves in their own order.
+    pub fn merge_loaded(&mut self, stored: Self) {
+        let in_memory = std::mem::replace(self, stored);
+        let mut remap: Vec<(SessionId, SessionId)> = Vec::new();
+        for session in in_memory.sessions {
+            let target = self
+                .sessions
+                .iter()
+                .find(|stored| stored.id == session.id || stored.puzzle == session.puzzle)
+                .map(|stored| stored.id);
+            match target {
+                Some(target) => remap.push((session.id, target)),
+                None => self.sessions.push(session),
+            }
+        }
+        for mut solve in in_memory.solves {
+            if self.solve(solve.id).is_some() {
+                continue;
+            }
+            if let Some((_, target)) = remap.iter().find(|(from, _)| *from == solve.session_id) {
+                solve.session_id = *target;
+            }
+            self.solves.push(solve);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use cubeccino_core::{RawTime, ScrambleText, TimingSource};
+
+    use super::*;
+
+    fn solve_in(session_id: SessionId, puzzle: Puzzle, millis: u32) -> Solve {
+        Solve {
+            id: SolveId::generate(),
+            session_id,
+            puzzle,
+            cube_id: None,
+            scramble: ScrambleText::new("R U R' U'").unwrap(),
+            raw_time: RawTime::from_millis(millis).unwrap(),
+            penalty: Penalty::None,
+            timing_source: TimingSource::Keyboard,
+            recorded_at: UtcMillis::from_millis(1_764_374_400_000),
+            comment: None,
+        }
+    }
+
+    /// A log with one session per listed puzzle and the given solve times for
+    /// the first puzzle, in recording order.
+    fn log_with(puzzle: Puzzle, times: &[u32]) -> (SolveLog, SessionId, Vec<SolveId>) {
+        let mut log = SolveLog::default();
+        let session = log
+            .session_for(puzzle, UtcMillis::from_millis(0), SessionId::generate)
+            .unwrap();
+        let ids = times
+            .iter()
+            .map(|&millis| {
+                let solve = solve_in(session, puzzle, millis);
+                let id = solve.id;
+                log.record(solve);
+                id
+            })
+            .collect();
+        (log, session, ids)
+    }
+
+    fn times(log: &SolveLog, puzzle: Puzzle) -> Vec<u32> {
+        log.solves_for(puzzle)
+            .iter()
+            .map(|solve| solve.raw_time.millis())
+            .collect()
+    }
+
+    #[test]
+    fn a_session_is_created_once_per_puzzle_and_reused() {
+        let mut log = SolveLog::default();
+        let first = log
+            .session_for(
+                Puzzle::Cube3x3,
+                UtcMillis::from_millis(5),
+                SessionId::generate,
+            )
+            .unwrap();
+        let again = log
+            .session_for(Puzzle::Cube3x3, UtcMillis::from_millis(9), || {
+                panic!("a session already exists, so no id is wanted")
+            })
+            .unwrap();
+        assert_eq!(first, again);
+        assert_eq!(log.sessions.len(), 1);
+    }
+
+    #[test]
+    fn a_new_session_is_named_after_its_puzzle_and_stamped() {
+        let mut log = SolveLog::default();
+        log.session_for(
+            Puzzle::Cube4x4,
+            UtcMillis::from_millis(42),
+            SessionId::generate,
+        )
+        .unwrap();
+        let session = &log.sessions[0];
+        assert_eq!(session.puzzle, Puzzle::Cube4x4);
+        assert_eq!(session.name.as_str(), "4x4");
+        assert_eq!(session.created_at, UtcMillis::from_millis(42));
+    }
+
+    #[test]
+    fn every_puzzle_gets_a_valid_session_name() {
+        let mut log = SolveLog::default();
+        for puzzle in Puzzle::ALL {
+            assert!(
+                log.session_for(puzzle, UtcMillis::from_millis(0), SessionId::generate)
+                    .is_ok(),
+                "{puzzle:?}"
+            );
+        }
+        assert_eq!(log.sessions.len(), Puzzle::ALL.len());
+    }
+
+    #[test]
+    fn a_different_puzzle_gets_a_different_session() {
+        let mut log = SolveLog::default();
+        let three = log
+            .session_for(
+                Puzzle::Cube3x3,
+                UtcMillis::from_millis(0),
+                SessionId::generate,
+            )
+            .unwrap();
+        let two = log
+            .session_for(
+                Puzzle::Cube2x2,
+                UtcMillis::from_millis(0),
+                SessionId::generate,
+            )
+            .unwrap();
+        assert_ne!(three, two);
+    }
+
+    #[test]
+    fn the_default_session_is_the_first_session_of_the_puzzle() {
+        let (mut log, first, _) = log_with(Puzzle::Cube3x3, &[]);
+        // A second 3x3 session, as a later feature may create.
+        let second = SessionId::generate();
+        log.sessions.push(Session {
+            id: second,
+            puzzle: Puzzle::Cube3x3,
+            name: SessionName::new("Evening").unwrap(),
+            created_at: UtcMillis::from_millis(1),
+        });
+        let found = log
+            .session_for(
+                Puzzle::Cube3x3,
+                UtcMillis::from_millis(2),
+                SessionId::generate,
+            )
+            .unwrap();
+        assert_eq!(found, first);
+        assert_ne!(found, second);
+    }
+
+    #[test]
+    fn solves_are_listed_oldest_first_in_recording_order() {
+        let (log, _, _) = log_with(Puzzle::Cube3x3, &[9_000, 8_000, 10_000]);
+        assert_eq!(times(&log, Puzzle::Cube3x3), [9_000, 8_000, 10_000]);
+    }
+
+    #[test]
+    fn solves_for_a_puzzle_exclude_other_puzzles_and_unknown_puzzles_are_empty() {
+        let (mut log, _, _) = log_with(Puzzle::Cube3x3, &[9_000]);
+        let two = log
+            .session_for(
+                Puzzle::Cube2x2,
+                UtcMillis::from_millis(0),
+                SessionId::generate,
+            )
+            .unwrap();
+        log.record(solve_in(two, Puzzle::Cube2x2, 3_000));
+        assert_eq!(times(&log, Puzzle::Cube3x3), [9_000]);
+        assert_eq!(times(&log, Puzzle::Cube2x2), [3_000]);
+        assert_eq!(log.solves_for(Puzzle::Cube7x7), Vec::<&Solve>::new());
+    }
+
+    #[test]
+    fn set_penalty_changes_the_penalty_and_keeps_the_raw_time() {
+        let (mut log, _, ids) = log_with(Puzzle::Cube3x3, &[9_000]);
+        log.set_penalty(ids[0], Penalty::PlusTwo).unwrap();
+        let solve = log.solve(ids[0]).unwrap();
+        assert_eq!(solve.penalty, Penalty::PlusTwo);
+        assert_eq!(solve.raw_time.millis(), 9_000);
+        log.set_penalty(ids[0], Penalty::None).unwrap();
+        assert_eq!(log.solve(ids[0]).unwrap().penalty, Penalty::None);
+    }
+
+    #[test]
+    fn set_comment_sets_and_clears_a_comment() {
+        let (mut log, _, ids) = log_with(Puzzle::Cube3x3, &[9_000]);
+        log.set_comment(ids[0], Some(Comment::new("PB").unwrap()))
+            .unwrap();
+        assert_eq!(
+            log.solve(ids[0])
+                .unwrap()
+                .comment
+                .as_ref()
+                .map(Comment::as_str),
+            Some("PB")
+        );
+        log.set_comment(ids[0], None).unwrap();
+        assert_eq!(log.solve(ids[0]).unwrap().comment, None);
+    }
+
+    #[test]
+    fn editing_an_unknown_solve_is_an_error_and_changes_nothing() {
+        let (mut log, _, _) = log_with(Puzzle::Cube3x3, &[9_000]);
+        let before = log.clone();
+        let unknown = SolveId::generate();
+        assert_eq!(
+            log.set_penalty(unknown, Penalty::Dnf),
+            Err(SolveLogError::UnknownSolve(unknown))
+        );
+        assert_eq!(
+            log.set_comment(unknown, None),
+            Err(SolveLogError::UnknownSolve(unknown))
+        );
+        assert_eq!(
+            log.delete(unknown),
+            Err(SolveLogError::UnknownSolve(unknown))
+        );
+        assert_eq!(log, before);
+    }
+
+    #[test]
+    fn deleting_a_solve_removes_it_and_hands_it_back() {
+        let (mut log, _, ids) = log_with(Puzzle::Cube3x3, &[1_000, 2_000, 3_000]);
+        let deleted = log.delete(ids[1]).unwrap();
+        assert_eq!(deleted.solve().id, ids[1]);
+        assert_eq!(times(&log, Puzzle::Cube3x3), [1_000, 3_000]);
+        assert!(log.solve(ids[1]).is_none());
+    }
+
+    #[test]
+    fn restoring_puts_the_solve_back_at_its_index() {
+        let (mut log, _, ids) = log_with(Puzzle::Cube3x3, &[1_000, 2_000, 3_000]);
+        let deleted = log.delete(ids[1]).unwrap();
+        log.restore(deleted);
+        assert_eq!(times(&log, Puzzle::Cube3x3), [1_000, 2_000, 3_000]);
+    }
+
+    #[test]
+    fn restoring_the_first_solve_puts_it_first() {
+        let (mut log, _, ids) = log_with(Puzzle::Cube3x3, &[1_000, 2_000]);
+        let deleted = log.delete(ids[0]).unwrap();
+        log.restore(deleted);
+        assert_eq!(times(&log, Puzzle::Cube3x3), [1_000, 2_000]);
+    }
+
+    #[test]
+    fn restoring_after_a_later_record_keeps_the_index() {
+        let (mut log, session, ids) = log_with(Puzzle::Cube3x3, &[1_000, 2_000, 3_000]);
+        let deleted = log.delete(ids[1]).unwrap();
+        log.record(solve_in(session, Puzzle::Cube3x3, 4_000));
+        log.restore(deleted);
+        assert_eq!(times(&log, Puzzle::Cube3x3), [1_000, 2_000, 3_000, 4_000]);
+    }
+
+    #[test]
+    fn restoring_into_a_shorter_log_is_clamped_to_the_end() {
+        let (mut log, _, ids) = log_with(Puzzle::Cube3x3, &[1_000, 2_000, 3_000]);
+        let deleted = log.delete(ids[2]).unwrap();
+        // The log shrinks further before the restore.
+        log.delete(ids[1]).unwrap();
+        log.delete(ids[0]).unwrap();
+        log.restore(deleted);
+        assert_eq!(times(&log, Puzzle::Cube3x3), [3_000]);
+    }
+
+    #[test]
+    fn restoring_a_solve_that_is_already_present_is_ignored() {
+        let (mut log, _, ids) = log_with(Puzzle::Cube3x3, &[1_000, 2_000]);
+        let deleted = log.delete(ids[0]).unwrap();
+        log.restore(deleted.clone());
+        log.restore(deleted);
+        assert_eq!(times(&log, Puzzle::Cube3x3), [1_000, 2_000]);
+    }
+
+    #[test]
+    fn a_restored_solve_keeps_its_edits() {
+        let (mut log, _, ids) = log_with(Puzzle::Cube3x3, &[1_000, 2_000]);
+        log.set_penalty(ids[0], Penalty::PlusTwo).unwrap();
+        let deleted = log.delete(ids[0]).unwrap();
+        log.restore(deleted);
+        assert_eq!(log.solve(ids[0]).unwrap().penalty, Penalty::PlusTwo);
+    }
+
+    #[test]
+    fn merging_keeps_the_stored_solves_first_and_appends_the_in_memory_ones() {
+        let (stored, _, _) = log_with(Puzzle::Cube3x3, &[1_000, 2_000]);
+        let (mut memory, _, _) = log_with(Puzzle::Cube3x3, &[3_000, 4_000]);
+        memory.merge_loaded(stored);
+        assert_eq!(
+            times(&memory, Puzzle::Cube3x3),
+            [1_000, 2_000, 3_000, 4_000]
+        );
+    }
+
+    #[test]
+    fn merging_folds_an_in_memory_session_into_the_stored_one_for_the_puzzle() {
+        let (stored, stored_session, _) = log_with(Puzzle::Cube3x3, &[1_000]);
+        let (mut memory, memory_session, _) = log_with(Puzzle::Cube3x3, &[2_000]);
+        assert_ne!(stored_session, memory_session);
+        memory.merge_loaded(stored);
+        assert_eq!(memory.sessions.len(), 1);
+        assert_eq!(memory.sessions[0].id, stored_session);
+        assert!(
+            memory
+                .solves_for(Puzzle::Cube3x3)
+                .iter()
+                .all(|solve| solve.session_id == stored_session),
+            "every solve now belongs to the stored session"
+        );
+        assert_eq!(times(&memory, Puzzle::Cube3x3), [1_000, 2_000]);
+    }
+
+    #[test]
+    fn merging_keeps_an_in_memory_session_for_a_puzzle_the_store_lacks() {
+        let (stored, _, _) = log_with(Puzzle::Cube3x3, &[1_000]);
+        let (mut memory, _, _) = log_with(Puzzle::Cube2x2, &[2_000]);
+        memory.merge_loaded(stored);
+        assert_eq!(memory.sessions.len(), 2);
+        assert_eq!(times(&memory, Puzzle::Cube3x3), [1_000]);
+        assert_eq!(times(&memory, Puzzle::Cube2x2), [2_000]);
+    }
+
+    #[test]
+    fn merging_deduplicates_by_id_and_the_stored_copy_wins() {
+        let (stored, session, ids) = log_with(Puzzle::Cube3x3, &[1_000]);
+        let mut memory = SolveLog::default();
+        memory.sessions.push(stored.sessions[0].clone());
+        let mut copy = solve_in(session, Puzzle::Cube3x3, 1_000);
+        copy.id = ids[0];
+        copy.penalty = Penalty::Dnf;
+        memory.record(copy);
+        memory.merge_loaded(stored);
+        assert_eq!(memory.solves.len(), 1);
+        assert_eq!(memory.solves[0].penalty, Penalty::None);
+    }
+
+    #[test]
+    fn merging_into_an_empty_memory_log_is_the_stored_log() {
+        let (stored, _, _) = log_with(Puzzle::Cube3x3, &[1_000, 2_000]);
+        let mut memory = SolveLog::default();
+        memory.merge_loaded(stored.clone());
+        assert_eq!(memory, stored);
+    }
+
+    #[test]
+    fn merging_an_empty_stored_log_keeps_the_in_memory_log() {
+        let (mut memory, _, _) = log_with(Puzzle::Cube3x3, &[1_000]);
+        let before = memory.clone();
+        memory.merge_loaded(SolveLog::default());
+        assert_eq!(memory, before);
+    }
+
+    #[test]
+    fn the_log_round_trips_through_json() {
+        let (mut log, _, ids) = log_with(Puzzle::Cube3x3, &[1_000, 2_000]);
+        log.set_penalty(ids[0], Penalty::PlusTwo).unwrap();
+        log.set_comment(ids[1], Some(Comment::new("clean").unwrap()))
+            .unwrap();
+        let json = serde_json::to_string(&log).unwrap();
+        assert_eq!(serde_json::from_str::<SolveLog>(&json).unwrap(), log);
+    }
+
+    fn json_with_comment(comment: &str) -> String {
+        let (mut log, _, ids) = log_with(Puzzle::Cube3x3, &[1_000]);
+        log.set_comment(ids[0], Some(Comment::new("placeholder").unwrap()))
+            .unwrap();
+        serde_json::to_string(&log)
+            .unwrap()
+            .replace("placeholder", comment)
+    }
+
+    #[test]
+    fn a_stored_comment_at_the_limit_is_accepted_and_one_over_is_rejected() {
+        assert!(serde_json::from_str::<SolveLog>(&json_with_comment(&"a".repeat(500))).is_ok());
+        assert!(serde_json::from_str::<SolveLog>(&json_with_comment(&"a".repeat(501))).is_err());
+    }
+
+    #[test]
+    fn stored_text_that_breaks_a_core_invariant_is_rejected() {
+        let (log, _, _) = log_with(Puzzle::Cube3x3, &[1_000]);
+        let json = serde_json::to_string(&log).unwrap();
+        // A raw time above the 24 hour cap, an empty scramble, an unknown
+        // penalty and a missing field are each refused.
+        for bad in [
+            json.replace("\"raw_time\":1000", "\"raw_time\":4000000000"),
+            json.replace("R U R' U'", "   "),
+            json.replace("\"penalty\":\"none\"", "\"penalty\":\"plus3\""),
+            json.replace("\"solves\":", "\"solved\":"),
+        ] {
+            assert!(serde_json::from_str::<SolveLog>(&bad).is_err(), "{bad}");
+        }
+    }
+}
