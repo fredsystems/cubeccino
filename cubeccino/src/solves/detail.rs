@@ -20,7 +20,7 @@ use dioxus::prelude::*;
 
 use super::SolveLogHandle;
 use crate::layout::FOCUS_RING;
-use crate::timer::display::DISPLAY_PRECISION;
+use crate::settings::use_precision;
 
 /// The id of the dialog's heading, referenced by `aria-labelledby`.
 const TITLE_ID: &str = "solve-detail-title";
@@ -214,6 +214,7 @@ impl DetailState {
 pub fn SolveDetail() -> Element {
     let solves = use_context::<SolveLogHandle>();
     let state = use_context::<DetailState>();
+    let precision = use_precision();
     // The dialog is mounted only while a solve is open, and a different solve
     // opens a freshly mounted dialog, so the id is read once.
     let opened = use_hook(|| state.open.peek().as_ref().copied());
@@ -234,7 +235,7 @@ pub fn SolveDetail() -> Element {
     let Some(solve) = solves.with_log(|log| log.solve(id).cloned()) else {
         return rsx! {};
     };
-    let time = format_result(solve.result(), DISPLAY_PRECISION);
+    let time = format_result(solve.result(), precision);
     let scramble = solve.scramble.as_str().to_owned();
     let copy_text = scramble.clone();
     let copy_message = match copy_status() {

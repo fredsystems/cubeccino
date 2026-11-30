@@ -17,6 +17,8 @@ workspace = true
 [dependencies]
 conv2 = { workspace = true }
 cubeccino-core = { workspace = true }
+serde = { workspace = true }
 
 [dev-dependencies]
 proptest = { workspace = true }
+serde_json = { workspace = true }

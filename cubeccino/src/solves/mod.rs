@@ -835,6 +835,7 @@ mod tests {
 
     #[component]
     fn ListHarness() -> Element {
+        use_context_provider(|| Signal::new(crate::settings::Settings::default()));
         let handle = use_solve_log::<Memory>();
         use_context_provider(|| handle);
         let puzzle = use_signal(|| Puzzle::Cube3x3);
@@ -846,6 +847,7 @@ mod tests {
 
     #[component]
     fn DialogHarness() -> Element {
+        use_context_provider(|| Signal::new(crate::settings::Settings::default()));
         let handle = use_solve_log::<Memory>();
         use_context_provider(|| handle);
         let state = use_context_provider(detail::DetailState::new);
@@ -960,6 +962,7 @@ mod tests {
     /// as a signal the test can change.
     #[component]
     fn PruneHarness() -> Element {
+        use_context_provider(|| Signal::new(crate::settings::Settings::default()));
         let handle = use_solve_log::<Memory>();
         use_context_provider(|| handle);
         let puzzle = use_signal(|| Puzzle::Cube3x3);
@@ -1070,6 +1073,7 @@ mod tests {
     /// active puzzle and the scramble hook.
     #[component]
     fn StatsHarness() -> Element {
+        use_context_provider(|| Signal::new(crate::settings::Settings::default()));
         let handle = use_solve_log::<Memory>();
         use_context_provider(|| handle);
         let puzzle = use_signal(|| Puzzle::Cube3x3);
@@ -1119,12 +1123,7 @@ mod tests {
         label: &str,
     ) -> stats_panel::Highlight {
         let model = dom.in_runtime(|| {
-            handle.with_log(|log| {
-                stats_panel::panel_model(
-                    &log.solves_for(Puzzle::Cube3x3),
-                    crate::timer::display::DISPLAY_PRECISION,
-                )
-            })
+            handle.with_log(|log| stats_panel::panel_model(&log.solves_for(Puzzle::Cube3x3), H))
         });
         model
             .rows

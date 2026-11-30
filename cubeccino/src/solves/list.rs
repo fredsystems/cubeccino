@@ -16,7 +16,7 @@ use super::detail::{DetailState, OpenSolve, SolveDetail};
 use super::{HighlightedSolves, SolveLogHandle, SolveLogPhase, recorded_results};
 use crate::layout::FOCUS_RING;
 use crate::scramble::ActivePuzzle;
-use crate::timer::display::DISPLAY_PRECISION;
+use crate::settings::use_settings;
 
 /// The averages each row shows: the average of 5 and of 12.
 const SHORT_WINDOW: Window = Window::AverageOf(5);
@@ -154,9 +154,13 @@ pub fn SolveList() -> Element {
     let solves = use_context::<SolveLogHandle>();
     let active = use_context::<ActivePuzzle>();
     let highlighted = use_context::<HighlightedSolves>();
+    let settings = use_settings();
+    // The memo reads the settings signal inside itself, so a change of
+    // precision recomputes the rows.
     let rows = use_memo(move || {
         let puzzle = active.get();
-        solves.with_log(|log| list_rows(&log.solves_for(puzzle), DISPLAY_PRECISION))
+        let precision = settings.read().precision;
+        solves.with_log(|log| list_rows(&log.solves_for(puzzle), precision))
     });
     // A state provided by an ancestor is shared; otherwise the list makes its
     // own and provides it to the dialog below.

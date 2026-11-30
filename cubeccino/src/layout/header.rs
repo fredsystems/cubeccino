@@ -3,28 +3,59 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT.
 
-//! The page header: the app name, the puzzle selector and the theme menu.
+//! The page header: the app name, the puzzle selector, and the settings and
+//! theme menus.
+//!
+//! The two menus are popovers that share one rule set: only one is open at a
+//! time, Escape closes the open one and returns focus to its button, a click
+//! outside closes it, and so does focus moving outside it (for example by
+//! tabbing out).
 
 use std::rc::Rc;
 
-use cubeccino_core::Puzzle;
+use cubeccino_core::{Precision, Puzzle};
+use cubeccino_timer::InspectionMode;
+use dioxus::document;
 use dioxus::logger::tracing::warn;
 use dioxus::prelude::*;
 
 use super::FOCUS_RING;
 use crate::scramble::ActivePuzzle;
+use crate::settings::{
+    HOLD_THRESHOLD_MAX_MS, HOLD_THRESHOLD_STEP_MS, change_settings, hold_threshold_from_input,
+    use_settings,
+};
 use crate::theme::{Accent, Flavor, ThemeSettings};
 
-/// The id of the theme menu's panel, referenced by the toggle button's
-/// `aria-controls`.
-const THEME_PANEL_ID: &str = "theme-menu-panel";
+/// The id of the range input for the hold threshold, referenced by its label.
+const HOLD_THRESHOLD_ID: &str = "settings-hold-threshold";
 
-/// Classes for the theme menu's panel, positioned below its toggle button.
+/// The shared `name` of the inspection radio inputs, which makes them one
+/// group.
+const INSPECTION_RADIO_NAME: &str = "settings-inspection";
+
+/// The shared `name` of the precision radio inputs, which makes them one
+/// group.
+const PRECISION_RADIO_NAME: &str = "settings-precision";
+
+/// The inspection choices, in display order, with their labels.
+const INSPECTION_CHOICES: [(InspectionMode, &str); 2] = [
+    (InspectionMode::Off, "Off"),
+    (InspectionMode::Wca, "WCA (15 s)"),
+];
+
+/// The precision choices, in display order, with their labels.
+const PRECISION_CHOICES: [(Precision, &str); 2] = [
+    (Precision::Hundredths, "0.01 s (WCA)"),
+    (Precision::Thousandths, "0.001 s"),
+];
+
+/// Classes for a menu's panel, positioned below its toggle button.
 ///
 /// `z-30` puts it above the dismiss layer (`z-20`) and the bottom sheet
 /// (`z-10`). The display class comes from
-/// [`ThemeMenuState::panel_visibility_class`], so it is not set here.
-const THEME_PANEL_CLASS: &str = "absolute right-0 top-full z-30 mt-2 w-72 flex-col gap-3 \
+/// [`MenuState::panel_visibility_class`], so it is not set here.
+const PANEL_CLASS: &str = "absolute right-0 top-full z-30 mt-2 w-72 flex-col gap-3 \
                                  rounded border border-overlay0 bg-surface0 p-3";
 
 /// Classes for the transparent layer behind the open panel that closes it
@@ -56,24 +87,95 @@ const FOCUS_RING_WITHIN: &str = "has-focus-visible:outline-2 has-focus-visible:o
 /// live here so Tailwind's source scanner emits them.
 const SWATCH_FOCUS_RING: &str = "has-focus-visible:outline-2 has-focus-visible:outline-offset-4 has-focus-visible:outline-accent";
 
-/// Whether the theme menu's panel is showing.
+/// Which header menu the user can open.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ThemeMenuState {
+enum MenuKind {
+    /// The settings menu.
+    Settings,
+    /// The theme menu.
+    Theme,
+}
+
+impl MenuKind {
+    /// The id of the menu's wrapper, which the focus check looks inside.
+    const fn wrapper_id(self) -> &'static str {
+        match self {
+            Self::Settings => "settings-menu",
+            Self::Theme => "theme-menu",
+        }
+    }
+
+    /// The id of the menu's panel, referenced by the toggle button's
+    /// `aria-controls`.
+    const fn panel_id(self) -> &'static str {
+        match self {
+            Self::Settings => "settings-menu-panel",
+            Self::Theme => "theme-menu-panel",
+        }
+    }
+
+    /// What the focus move on closing is called in a log message.
+    const fn button_name(self) -> &'static str {
+        match self {
+            Self::Settings => "settings button",
+            Self::Theme => "theme button",
+        }
+    }
+}
+
+/// Which header menu is open, if any. At most one is, so opening a menu
+/// closes the other.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OpenMenu {
+    /// Both panels are hidden.
+    Neither,
+    /// The settings panel is showing.
+    Settings,
+    /// The theme panel is showing.
+    Theme,
+}
+
+impl OpenMenu {
+    /// The menu `kind`'s state.
+    const fn state_of(self, kind: MenuKind) -> MenuState {
+        match (self, kind) {
+            (Self::Settings, MenuKind::Settings) | (Self::Theme, MenuKind::Theme) => {
+                MenuState::Open
+            }
+            (Self::Neither | Self::Settings | Self::Theme, _) => MenuState::Closed,
+        }
+    }
+
+    /// What is open after the toggle button of `kind` is pressed: its menu
+    /// opens, or closes if it was the open one, and any other menu closes.
+    const fn toggled(self, kind: MenuKind) -> Self {
+        match (self.state_of(kind), kind) {
+            (MenuState::Open, _) => Self::Neither,
+            (MenuState::Closed, MenuKind::Settings) => Self::Settings,
+            (MenuState::Closed, MenuKind::Theme) => Self::Theme,
+        }
+    }
+
+    /// What is open after the menu of `kind` is closed: the same, unless
+    /// another menu has been opened since, which stays open.
+    const fn closed(self, kind: MenuKind) -> Self {
+        match self.state_of(kind) {
+            MenuState::Open => Self::Neither,
+            MenuState::Closed => self,
+        }
+    }
+}
+
+/// Whether a menu's panel is showing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MenuState {
     /// The panel is hidden.
     Closed,
     /// The panel is showing.
     Open,
 }
 
-impl ThemeMenuState {
-    /// The state after the toggle button is pressed.
-    const fn toggled(self) -> Self {
-        match self {
-            Self::Closed => Self::Open,
-            Self::Open => Self::Closed,
-        }
-    }
-
+impl MenuState {
     /// The `aria-expanded` value for the toggle button.
     const fn aria_expanded(self) -> &'static str {
         match self {
@@ -90,6 +192,123 @@ impl ThemeMenuState {
         match self {
             Self::Closed => "hidden",
             Self::Open => "flex",
+        }
+    }
+}
+
+/// Where keyboard focus is once a focus move has settled.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FocusAfter {
+    /// Still inside the menu's wrapper.
+    Inside,
+    /// Outside it, on another control or on the page.
+    Outside,
+}
+
+/// Whether the menu of `kind` closes now that focus has settled at `focus`:
+/// only if it is the open menu and focus is outside it. A menu that another
+/// menu's button has just replaced is already closed and is left alone.
+const fn closes_on_focus_out(open: OpenMenu, kind: MenuKind, focus: FocusAfter) -> bool {
+    matches!(
+        (open.state_of(kind), focus),
+        (MenuState::Open, FocusAfter::Outside)
+    )
+}
+
+/// The script that reports whether keyboard focus is inside the element with
+/// `wrapper_id`, once the focus move that triggered a `focusout` has settled.
+///
+/// Dioxus's focus events carry no related target, so the question is asked of
+/// the document. During `focusout` the document's active element is not yet
+/// the element receiving focus, so the script waits one task first. The id is
+/// embedded as a JSON string, a valid JavaScript literal.
+fn focus_inside_script(wrapper_id: &str) -> String {
+    let id = serde_json::Value::String(wrapper_id.to_owned()).to_string();
+    format!(
+        "await new Promise(resolve => setTimeout(resolve, 0));\n\
+         const wrapper = document.getElementById({id});\n\
+         return wrapper !== null && wrapper.contains(document.activeElement);"
+    )
+}
+
+/// Closes the menu of `kind` if keyboard focus has left its wrapper.
+///
+/// Focus is not moved: it is already where the user put it. If the check
+/// cannot run the menu stays open, as it did before this rule existed.
+fn close_when_focus_leaves(mut open: Signal<OpenMenu>, kind: MenuKind) {
+    if open.peek().state_of(kind) != MenuState::Open {
+        return;
+    }
+    let script = focus_inside_script(kind.wrapper_id());
+    spawn(async move {
+        let focus = match document::eval(&script).join::<bool>().await {
+            Ok(true) => FocusAfter::Inside,
+            Ok(false) => FocusAfter::Outside,
+            Err(error) => {
+                warn!("could not tell where focus went: {error}");
+                FocusAfter::Inside
+            }
+        };
+        // Read now, after the wait: another menu may have opened meanwhile.
+        let current = *open.peek();
+        if closes_on_focus_out(current, kind, focus) {
+            open.set(current.closed(kind));
+        }
+    });
+}
+
+/// The wrapper, toggle button, dismiss layer and panel shared by both menus.
+///
+/// The wrapper is focusable (`tabindex="-1"`, so not a tab stop) so that a
+/// click on the panel's padding or on a button that takes no focus on click
+/// leaves focus inside it instead of on the page, which would otherwise look
+/// like focus leaving.
+fn menu_chrome(
+    kind: MenuKind,
+    label: &'static str,
+    mut open: Signal<OpenMenu>,
+    mut toggle_button: Signal<Option<Rc<MountedData>>>,
+    panel: Element,
+) -> Element {
+    let state = open().state_of(kind);
+    rsx! {
+        // Key events from the button and from inside the panel both bubble
+        // to this wrapper, so Escape closes the panel from either, and so do
+        // focus events.
+        div {
+            id: kind.wrapper_id(),
+            tabindex: "-1",
+            class: "relative outline-none",
+            onkeydown: move |event| {
+                if event.key() == Key::Escape && open().state_of(kind) == MenuState::Open {
+                    open.set(open().closed(kind));
+                    // The focused control inside the panel is about to be
+                    // hidden, which would drop focus onto the page body.
+                    focus_element(toggle_button(), kind.button_name());
+                }
+            },
+            onfocusout: move |_| close_when_focus_leaves(open, kind),
+            button {
+                r#type: "button",
+                class: "rounded border border-overlay0 bg-base px-3 py-1 text-text hover:bg-crust {FOCUS_RING}",
+                aria_expanded: state.aria_expanded(),
+                aria_controls: kind.panel_id(),
+                onmounted: move |event| toggle_button.set(Some(event.data())),
+                onclick: move |_| open.set(open().toggled(kind)),
+                "{label}"
+            }
+            if state == MenuState::Open {
+                div {
+                    class: DISMISS_LAYER_CLASS,
+                    aria_hidden: "true",
+                    onclick: move |_| open.set(open().closed(kind)),
+                }
+            }
+            div {
+                id: kind.panel_id(),
+                class: "{PANEL_CLASS} {state.panel_visibility_class()}",
+                {panel}
+            }
         }
     }
 }
@@ -142,10 +361,11 @@ fn switch_puzzle(active: ActivePuzzle, value: &str) {
 ///
 /// It reads the [`ActivePuzzle`] that the app provides; choosing a puzzle in
 /// the selector writes it, and the scramble, the solve list and the
-/// statistics follow it.
+/// statistics follow it. It provides which menu is open to the two menus.
 #[component]
 pub fn Header() -> Element {
     let active = use_context::<ActivePuzzle>();
+    use_context_provider(|| Signal::new(OpenMenu::Neither));
     rsx! {
         header { class: "flex items-center gap-4 border-b border-surface0 bg-mantle px-4 py-2",
             h1 { class: "border-b-2 border-accent text-lg font-semibold text-text", "Cubeccino" }
@@ -162,69 +382,160 @@ pub fn Header() -> Element {
                     }
                 }
             }
-            ThemeMenu {}
+            div { class: "ml-auto flex items-center gap-2",
+                SettingsMenu {}
+                ThemeMenu {}
+            }
         }
     }
+}
+
+/// The "Settings" button and the popover panel it toggles.
+#[component]
+fn SettingsMenu() -> Element {
+    let open = use_context::<Signal<OpenMenu>>();
+    let toggle_button = use_signal(|| None::<Rc<MountedData>>);
+    menu_chrome(
+        MenuKind::Settings,
+        "Settings",
+        open,
+        toggle_button,
+        rsx! {
+            InspectionPicker {}
+            HoldThresholdSlider {}
+            PrecisionPicker {}
+        },
+    )
 }
 
 /// The "Theme" button and the popover panel it toggles.
 #[component]
 fn ThemeMenu() -> Element {
-    let mut state = use_signal(|| ThemeMenuState::Closed);
-    let mut toggle_button = use_signal(|| None::<Rc<MountedData>>);
-
-    rsx! {
-        // Key events from the button and from inside the panel both bubble
-        // to this wrapper, so Escape closes the panel from either.
-        div {
-            class: "relative ml-auto",
-            onkeydown: move |event| {
-                if event.key() == Key::Escape && state() == ThemeMenuState::Open {
-                    state.set(ThemeMenuState::Closed);
-                    // The focused control inside the panel is about to be
-                    // hidden, which would drop focus onto the page body.
-                    focus_element(toggle_button());
-                }
-            },
-            button {
-                r#type: "button",
-                class: "rounded border border-overlay0 bg-base px-3 py-1 text-text hover:bg-crust {FOCUS_RING}",
-                aria_expanded: state().aria_expanded(),
-                aria_controls: THEME_PANEL_ID,
-                onmounted: move |event| toggle_button.set(Some(event.data())),
-                onclick: move |_| state.set(state().toggled()),
-                "Theme"
-            }
-            if state() == ThemeMenuState::Open {
-                div {
-                    class: DISMISS_LAYER_CLASS,
-                    aria_hidden: "true",
-                    onclick: move |_| state.set(ThemeMenuState::Closed),
-                }
-            }
-            div {
-                id: THEME_PANEL_ID,
-                class: "{THEME_PANEL_CLASS} {state().panel_visibility_class()}",
-                FlavorPicker {}
-                AccentPicker {}
-            }
-        }
-    }
+    let open = use_context::<Signal<OpenMenu>>();
+    let toggle_button = use_signal(|| None::<Rc<MountedData>>);
+    menu_chrome(
+        MenuKind::Theme,
+        "Theme",
+        open,
+        toggle_button,
+        rsx! {
+            FlavorPicker {}
+            AccentPicker {}
+        },
+    )
 }
 
 /// Moves keyboard focus to `element`, if it has been mounted.
 ///
 /// A failure leaves focus where the browser puts it and is logged, since the
 /// panel has already closed and nothing else depends on the focus move.
-fn focus_element(element: Option<Rc<MountedData>>) {
+fn focus_element(element: Option<Rc<MountedData>>, what: &'static str) {
     let Some(element) = element else {
         return;
     };
     spawn(async move {
         if let Err(error) = element.set_focus(true).await {
-            warn!("could not return focus to the theme button: {error}");
+            warn!("could not return focus to the {what}: {error}");
         }
     });
+}
+
+/// The group of radio inputs that picks the inspection mode.
+///
+/// Built like the flavour picker: native radios, visually hidden inside
+/// labels, with a check glyph so the choice is not conveyed by colour alone.
+#[component]
+fn InspectionPicker() -> Element {
+    let settings = use_settings();
+    let current = settings().timer.inspection;
+
+    rsx! {
+        fieldset {
+            legend { class: LEGEND_CLASS, "Inspection" }
+            div { class: "flex flex-wrap gap-2",
+                for (mode , label) in INSPECTION_CHOICES {
+                    label {
+                        key: "{label}",
+                        class: "relative inline-flex cursor-pointer items-center gap-1 rounded border border-overlay0 bg-base px-2 py-1 text-sm text-text hover:bg-mantle has-checked:border-accent {FOCUS_RING_WITHIN}",
+                        input {
+                            r#type: "radio",
+                            name: INSPECTION_RADIO_NAME,
+                            checked: mode == current,
+                            class: "peer sr-only",
+                            onchange: move |_| {
+                                change_settings(settings, |s| s.timer.inspection = mode);
+                            },
+                        }
+                        span { aria_hidden: "true", class: "invisible peer-checked:visible", "✓" }
+                        "{label}"
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The range input that sets how long the trigger is held before the timer is
+/// ready, with its value shown in milliseconds.
+#[component]
+fn HoldThresholdSlider() -> Element {
+    let settings = use_settings();
+    let threshold = settings().timer.hold_threshold_ms;
+
+    rsx! {
+        div { class: "flex flex-col gap-1",
+            label { r#for: HOLD_THRESHOLD_ID, class: LEGEND_CLASS, "Hold threshold" }
+            div { class: "flex items-center gap-2",
+                input {
+                    id: HOLD_THRESHOLD_ID,
+                    r#type: "range",
+                    min: "0",
+                    max: "{HOLD_THRESHOLD_MAX_MS}",
+                    step: "{HOLD_THRESHOLD_STEP_MS}",
+                    value: "{threshold}",
+                    class: "flex-1 accent-accent {FOCUS_RING}",
+                    oninput: move |event| {
+                        if let Some(ms) = hold_threshold_from_input(&event.value()) {
+                            change_settings(settings, |s| s.timer.hold_threshold_ms = ms);
+                        }
+                    },
+                }
+                output { class: "w-16 text-right font-mono tabular-nums text-text",
+                    "{threshold} ms"
+                }
+            }
+        }
+    }
+}
+
+/// The group of radio inputs that picks how much of a second times show.
+#[component]
+fn PrecisionPicker() -> Element {
+    let settings = use_settings();
+    let current = settings().precision;
+
+    rsx! {
+        fieldset {
+            legend { class: LEGEND_CLASS, "Time precision" }
+            div { class: "flex flex-wrap gap-2",
+                for (precision , label) in PRECISION_CHOICES {
+                    label {
+                        key: "{label}",
+                        class: "relative inline-flex cursor-pointer items-center gap-1 rounded border border-overlay0 bg-base px-2 py-1 text-sm text-text hover:bg-mantle has-checked:border-accent {FOCUS_RING_WITHIN}",
+                        input {
+                            r#type: "radio",
+                            name: PRECISION_RADIO_NAME,
+                            checked: precision == current,
+                            class: "peer sr-only",
+                            onchange: move |_| change_settings(settings, |s| s.precision = precision),
+                        }
+                        span { aria_hidden: "true", class: "invisible peer-checked:visible", "✓" }
+                        "{label}"
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// The group of radio inputs that picks the flavour.
@@ -304,25 +615,173 @@ mod tests {
     use super::*;
 
     #[test]
-    fn toggling_a_closed_theme_menu_opens_it() {
-        assert_eq!(ThemeMenuState::Closed.toggled(), ThemeMenuState::Open);
+    fn pressing_a_closed_menus_button_opens_it() {
+        assert_eq!(OpenMenu::Neither.toggled(MenuKind::Theme), OpenMenu::Theme);
+        assert_eq!(
+            OpenMenu::Neither.toggled(MenuKind::Settings),
+            OpenMenu::Settings
+        );
     }
 
     #[test]
-    fn toggling_an_open_theme_menu_closes_it() {
-        assert_eq!(ThemeMenuState::Open.toggled(), ThemeMenuState::Closed);
+    fn pressing_the_open_menus_button_closes_it() {
+        assert_eq!(OpenMenu::Theme.toggled(MenuKind::Theme), OpenMenu::Neither);
+        assert_eq!(
+            OpenMenu::Settings.toggled(MenuKind::Settings),
+            OpenMenu::Neither
+        );
     }
 
     #[test]
-    fn theme_menu_state_reports_its_aria_expanded_value() {
-        assert_eq!(ThemeMenuState::Closed.aria_expanded(), "false");
-        assert_eq!(ThemeMenuState::Open.aria_expanded(), "true");
+    fn opening_one_menu_closes_the_other() {
+        assert_eq!(
+            OpenMenu::Theme.toggled(MenuKind::Settings),
+            OpenMenu::Settings
+        );
+        assert_eq!(OpenMenu::Settings.toggled(MenuKind::Theme), OpenMenu::Theme);
     }
 
     #[test]
-    fn closed_theme_menu_panel_is_hidden_and_open_one_is_shown() {
-        assert_eq!(ThemeMenuState::Closed.panel_visibility_class(), "hidden");
-        assert_eq!(ThemeMenuState::Open.panel_visibility_class(), "flex");
+    fn at_most_one_menu_is_open_in_every_state() {
+        for open in [OpenMenu::Neither, OpenMenu::Settings, OpenMenu::Theme] {
+            let showing = [MenuKind::Settings, MenuKind::Theme]
+                .into_iter()
+                .filter(|kind| open.state_of(*kind) == MenuState::Open)
+                .count();
+            assert!(showing <= 1, "{open:?}");
+            assert_eq!(showing, usize::from(open != OpenMenu::Neither), "{open:?}");
+        }
+    }
+
+    #[test]
+    fn closing_a_menu_closes_only_that_menu() {
+        assert_eq!(OpenMenu::Theme.closed(MenuKind::Theme), OpenMenu::Neither);
+        assert_eq!(
+            OpenMenu::Settings.closed(MenuKind::Settings),
+            OpenMenu::Neither
+        );
+        // Another menu opened since: it stays open.
+        assert_eq!(
+            OpenMenu::Settings.closed(MenuKind::Theme),
+            OpenMenu::Settings
+        );
+        assert_eq!(OpenMenu::Theme.closed(MenuKind::Settings), OpenMenu::Theme);
+        assert_eq!(OpenMenu::Neither.closed(MenuKind::Theme), OpenMenu::Neither);
+    }
+
+    #[test]
+    fn menu_state_reports_its_aria_expanded_value() {
+        assert_eq!(MenuState::Closed.aria_expanded(), "false");
+        assert_eq!(MenuState::Open.aria_expanded(), "true");
+    }
+
+    #[test]
+    fn a_closed_menu_panel_is_hidden_and_an_open_one_is_shown() {
+        assert_eq!(MenuState::Closed.panel_visibility_class(), "hidden");
+        assert_eq!(MenuState::Open.panel_visibility_class(), "flex");
+    }
+
+    #[test]
+    fn the_two_menus_have_distinct_ids() {
+        let kinds = [MenuKind::Settings, MenuKind::Theme];
+        for (index, kind) in kinds.iter().enumerate() {
+            assert_ne!(kind.wrapper_id(), kind.panel_id());
+            for other in &kinds[index + 1..] {
+                assert_ne!(kind.wrapper_id(), other.wrapper_id());
+                assert_ne!(kind.panel_id(), other.panel_id());
+            }
+        }
+    }
+
+    #[test]
+    fn a_menu_closes_when_focus_settles_outside_it_and_not_when_it_stays_inside() {
+        for kind in [MenuKind::Settings, MenuKind::Theme] {
+            let open = match kind {
+                MenuKind::Settings => OpenMenu::Settings,
+                MenuKind::Theme => OpenMenu::Theme,
+            };
+            assert!(
+                closes_on_focus_out(open, kind, FocusAfter::Outside),
+                "{kind:?}"
+            );
+            assert!(
+                !closes_on_focus_out(open, kind, FocusAfter::Inside),
+                "{kind:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn focus_leaving_a_menu_that_is_no_longer_open_closes_nothing() {
+        // Focus moved from the theme menu to the settings button, which has
+        // opened the settings menu: the theme menu must not close it.
+        assert!(!closes_on_focus_out(
+            OpenMenu::Settings,
+            MenuKind::Theme,
+            FocusAfter::Outside
+        ));
+        assert!(!closes_on_focus_out(
+            OpenMenu::Neither,
+            MenuKind::Settings,
+            FocusAfter::Outside
+        ));
+    }
+
+    #[test]
+    fn the_focus_script_waits_a_task_then_asks_whether_the_wrapper_holds_focus() {
+        let script = focus_inside_script("theme-menu");
+        assert_eq!(
+            script,
+            "await new Promise(resolve => setTimeout(resolve, 0));\n\
+             const wrapper = document.getElementById(\"theme-menu\");\n\
+             return wrapper !== null && wrapper.contains(document.activeElement);"
+        );
+    }
+
+    #[test]
+    fn the_focus_script_embeds_the_id_as_a_json_string() {
+        let script = focus_inside_script("a\"); alert(1); (\"");
+        assert!(
+            script.contains("getElementById(\"a\\\"); alert(1); (\\\"\")"),
+            "{script}"
+        );
+    }
+
+    #[test]
+    fn both_menus_use_the_shared_chrome_with_focus_out_handling() {
+        let production = include_str!("header.rs")
+            .split("#[cfg(test)]\nmod tests")
+            .next()
+            .unwrap();
+        assert_eq!(
+            production.matches("menu_chrome(").count(),
+            3,
+            "a definition and two uses"
+        );
+        assert_eq!(production.matches("onfocusout").count(), 1);
+    }
+
+    #[test]
+    fn the_inspection_choices_cover_both_modes_once_with_labels() {
+        let modes: Vec<InspectionMode> = INSPECTION_CHOICES.iter().map(|(mode, _)| *mode).collect();
+        assert_eq!(modes, [InspectionMode::Off, InspectionMode::Wca]);
+        let labels: Vec<&str> = INSPECTION_CHOICES.iter().map(|(_, label)| *label).collect();
+        assert_eq!(labels, ["Off", "WCA (15 s)"]);
+    }
+
+    #[test]
+    fn the_precision_choices_cover_both_precisions_once_with_labels() {
+        let precisions: Vec<Precision> = PRECISION_CHOICES.iter().map(|(p, _)| *p).collect();
+        assert_eq!(precisions, [Precision::Hundredths, Precision::Thousandths]);
+        let labels: Vec<&str> = PRECISION_CHOICES.iter().map(|(_, label)| *label).collect();
+        assert_eq!(labels, ["0.01 s (WCA)", "0.001 s"]);
+    }
+
+    #[test]
+    fn the_range_input_spans_zero_to_one_second_in_fifty_millisecond_steps() {
+        assert_eq!(HOLD_THRESHOLD_MAX_MS, 1_000);
+        assert_eq!(HOLD_THRESHOLD_STEP_MS, 50);
+        assert_eq!(HOLD_THRESHOLD_MAX_MS % HOLD_THRESHOLD_STEP_MS, 0);
     }
 
     #[test]
@@ -371,6 +830,7 @@ mod tests {
         let puzzle = use_signal(|| Puzzle::Cube3x3);
         use_context_provider(|| ActivePuzzle(puzzle));
         use_context_provider(|| Signal::new(ThemeSettings::default()));
+        use_context_provider(|| Signal::new(crate::settings::Settings::default()));
         use_context::<PuzzleProbe>().0.set(Some(puzzle));
         rsx! { Header {} }
     }

@@ -111,6 +111,9 @@ pub struct TimerController {
     started_by: Option<TimingSource>,
     /// The penalised result of the last finished solve, shown at rest.
     last: Option<SolveResult>,
+    /// A configuration set while a solve was in progress, applied as soon as
+    /// the timer is at rest again.
+    pending: Option<TimerConfig>,
 }
 
 impl TimerController {
@@ -121,6 +124,40 @@ impl TimerController {
             timer: Timer::new(config),
             started_by: None,
             last: None,
+            pending: None,
+        }
+    }
+
+    /// Whether the timer has nothing in progress: idle, or stopped with the
+    /// solve already reported. Neither phase depends on the clock, so any
+    /// reading will do.
+    fn at_rest(&self) -> bool {
+        matches!(
+            self.timer.view(MonotonicMillis::new(0)).phase,
+            TimerPhase::Idle | TimerPhase::Stopped
+        )
+    }
+
+    /// Changes the timer's configuration.
+    ///
+    /// At rest it takes effect at once, with a fresh timer; the last result
+    /// is kept. A solve in progress, inspection or a hold is never disturbed:
+    /// the new configuration waits and is applied by [`TimerController::handle`]
+    /// as soon as an input brings the timer back to rest. A later call replaces
+    /// a waiting one.
+    pub fn set_config(&mut self, config: TimerConfig) {
+        self.pending = Some(config);
+        self.apply_pending();
+    }
+
+    /// Applies a waiting configuration if the timer is at rest.
+    fn apply_pending(&mut self) {
+        if !self.at_rest() {
+            return;
+        }
+        if let Some(config) = self.pending.take() {
+            self.timer = Timer::new(config);
+            self.started_by = None;
         }
     }
 
@@ -129,8 +166,17 @@ impl TimerController {
     /// The solve's source is the adapter whose release started it; the stop
     /// press's adapter stands in only if no start was recorded. Its
     /// `recorded_at` is the wall clock of the stop press. A discarded solve
-    /// clears the result being shown.
+    /// clears the result being shown. A configuration that is waiting for the
+    /// timer to be at rest is applied once the input leaves it there.
     pub fn handle(&mut self, input: RawTimerInput) -> Option<FinishedSolve> {
+        let finished = self.apply_event(input);
+        self.apply_pending();
+        finished
+    }
+
+    /// Feeds `input` to the timer and turns the event it causes into a
+    /// finished solve, if it finished one.
+    fn apply_event(&mut self, input: RawTimerInput) -> Option<FinishedSolve> {
         match self.timer.handle(input.kind, input.at)? {
             TimerEvent::SolveStarted => {
                 self.started_by = Some(input.source);
@@ -231,6 +277,13 @@ impl TimerHandle {
     #[must_use]
     pub fn activity(self) -> TimerActivity {
         self.controller.read().activity(*self.now.read())
+    }
+
+    /// Changes the timer's configuration; see [`TimerController::set_config`]
+    /// for when it takes effect.
+    pub fn set_config(self, config: TimerConfig) {
+        let mut controller = self.controller;
+        controller.write().set_config(config);
     }
 }
 
@@ -580,6 +633,155 @@ mod tests {
             TimerPhase::Ready
         );
         assert_eq!(controller.ticking(at(1_100)), Ticking::EveryFrame);
+    }
+
+    fn wca() -> TimerConfig {
+        TimerConfig {
+            hold_threshold_ms: TimerConfig::DEFAULT_HOLD_THRESHOLD_MS,
+            inspection: InspectionMode::Wca,
+        }
+    }
+
+    #[test]
+    fn an_idle_config_change_applies_at_once() {
+        let mut controller = controller();
+        controller.set_config(wca());
+        // With inspection on, a press and release from idle starts inspection.
+        assert_eq!(
+            controller.handle(press(TimingSource::Keyboard, 1_000)),
+            None
+        );
+        assert_eq!(
+            controller.handle(release(TimingSource::Keyboard, 1_100)),
+            None
+        );
+        assert_eq!(controller.view(at(2_000)).phase, TimerPhase::Inspecting);
+    }
+
+    #[test]
+    fn without_the_change_the_same_inputs_hold_and_start_no_inspection() {
+        let mut controller = controller();
+        let _ = controller.handle(press(TimingSource::Keyboard, 1_000));
+        let _ = controller.handle(release(TimingSource::Keyboard, 1_100));
+        assert_eq!(controller.view(at(2_000)).phase, TimerPhase::Idle);
+    }
+
+    #[test]
+    fn a_change_keeps_the_last_result() {
+        let mut controller = controller();
+        start_solve(&mut controller, TimingSource::Keyboard, 5_000);
+        let _ = controller.handle(press(TimingSource::Keyboard, 6_000));
+        let shown = controller.last_result();
+        assert!(shown.is_some());
+        // The timer is stopped, which is at rest.
+        controller.set_config(wca());
+        assert_eq!(controller.last_result(), shown);
+        assert_eq!(controller.view(at(7_000)).phase, TimerPhase::Idle);
+    }
+
+    #[test]
+    fn a_new_hold_threshold_applies_at_once_when_idle() {
+        let mut controller = controller();
+        controller.set_config(TimerConfig {
+            hold_threshold_ms: 1_000,
+            inspection: InspectionMode::Off,
+        });
+        let _ = controller.handle(press(TimingSource::Keyboard, 1_000));
+        assert_eq!(controller.view(at(1_300)).phase, TimerPhase::Holding);
+        assert_eq!(controller.view(at(2_000)).phase, TimerPhase::Ready);
+    }
+
+    #[test]
+    fn a_change_while_running_waits_for_the_stop_and_the_solve_finishes_under_the_old_config() {
+        let mut controller = controller();
+        start_solve(&mut controller, TimingSource::Keyboard, 5_000);
+        controller.set_config(wca());
+        assert_eq!(
+            controller.view(at(8_000)).phase,
+            TimerPhase::Running,
+            "the running solve is not disturbed"
+        );
+
+        let finished = controller
+            .handle(press(TimingSource::Keyboard, 15_250))
+            .expect("the stop press finishes the solve");
+        assert_eq!(finished.raw_time, raw(10_250));
+        assert_eq!(finished.penalty, Penalty::None, "no inspection ran");
+
+        // The waiting config is in force now: inspection starts.
+        let _ = controller.handle(release(TimingSource::Keyboard, 15_400));
+        let _ = controller.handle(press(TimingSource::Keyboard, 16_000));
+        let _ = controller.handle(release(TimingSource::Keyboard, 16_100));
+        assert_eq!(controller.view(at(17_000)).phase, TimerPhase::Inspecting);
+    }
+
+    #[test]
+    fn a_change_while_inspecting_applies_after_the_attempt_is_cancelled() {
+        let mut controller = wca_controller();
+        let _ = controller.handle(press(TimingSource::Keyboard, 900));
+        let _ = controller.handle(release(TimingSource::Keyboard, 1_000));
+        controller.set_config(controller_config_off());
+        assert_eq!(controller.view(at(2_000)).phase, TimerPhase::Inspecting);
+
+        assert_eq!(controller.handle(cancel(3_000)), None);
+        // Inspection is off now: a press holds straight away.
+        let _ = controller.handle(press(TimingSource::Keyboard, 4_000));
+        assert_eq!(controller.view(at(4_100)).phase, TimerPhase::Holding);
+    }
+
+    fn controller_config_off() -> TimerConfig {
+        TimerConfig::default()
+    }
+
+    #[test]
+    fn a_change_while_holding_applies_when_the_hold_is_released_early() {
+        let mut controller = controller();
+        let _ = controller.handle(press(TimingSource::Keyboard, 1_000));
+        controller.set_config(wca());
+        assert_eq!(controller.view(at(1_100)).phase, TimerPhase::Holding);
+        let _ = controller.handle(release(TimingSource::Keyboard, 1_100));
+        assert_eq!(controller.view(at(1_200)).phase, TimerPhase::Idle);
+        // Now inspection is on.
+        let _ = controller.handle(press(TimingSource::Keyboard, 2_000));
+        let _ = controller.handle(release(TimingSource::Keyboard, 2_100));
+        assert_eq!(controller.view(at(2_200)).phase, TimerPhase::Inspecting);
+    }
+
+    #[test]
+    fn a_later_change_replaces_a_waiting_one() {
+        let mut controller = controller();
+        start_solve(&mut controller, TimingSource::Keyboard, 5_000);
+        controller.set_config(wca());
+        controller.set_config(TimerConfig::default());
+        let _ = controller.handle(press(TimingSource::Keyboard, 6_000));
+        // The last config, inspection off, is the one in force.
+        let _ = controller.handle(release(TimingSource::Keyboard, 6_100));
+        let _ = controller.handle(press(TimingSource::Keyboard, 7_000));
+        assert_eq!(controller.view(at(7_100)).phase, TimerPhase::Holding);
+    }
+
+    #[test]
+    fn the_handle_applies_a_config_to_the_controller_it_owns() {
+        let probe = HandleProbe::default();
+        let mut dom = VirtualDom::new(ControllerHarness).with_root_context(probe.clone());
+        dom.rebuild_in_place();
+        settle(&mut dom);
+        let handle = probe.0.get().expect("the harness stores its handle");
+
+        dom.in_runtime(|| {
+            handle.set_config(wca());
+            let mut controller = handle.controller;
+            let _ = controller
+                .write()
+                .handle(press(TimingSource::Keyboard, 1_000));
+            let _ = controller
+                .write()
+                .handle(release(TimingSource::Keyboard, 1_100));
+        });
+        assert_eq!(
+            dom.in_runtime(|| handle.controller.peek().view(at(2_000)).phase),
+            TimerPhase::Inspecting
+        );
     }
 
     #[test]

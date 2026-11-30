@@ -88,11 +88,12 @@ mod tests {
     use crate::timer::display::TimerTone;
 
     /// The sources scanned for colours that bypass the catppuccin tokens.
-    const SCANNED_SOURCES: [(&str, &str); 16] = [
+    const SCANNED_SOURCES: [(&str, &str); 17] = [
         ("layout/header.rs", include_str!("header.rs")),
         ("layout/sidebar.rs", include_str!("sidebar.rs")),
         ("layout/mod.rs", include_str!("mod.rs")),
         ("app.rs", include_str!("../app.rs")),
+        ("settings.rs", include_str!("../settings.rs")),
         ("theme/mod.rs", include_str!("../theme/mod.rs")),
         ("theme/apply.rs", include_str!("../theme/apply.rs")),
         (

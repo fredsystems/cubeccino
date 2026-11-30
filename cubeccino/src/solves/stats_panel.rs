@@ -20,7 +20,7 @@ use dioxus::prelude::*;
 use super::list::ROW_FOCUS_RING;
 use super::{HighlightedSolves, SolveLogHandle, recorded_results};
 use crate::scramble::ActivePuzzle;
-use crate::timer::display::DISPLAY_PRECISION;
+use crate::settings::use_settings;
 
 /// Which statistic a highlight belongs to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -165,9 +165,13 @@ pub fn StatsPanel() -> Element {
     let solves = use_context::<SolveLogHandle>();
     let active = use_context::<ActivePuzzle>();
     let highlight = use_context::<HighlightedSolves>();
+    let settings = use_settings();
+    // The memo reads the settings signal inside itself, so a change of
+    // precision recomputes the panel.
     let model = use_memo(move || {
         let puzzle = active.get();
-        solves.with_log(|log| panel_model(&log.solves_for(puzzle), DISPLAY_PRECISION))
+        let precision = settings.read().precision;
+        solves.with_log(|log| panel_model(&log.solves_for(puzzle), precision))
     });
 
     rsx! {

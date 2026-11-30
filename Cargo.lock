@@ -1197,6 +1197,8 @@ dependencies = [
  "conv2",
  "cubeccino-core",
  "proptest",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

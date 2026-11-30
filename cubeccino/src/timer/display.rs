@@ -18,12 +18,7 @@ use cubeccino_timer::{InspectionView, InspectionWarning, TimerPhase, TimerView};
 use dioxus::prelude::*;
 
 use super::controller::TimerHandle;
-
-/// The precision times are shown in.
-///
-/// This is the WCA precision (hundredths below 10 minutes), the default.
-// TODO(task-07): the settings subtask supplies the user's choice instead.
-pub const DISPLAY_PRECISION: Precision = Precision::Hundredths;
+use crate::settings::use_precision;
 
 /// Zero milliseconds, shown before the first solve and while holding.
 ///
@@ -226,7 +221,8 @@ fn penalty_label(raw: Option<SolveTime>, last: Option<SolveResult>) -> Option<&'
 #[component]
 pub fn TimerDisplay() -> Element {
     let timer = use_context::<TimerHandle>();
-    let model = display_model(timer.view(), timer.last_result(), DISPLAY_PRECISION);
+    let precision = use_precision();
+    let model = display_model(timer.view(), timer.last_result(), precision);
     let tone = model.tone.class();
     let label = model.label.unwrap_or_default();
     rsx! {
@@ -294,11 +290,6 @@ mod tests {
     #[test]
     fn zero_time_is_zero_milliseconds() {
         assert_eq!(zero_time().millis(), 0);
-    }
-
-    #[test]
-    fn display_precision_is_the_default_precision() {
-        assert_eq!(DISPLAY_PRECISION, Precision::default());
     }
 
     #[test]
@@ -493,6 +484,7 @@ mod tests {
     fn the_display_component_renders_zero_in_the_idle_tone_without_a_document() {
         #[component]
         fn Harness() -> Element {
+            use_context_provider(|| Signal::new(crate::settings::Settings::default()));
             let on_finish = use_callback(|_| {});
             let _ = super::super::controller::use_timer_controller(on_finish);
             rsx! { TimerDisplay {} }

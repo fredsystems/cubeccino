@@ -1,0 +1,775 @@
+// Copyright (C) 2026 Fred Clausen
+// Use of this source code is governed by an MIT-style
+// license that can be found in the LICENSE file or at
+// https://opensource.org/licenses/MIT.
+
+//! The user's settings: how the timer behaves and how times are shown.
+//!
+//! [`Settings`] is plain data. [`use_persisted_settings`] keeps one in a
+//! signal, restores it from local storage once, and saves every later change.
+//! Components read it through [`use_settings`] and [`use_precision`], and the
+//! app pushes [`Settings::timer`] into the timer controller.
+//!
+//! Anything that sets a value, from storage or from a control, goes through
+//! [`Settings::sanitized`], so a hand-edited stored value or a stray input
+//! cannot produce a hold threshold the timer was never meant to have.
+
+use cubeccino_core::Precision;
+use cubeccino_timer::TimerConfig;
+use dioxus::logger::tracing::warn;
+use dioxus::prelude::*;
+use serde::{Deserialize, Serialize};
+
+use crate::storage::{LoadOutcome, LocalStore, StorageBackend};
+
+/// The name the settings are saved under (`cubeccino.v1.settings`).
+const SETTINGS_STORAGE_NAME: &str = "settings";
+
+/// The longest hold threshold the settings allow, in milliseconds.
+pub const HOLD_THRESHOLD_MAX_MS: u32 = 1_000;
+
+/// The step of the hold threshold, in milliseconds. A threshold is always a
+/// multiple of it.
+pub const HOLD_THRESHOLD_STEP_MS: u32 = 50;
+
+/// What the user can change.
+///
+/// Every field has a default, so a stored value that lacks one still loads.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    /// How the timer interprets its inputs: inspection and the hold
+    /// threshold.
+    pub timer: TimerConfig,
+    /// How much of the fraction of a second times show. All time text goes
+    /// through `cubeccino_core::format_result` and `format_average` with this.
+    pub precision: Precision,
+}
+
+impl Settings {
+    /// The settings with the hold threshold brought into range: at most
+    /// [`HOLD_THRESHOLD_MAX_MS`], and the nearest multiple of
+    /// [`HOLD_THRESHOLD_STEP_MS`] (halves round up).
+    #[must_use]
+    pub fn sanitized(self) -> Self {
+        let clamped = self.timer.hold_threshold_ms.min(HOLD_THRESHOLD_MAX_MS);
+        // `clamped` is at most 1000, so adding half a step cannot overflow.
+        let stepped = (clamped + HOLD_THRESHOLD_STEP_MS / 2) / HOLD_THRESHOLD_STEP_MS
+            * HOLD_THRESHOLD_STEP_MS;
+        Self {
+            timer: TimerConfig {
+                hold_threshold_ms: stepped.min(HOLD_THRESHOLD_MAX_MS),
+                ..self.timer
+            },
+            ..self
+        }
+    }
+}
+
+/// The hold threshold a range control's text stands for, `None` if it is not a
+/// non-negative whole number. The caller's change goes through
+/// [`Settings::sanitized`], which brings it into range.
+#[must_use]
+pub fn hold_threshold_from_input(text: &str) -> Option<u32> {
+    text.trim().parse().ok()
+}
+
+/// Changes `settings` with `change`, sanitising the result. The signal is only
+/// written when the settings actually differ.
+pub fn change_settings(mut settings: Signal<Settings>, change: impl FnOnce(&mut Settings)) {
+    let mut next = *settings.peek();
+    change(&mut next);
+    let next = next.sanitized();
+    if next != *settings.peek() {
+        settings.set(next);
+    }
+}
+
+/// The settings, provided through context by [`use_persisted_settings`].
+#[must_use]
+pub fn use_settings() -> Signal<Settings> {
+    use_context::<Signal<Settings>>()
+}
+
+/// The precision times are shown in. Subscribes the component.
+///
+/// A memo or effect that needs the precision reads [`use_settings`]'s signal
+/// inside itself, so it follows a change; a value read here would be fixed
+/// when the memo was created.
+#[must_use]
+pub fn use_precision() -> Precision {
+    use_settings().read().precision
+}
+
+/// Where the restore of the settings from storage has got to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SettingsRestore {
+    /// The read has not finished and the settings are still the defaults.
+    Restoring,
+    /// The user changed a setting before the read finished. Their choice wins
+    /// over what is stored.
+    UserEdited,
+    /// The read has finished. Holds the settings that storage is known to
+    /// hold, if known; saving is skipped while the settings equal it.
+    Restored(Option<Settings>),
+}
+
+/// Whether to write the settings to storage now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SettingsSave {
+    /// Leave storage as it is.
+    Skip,
+    /// Write the settings.
+    Save,
+}
+
+/// The phase after the settings became `current`.
+///
+/// Settings that differ from the defaults while the read is pending can only
+/// be the user's.
+fn phase_after_change(phase: SettingsRestore, current: Settings) -> SettingsRestore {
+    match phase {
+        SettingsRestore::Restoring if current != Settings::default() => SettingsRestore::UserEdited,
+        other => other,
+    }
+}
+
+/// The settings to use once the read has finished with `loaded`.
+///
+/// A stored value replaces untouched defaults, sanitised. Anything else keeps
+/// the current settings: the user's edit, or the defaults when nothing could
+/// be read.
+fn restored_settings(
+    phase: SettingsRestore,
+    current: Settings,
+    loaded: &LoadOutcome<Settings>,
+) -> Settings {
+    match (phase, loaded) {
+        (SettingsRestore::Restoring, LoadOutcome::Loaded(stored)) => stored.sanitized(),
+        _ => current,
+    }
+}
+
+/// The baseline to record once the read has finished with `loaded`.
+///
+/// A stored value is the baseline, as the settings use it (sanitised), so it
+/// is not written straight back. When nothing was read, an untouched default
+/// is the baseline, so it is never written, and neither is unreadable text
+/// until the user changes something; after a user edit there is no baseline,
+/// so the choice is saved even when it equals the default. A `Restored` phase
+/// does not occur here and keeps its baseline.
+fn baseline_after_read(phase: SettingsRestore, loaded: &LoadOutcome<Settings>) -> Option<Settings> {
+    match (phase, loaded) {
+        (SettingsRestore::Restored(baseline), _) => baseline,
+        (_, LoadOutcome::Loaded(stored)) => Some(stored.sanitized()),
+        (SettingsRestore::Restoring, LoadOutcome::Absent | LoadOutcome::Unreadable) => {
+            Some(Settings::default())
+        }
+        (SettingsRestore::UserEdited, LoadOutcome::Absent | LoadOutcome::Unreadable) => None,
+    }
+}
+
+/// Decides whether `settings` must be written to storage.
+///
+/// Nothing is saved before the restore has finished, so the defaults cannot
+/// overwrite stored settings. Afterwards settings equal to the baseline are
+/// not written; without a baseline they are.
+fn should_save(restore: SettingsRestore, settings: Settings) -> SettingsSave {
+    match restore {
+        SettingsRestore::Restoring | SettingsRestore::UserEdited => SettingsSave::Skip,
+        SettingsRestore::Restored(Some(baseline)) if baseline == settings => SettingsSave::Skip,
+        SettingsRestore::Restored(Some(_) | None) => SettingsSave::Save,
+    }
+}
+
+/// Creates the settings signal, provides it through context, restores it from
+/// the [`LocalStore`] over backend `B` once, and saves every later change.
+///
+/// A stored value that cannot be read leaves the defaults in place and the
+/// stored text untouched until the user changes a setting; then the new
+/// settings replace it, which is the point of the change and costs little,
+/// unlike a solve log.
+pub fn use_persisted_settings<B: StorageBackend + Clone + 'static>() -> Signal<Settings> {
+    let store = use_context::<LocalStore<B>>();
+    let mut settings = use_context_provider(|| Signal::new(Settings::default()));
+    let mut restore = use_signal(|| SettingsRestore::Restoring);
+
+    let load_store = store.clone();
+    use_hook(move || {
+        spawn(async move {
+            let loaded = load_store
+                .load_checked::<Settings>(SETTINGS_STORAGE_NAME)
+                .await;
+            if loaded == LoadOutcome::Unreadable {
+                warn!("saved settings could not be read; the defaults are used");
+            }
+            // `peek` reads without subscribing: the task must not rerun. The
+            // phase is brought up to date first because the effect below may
+            // not have observed the user's latest edit yet.
+            let current = *settings.peek();
+            let phase = phase_after_change(*restore.peek(), current);
+            let restored = restored_settings(phase, current, &loaded);
+            if restored != current {
+                settings.set(restored);
+            }
+            restore.set(SettingsRestore::Restored(baseline_after_read(
+                phase, &loaded,
+            )));
+        })
+    });
+
+    // Both signals are read on every run so the effect stays subscribed to
+    // both while the restore is pending.
+    use_effect(move || {
+        let current = settings();
+        let before = restore();
+        let phase = phase_after_change(before, current);
+        if phase != before {
+            restore.set(phase);
+        }
+        if should_save(phase, current) == SettingsSave::Save {
+            store.save(SETTINGS_STORAGE_NAME, &current);
+            // The store now holds `current`; moving the baseline lets a later
+            // change back to the old baseline be saved too.
+            restore.set(SettingsRestore::Restored(Some(current)));
+        }
+    });
+    settings
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+    use std::collections::HashMap;
+    use std::fmt::Write;
+    use std::future::Future;
+    use std::rc::Rc;
+    use std::sync::{Arc, Mutex};
+    use std::task::{Poll, Waker};
+
+    use cubeccino_core::Puzzle;
+    use cubeccino_timer::InspectionMode;
+
+    use super::*;
+    use crate::scramble::ActivePuzzle;
+    use crate::solves::list::SolveList;
+    use crate::solves::{use_highlighted_solves, use_solve_log};
+    use crate::storage::StorageError;
+    use crate::timer::controller::{FinishedSolve, use_timer_controller};
+    use crate::timer::display::TimerDisplay;
+
+    fn wca_thousandths(threshold: u32) -> Settings {
+        Settings {
+            timer: TimerConfig {
+                hold_threshold_ms: threshold,
+                inspection: InspectionMode::Wca,
+            },
+            precision: Precision::Thousandths,
+        }
+    }
+
+    #[test]
+    fn the_defaults_are_the_timer_defaults_and_wca_precision() {
+        let defaults = Settings::default();
+        assert_eq!(defaults.timer, TimerConfig::default());
+        assert_eq!(defaults.precision, Precision::Hundredths);
+        assert_eq!(defaults.sanitized(), defaults, "the defaults are in range");
+    }
+
+    #[test]
+    fn settings_round_trip_through_json() {
+        for settings in [
+            Settings::default(),
+            wca_thousandths(450),
+            wca_thousandths(0),
+        ] {
+            let json = serde_json::to_string(&settings).unwrap();
+            assert_eq!(serde_json::from_str::<Settings>(&json).unwrap(), settings);
+        }
+    }
+
+    #[test]
+    fn settings_serialise_with_snake_case_names() {
+        assert_eq!(
+            serde_json::to_string(&wca_thousandths(300)).unwrap(),
+            r#"{"timer":{"hold_threshold_ms":300,"inspection":"wca"},"precision":"thousandths"}"#
+        );
+    }
+
+    #[test]
+    fn an_empty_object_and_missing_fields_decode_to_the_defaults() {
+        assert_eq!(
+            serde_json::from_str::<Settings>("{}").unwrap(),
+            Settings::default()
+        );
+        assert_eq!(
+            serde_json::from_str::<Settings>(r#"{"timer":{}}"#).unwrap(),
+            Settings::default()
+        );
+        let only_precision: Settings =
+            serde_json::from_str(r#"{"precision":"thousandths"}"#).unwrap();
+        assert_eq!(only_precision.precision, Precision::Thousandths);
+        assert_eq!(only_precision.timer, TimerConfig::default());
+    }
+
+    #[test]
+    fn unknown_names_and_wrong_shapes_do_not_decode() {
+        for raw in [
+            r#"{"precision":"millis"}"#,
+            r#"{"timer":{"inspection":"always"}}"#,
+            r#"{"timer":{"hold_threshold_ms":-5}}"#,
+            "42",
+            "[1]",
+            "null",
+        ] {
+            assert!(serde_json::from_str::<Settings>(raw).is_err(), "{raw}");
+        }
+    }
+
+    fn sanitized_threshold(ms: u32) -> u32 {
+        Settings {
+            timer: TimerConfig {
+                hold_threshold_ms: ms,
+                ..TimerConfig::default()
+            },
+            ..Settings::default()
+        }
+        .sanitized()
+        .timer
+        .hold_threshold_ms
+    }
+
+    #[test]
+    fn a_hold_threshold_is_clamped_to_one_second_and_rounded_to_the_nearest_step() {
+        for (given, expected) in [
+            (0, 0),
+            (24, 0),
+            (25, 50),
+            (49, 50),
+            (50, 50),
+            (74, 50),
+            (75, 100),
+            (300, 300),
+            (975, 1_000),
+            (1_000, 1_000),
+            (1_001, 1_000),
+            (4_000, 1_000),
+            (u32::MAX, 1_000),
+        ] {
+            assert_eq!(sanitized_threshold(given), expected, "{given} ms");
+        }
+    }
+
+    #[test]
+    fn sanitising_keeps_inspection_and_precision_and_is_idempotent() {
+        let settings = wca_thousandths(130).sanitized();
+        assert_eq!(settings.timer.inspection, InspectionMode::Wca);
+        assert_eq!(settings.precision, Precision::Thousandths);
+        assert_eq!(settings.timer.hold_threshold_ms, 150);
+        assert_eq!(settings.sanitized(), settings);
+    }
+
+    #[test]
+    fn control_text_is_a_threshold_only_when_it_is_a_whole_non_negative_number() {
+        assert_eq!(hold_threshold_from_input("250"), Some(250));
+        assert_eq!(hold_threshold_from_input(" 250 "), Some(250));
+        assert_eq!(hold_threshold_from_input("0"), Some(0));
+        for text in ["", "-50", "2.5", "abc", "1e3", "99999999999"] {
+            assert_eq!(hold_threshold_from_input(text), None, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn untouched_defaults_become_user_edited_only_once_they_differ() {
+        let defaults = Settings::default();
+        assert_eq!(
+            phase_after_change(SettingsRestore::Restoring, defaults),
+            SettingsRestore::Restoring
+        );
+        assert_eq!(
+            phase_after_change(SettingsRestore::Restoring, wca_thousandths(300)),
+            SettingsRestore::UserEdited
+        );
+        assert_eq!(
+            phase_after_change(SettingsRestore::UserEdited, defaults),
+            SettingsRestore::UserEdited,
+            "a user edit stays one even back on the defaults"
+        );
+        let restored = SettingsRestore::Restored(None);
+        assert_eq!(phase_after_change(restored, wca_thousandths(300)), restored);
+    }
+
+    #[test]
+    fn a_stored_value_replaces_untouched_defaults_sanitised() {
+        let stored = LoadOutcome::Loaded(wca_thousandths(4_000));
+        let restored = restored_settings(SettingsRestore::Restoring, Settings::default(), &stored);
+        assert_eq!(restored, wca_thousandths(1_000));
+    }
+
+    #[test]
+    fn a_user_edit_wins_over_a_stored_value_and_nothing_stored_keeps_the_current_settings() {
+        let edited = wca_thousandths(300);
+        let stored = LoadOutcome::Loaded(Settings::default());
+        assert_eq!(
+            restored_settings(SettingsRestore::UserEdited, edited, &stored),
+            edited
+        );
+        for outcome in [LoadOutcome::Absent, LoadOutcome::Unreadable] {
+            assert_eq!(
+                restored_settings(SettingsRestore::Restoring, Settings::default(), &outcome),
+                Settings::default()
+            );
+        }
+    }
+
+    #[test]
+    fn the_baseline_is_the_stored_value_or_the_untouched_default() {
+        let stored = LoadOutcome::Loaded(wca_thousandths(130));
+        for phase in [SettingsRestore::Restoring, SettingsRestore::UserEdited] {
+            assert_eq!(
+                baseline_after_read(phase, &stored),
+                Some(wca_thousandths(150)),
+                "{phase:?}"
+            );
+        }
+        for outcome in [LoadOutcome::Absent, LoadOutcome::Unreadable] {
+            assert_eq!(
+                baseline_after_read(SettingsRestore::Restoring, &outcome),
+                Some(Settings::default()),
+                "an untouched default is not written"
+            );
+            assert_eq!(
+                baseline_after_read(SettingsRestore::UserEdited, &outcome),
+                None,
+                "a user's choice is saved even when it equals the default"
+            );
+        }
+    }
+
+    #[test]
+    fn nothing_is_saved_before_the_restore_and_equal_settings_are_not_written() {
+        let edited = wca_thousandths(300);
+        assert_eq!(
+            should_save(SettingsRestore::Restoring, edited),
+            SettingsSave::Skip
+        );
+        assert_eq!(
+            should_save(SettingsRestore::UserEdited, edited),
+            SettingsSave::Skip
+        );
+        assert_eq!(
+            should_save(SettingsRestore::Restored(Some(edited)), edited),
+            SettingsSave::Skip
+        );
+        assert_eq!(
+            should_save(SettingsRestore::Restored(Some(Settings::default())), edited),
+            SettingsSave::Save
+        );
+        assert_eq!(
+            should_save(SettingsRestore::Restored(None), Settings::default()),
+            SettingsSave::Save
+        );
+    }
+
+    // ---- headless tests over an in-memory storage backend ----
+
+    /// Whether reads of the backend complete.
+    enum ReadGate {
+        Open,
+        Closed(Option<Waker>),
+    }
+
+    #[derive(Clone)]
+    struct Memory {
+        entries: Arc<Mutex<HashMap<String, String>>>,
+        gate: Arc<Mutex<ReadGate>>,
+    }
+
+    impl Memory {
+        fn new() -> Self {
+            Self {
+                entries: Arc::default(),
+                gate: Arc::new(Mutex::new(ReadGate::Open)),
+            }
+        }
+
+        fn holding(raw: &str) -> Self {
+            let memory = Self::new();
+            memory
+                .entries
+                .lock()
+                .unwrap()
+                .insert("cubeccino.v1.settings".to_owned(), raw.to_owned());
+            memory
+        }
+
+        fn with_closed_reads(self) -> Self {
+            *self.gate.lock().unwrap() = ReadGate::Closed(None);
+            self
+        }
+
+        fn open_reads(&self) {
+            let previous = std::mem::replace(&mut *self.gate.lock().unwrap(), ReadGate::Open);
+            if let ReadGate::Closed(Some(waker)) = previous {
+                waker.wake();
+            }
+        }
+
+        fn stored(&self) -> Option<String> {
+            self.entries
+                .lock()
+                .unwrap()
+                .get("cubeccino.v1.settings")
+                .cloned()
+        }
+    }
+
+    impl StorageBackend for Memory {
+        fn get(&self, key: &str) -> impl Future<Output = Result<Option<String>, StorageError>> {
+            let entries = Arc::clone(&self.entries);
+            let gate = Arc::clone(&self.gate);
+            let key = key.to_owned();
+            std::future::poll_fn(move |context| match &mut *gate.lock().unwrap() {
+                ReadGate::Open => Poll::Ready(Ok(entries.lock().unwrap().get(&key).cloned())),
+                ReadGate::Closed(waker) => {
+                    *waker = Some(context.waker().clone());
+                    Poll::Pending
+                }
+            })
+        }
+
+        fn set(&self, key: &str, value: String) {
+            self.entries.lock().unwrap().insert(key.to_owned(), value);
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct Probe(Rc<Cell<Option<Signal<Settings>>>>);
+
+    #[component]
+    fn SettingsHarness() -> Element {
+        let settings = use_persisted_settings::<Memory>();
+        use_context::<Probe>().0.set(Some(settings));
+        rsx! {}
+    }
+
+    fn start(memory: &Memory) -> (VirtualDom, Signal<Settings>) {
+        let probe = Probe::default();
+        let mut dom = VirtualDom::new(SettingsHarness)
+            .with_root_context(LocalStore::new(memory.clone()))
+            .with_root_context(probe.clone());
+        dom.rebuild_in_place();
+        let settings = probe.0.get().expect("the harness stores its signal");
+        (dom, settings)
+    }
+
+    fn settle(dom: &mut VirtualDom) {
+        for _ in 0..8 {
+            dom.render_immediate_to_vec();
+        }
+    }
+
+    fn current(dom: &VirtualDom, settings: Signal<Settings>) -> Settings {
+        dom.in_runtime(|| *settings.peek())
+    }
+
+    fn stored_settings(memory: &Memory) -> Settings {
+        serde_json::from_str(&memory.stored().expect("something is saved")).unwrap()
+    }
+
+    #[test]
+    fn stored_settings_are_applied_and_not_written_straight_back() {
+        let raw = r#"{ "precision": "thousandths", "timer": { "inspection": "wca", "hold_threshold_ms": 450 } }"#;
+        let memory = Memory::holding(raw);
+        let (mut dom, settings) = start(&memory);
+        settle(&mut dom);
+        assert_eq!(current(&dom, settings), wca_thousandths(450));
+        assert_eq!(
+            memory.stored().as_deref(),
+            Some(raw),
+            "the stored text is untouched"
+        );
+    }
+
+    #[test]
+    fn an_out_of_range_stored_threshold_is_sanitised_when_loaded() {
+        let memory = Memory::holding(r#"{"timer":{"hold_threshold_ms":4000}}"#);
+        let (mut dom, settings) = start(&memory);
+        settle(&mut dom);
+        assert_eq!(current(&dom, settings).timer.hold_threshold_ms, 1_000);
+
+        let memory = Memory::holding(r#"{"timer":{"hold_threshold_ms":130}}"#);
+        let (mut dom, settings) = start(&memory);
+        settle(&mut dom);
+        assert_eq!(current(&dom, settings).timer.hold_threshold_ms, 150);
+    }
+
+    #[test]
+    fn untouched_defaults_are_never_written() {
+        let memory = Memory::new();
+        let (mut dom, settings) = start(&memory);
+        settle(&mut dom);
+        assert_eq!(current(&dom, settings), Settings::default());
+        assert_eq!(memory.stored(), None);
+    }
+
+    #[test]
+    fn a_change_after_the_restore_is_saved() {
+        let memory = Memory::new();
+        let (mut dom, settings) = start(&memory);
+        settle(&mut dom);
+        dom.in_runtime(|| change_settings(settings, |s| s.precision = Precision::Thousandths));
+        settle(&mut dom);
+        assert_eq!(stored_settings(&memory).precision, Precision::Thousandths);
+    }
+
+    #[test]
+    fn a_change_made_while_the_read_is_pending_wins_and_is_saved() {
+        let memory = Memory::holding(r#"{"precision":"thousandths"}"#).with_closed_reads();
+        let (mut dom, settings) = start(&memory);
+        settle(&mut dom);
+        dom.in_runtime(|| {
+            change_settings(settings, |s| s.timer.inspection = InspectionMode::Wca);
+        });
+        settle(&mut dom);
+        assert_eq!(
+            memory.stored().as_deref(),
+            Some(r#"{"precision":"thousandths"}"#),
+            "nothing is saved while the read is pending"
+        );
+
+        memory.open_reads();
+        settle(&mut dom);
+        let now = current(&dom, settings);
+        assert_eq!(now.timer.inspection, InspectionMode::Wca, "the edit wins");
+        assert_eq!(
+            now.precision,
+            Precision::Hundredths,
+            "the stored value did not replace the edited settings"
+        );
+        assert_eq!(stored_settings(&memory), now);
+    }
+
+    #[test]
+    fn unreadable_stored_text_is_kept_until_the_user_changes_a_setting() {
+        let memory = Memory::holding(r#"{"precision":"millis"}"#);
+        let (mut dom, settings) = start(&memory);
+        settle(&mut dom);
+        assert_eq!(current(&dom, settings), Settings::default());
+        assert_eq!(
+            memory.stored().as_deref(),
+            Some(r#"{"precision":"millis"}"#),
+            "the unreadable text is not overwritten by the restore"
+        );
+
+        dom.in_runtime(|| change_settings(settings, |s| s.precision = Precision::Thousandths));
+        settle(&mut dom);
+        assert_eq!(stored_settings(&memory).precision, Precision::Thousandths);
+    }
+
+    #[test]
+    fn a_user_input_is_sanitised_before_it_is_stored() {
+        let memory = Memory::new();
+        let (mut dom, settings) = start(&memory);
+        settle(&mut dom);
+        dom.in_runtime(|| change_settings(settings, |s| s.timer.hold_threshold_ms = 120));
+        settle(&mut dom);
+        assert_eq!(current(&dom, settings).timer.hold_threshold_ms, 100);
+        assert_eq!(stored_settings(&memory).timer.hold_threshold_ms, 100);
+
+        dom.in_runtime(|| change_settings(settings, |s| s.timer.hold_threshold_ms = u32::MAX));
+        settle(&mut dom);
+        assert_eq!(current(&dom, settings).timer.hold_threshold_ms, 1_000);
+    }
+
+    #[test]
+    fn a_change_that_leaves_the_settings_equal_writes_nothing() {
+        let memory = Memory::new();
+        let (mut dom, settings) = start(&memory);
+        settle(&mut dom);
+        dom.in_runtime(|| change_settings(settings, |s| s.timer.hold_threshold_ms = 310));
+        settle(&mut dom);
+        // 310 rounds to the default 300, so nothing changed.
+        assert_eq!(current(&dom, settings), Settings::default());
+        assert_eq!(memory.stored(), None);
+    }
+
+    /// The solve log handle of the reach harness.
+    #[derive(Clone, Default)]
+    struct ReachProbe(Rc<Cell<Option<crate::solves::SolveLogHandle>>>);
+
+    /// The timer display and the solve list over the stored settings.
+    #[component]
+    fn ReachHarness() -> Element {
+        use_persisted_settings::<Memory>();
+        let handle = use_solve_log::<Memory>();
+        use_context_provider(|| handle);
+        let puzzle = use_signal(|| Puzzle::Cube3x3);
+        use_context_provider(|| ActivePuzzle(puzzle));
+        use_highlighted_solves();
+        let on_finish = use_callback(|_: FinishedSolve| {});
+        let _timer = use_timer_controller(on_finish);
+        use_context::<ReachProbe>().0.set(Some(handle));
+        rsx! {
+            TimerDisplay {}
+            SolveList {}
+        }
+    }
+
+    fn reach(settings_json: &str) -> String {
+        use cubeccino_core::{Penalty, RawTime, ScrambleText, TimingSource, UtcMillis};
+
+        let memory = Memory::holding(settings_json);
+        let probe = ReachProbe::default();
+        let mut dom = VirtualDom::new(ReachHarness)
+            .with_root_context(LocalStore::new(memory))
+            .with_root_context(probe.clone());
+        // Everything drawn from the first render on: the display changes when
+        // the stored settings arrive, before any solve.
+        let mut drawn = format!("{:?}", dom.rebuild_to_vec());
+        let settle = |dom: &mut VirtualDom, drawn: &mut String| {
+            for _ in 0..8 {
+                write!(drawn, "{:?}", dom.render_immediate_to_vec())
+                    .expect("writing to a String cannot fail");
+            }
+        };
+        settle(&mut dom, &mut drawn);
+        let handle = probe.0.get().unwrap();
+        dom.in_runtime(|| {
+            handle.record_finished(
+                FinishedSolve {
+                    raw_time: RawTime::from_millis(9_876).unwrap(),
+                    penalty: Penalty::None,
+                    source: TimingSource::Keyboard,
+                    recorded_at: UtcMillis::from_millis(0),
+                },
+                Puzzle::Cube3x3,
+                ScrambleText::new("R U").unwrap(),
+            );
+        });
+        settle(&mut dom, &mut drawn);
+        drawn
+    }
+
+    #[test]
+    fn a_stored_thousandths_precision_reaches_the_timer_display_and_the_list() {
+        let drawn = reach(r#"{"precision":"thousandths"}"#);
+        assert!(
+            drawn.contains("9.876"),
+            "the list shows the milliseconds: {drawn}"
+        );
+        assert!(
+            drawn.contains("0.000"),
+            "the display shows the milliseconds: {drawn}"
+        );
+    }
+
+    #[test]
+    fn the_default_precision_shows_hundredths_in_the_display_and_the_list() {
+        let drawn = reach("{}");
+        assert!(drawn.contains("9.87"), "{drawn}");
+        assert!(!drawn.contains("9.876"), "{drawn}");
+        assert!(drawn.contains("0.00"), "{drawn}");
+        assert!(!drawn.contains("0.000"), "{drawn}");
+    }
+}

@@ -11,6 +11,7 @@ use dioxus::prelude::*;
 
 use crate::layout;
 use crate::scramble::{ActivePuzzle, use_scramble};
+use crate::settings::use_persisted_settings;
 use crate::solves::use_solve_log;
 use crate::storage::{EvalStorage, LocalStore, StorageBackend};
 use crate::theme::ThemeSettings;
@@ -266,15 +267,17 @@ fn should_save(restore: ThemeRestore, settings: ThemeSettings) -> ThemeSave {
 ///
 /// Provides the [`ThemeSettings`] signal and the [`LocalStore`] to the tree,
 /// restores the saved theme, saves each change to it, and keeps the document
-/// root's `data-flavor` / `data-accent` attributes in step with it. It also
-/// declares the bundled fonts and links their licences so the bundler ships
-/// them.
+/// root's `data-flavor` / `data-accent` attributes in step with it. It does the
+/// same for the user's settings, and pushes their timer configuration into
+/// the timer. It also declares the bundled fonts and links their licences so
+/// the bundler ships them.
 #[component]
 pub fn App() -> Element {
     let theme = use_context_provider(|| Signal::new(ThemeSettings::default()));
     use_context_provider(|| LocalStore::new(EvalStorage));
 
     use_persisted_theme::<EvalStorage>(theme);
+    let settings = use_persisted_settings::<EvalStorage>();
 
     // Reading the signal inside the effect subscribes it, so the attributes
     // are rewritten on every change as well as on first render.
@@ -299,7 +302,12 @@ pub fn App() -> Element {
         }
         scramble.regenerate();
     });
-    let _timer = use_timer_controller(on_finish);
+    let timer = use_timer_controller(on_finish);
+
+    // The timer's configuration follows the settings. Reading the signal in
+    // the effect subscribes it, so it runs for the restored settings and for
+    // every change; a solve in progress is not disturbed.
+    use_effect(move || timer.set_config(settings().timer));
 
     let font_faces = font_face_css(
         &INTER_VARIABLE.to_string(),

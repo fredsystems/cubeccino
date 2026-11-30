@@ -609,6 +609,10 @@ after every input. `cargo deny check` passes with `proptest = "1.12.0"`.
   onto `TimerConfig`.
 - Verification: a settings round-trip test in 7.6.
 - Scheduling: Task 7 (7.6).
+- **Done** in 7.6 (orchestrator decision: derives in `cubeccino-timer`).
+  `InspectionMode` serialises as `"off"` / `"wca"`, and `TimerConfig` has
+  struct-level `#[serde(default)]`. The round trip is tested in the timer
+  crate and through `Settings`.
 
 ##### 3.C4 — The timer cannot take a StackMat's own time
 
@@ -1301,6 +1305,16 @@ Verification: manual keyboard check recorded in the PR.
 Scheduling: Task 7, subtask 7.6 (the settings dialog adds the second popover
 and needs the same focus-dismiss behaviour).
 
+**Done (2026-11-29)** in 7.6. Dioxus 0.7.10's `FocusData` has no
+`relatedTarget`, so on `focusout` a shared helper waits a task and asks, via
+`document::eval`, whether the menu wrapper still holds focus. If it does not,
+the menu closes. Manual keyboard checks for the maintainer:
+
+- Tabbing out of either menu closes it; tabbing inside does not.
+- Escape closes the menu and returns focus to its button.
+- Clicking the other menu's button swaps menus.
+- Clicking panel padding keeps the menu open, and clicking outside closes it.
+
 #### 6.C8 — Desktop `localStorage` persistence across restarts
 
 Surface point: final Task 6 review of 6.3. `dioxus-desktop` 0.7.10 creates
@@ -1860,7 +1874,7 @@ recorded in the PR.
   `sidebar.rs` (the panel replaces the placeholder), and `layout/mod.rs`
   (scan and contrast pairs).
 - Manual checks for the maintainer:
-  - Enter the 12 times of the `stats_panel` test fixture (three need a
+  - Enter the 12 times of the `stats_panel` test fixture (two need a
     penalty set in the dialog), then compare the panel with the values
     above.
   - Clicking a statistic highlights its solves, and clicking it again clears
@@ -1878,6 +1892,33 @@ applied to the controller's `TimerConfig`. Time precision is
 `cubeccino_core::Precision`, and all time text goes through
 `cubeccino_core::format_result` and `format_average`. The app does not
 format times itself.
+
+**Done (2026-11-29).**
+
+- `Settings { timer: TimerConfig, precision: Precision }` is persisted under
+  `cubeccino.v1.settings`, restored with the theme's guarantees:
+  - nothing is saved before the read;
+  - an edit made while the read is pending wins;
+  - an untouched default or a restored value is never written back;
+  - unreadable stored settings are kept until the user changes something.
+- The hold threshold is clamped to 0–1000 and rounded to a multiple of
+  50 on load and on input.
+- `TimerController::set_config` applies at rest and otherwise waits for
+  the solve to end. An `app.rs` effect pushes the settings into it.
+- The user's precision replaces the temporary constant everywhere. Every
+  time still goes through `format_result` / `format_average`.
+- The header's Settings menu holds an inspection radio group, a 0–1000 ms
+  range in steps of 50, and a precision radio group. Only one menu is open at
+  a time. Both menus close when focus leaves them (6.C7).
+- Deviations: `serde_json` is a dev-dependency of `cubeccino-timer` for the
+  3.C3 tests. Also touched, for the precision reads only:
+  `timer/display.rs`, `solves/{list,detail,stats_panel,mod}.rs`, `app.rs`
+  and `main.rs`. No `TODO(task-07)` remains in source.
+- Manual checks for the maintainer:
+  - Settings persist across a reload.
+  - With WCA inspection, a tap starts the 15 s countdown.
+  - Raising the hold threshold makes "Ready" come later.
+  - Switching precision changes the display, the list and the statistics.
 
 #### Cleanup entries (Task 7)
 
