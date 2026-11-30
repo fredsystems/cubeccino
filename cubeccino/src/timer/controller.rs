@@ -28,7 +28,7 @@ use dioxus::prelude::{
     use_resource, use_signal,
 };
 
-use super::input::{PressModifiers, RawTimerInput, use_timer_input};
+use super::input::{EdgeOrigin, PressModifiers, RawTimerInput, use_timer_input};
 
 /// Resolves, in the webview, with `performance.now()` floored to whole
 /// milliseconds at the next animation frame.
@@ -157,12 +157,17 @@ enum Attempt {
 /// change: [`TimerController::at_rest`] also needs the timer to be `Idle` or
 /// `Stopped`, so a stale `Down` merely keeps a change waiting, and a stray
 /// release in `Idle` is ignored by the timer and puts it back to `Up`.
+///
+/// It also says whose press is down, which is what lets an abandoned trigger
+/// be told from one that merely shared the adapter: only the adapter whose
+/// press the timer accepted can have it abandoned.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Trigger {
     /// Nothing is pressed.
     Up,
-    /// A press has been forwarded whose release has not.
-    Down,
+    /// A press of this adapter has been accepted and its release has not
+    /// arrived.
+    Down(TimingSource),
 }
 
 /// The timer state machine plus what the app needs to turn its events into
@@ -272,6 +277,20 @@ impl TimerController {
     /// Feeds `input` to the timer and turns the event it causes into a
     /// controller event, if it causes one.
     fn apply_event(&mut self, input: RawTimerInput) -> Option<ControllerEvent> {
+        // A trigger the shim gave up: its release can no longer be seen.
+        // That ends something only if the timer took a press from this
+        // adapter and has not seen it released; otherwise the adapter had
+        // nothing the timer is waiting on (a key dropped below, say), and a
+        // solve that something else started must not be cancelled for it.
+        // Either way the shim no longer owes the dropped press's release.
+        if input.origin == EdgeOrigin::Abandoned {
+            if self.dropped_press == Some(input.source) {
+                self.dropped_press = None;
+            }
+            if self.trigger != Trigger::Down(input.source) {
+                return None;
+            }
+        }
         // A press with a modifier held is the page's or the system's, not a
         // trigger, except that it stops a solve in progress: the shim cannot
         // know the phase, so the decision is made here. Anywhere else it is
@@ -282,12 +301,9 @@ impl TimerController {
         // as any release, and a release is only ignored when nothing is held:
         // with a finger holding the timer at ready, a keyboard release would
         // start the solve. The adapter is remembered, so a release from the
-        // same adapter is the dropped press's own.
-        //
-        // A cancel is not dropped: it is a real one (Escape, or the window
-        // losing focus, after which the shim sends this one cancel and
-        // forwards no more edges) and must reach the timer. It only clears
-        // the mark, since it ends the press that was dropped.
+        // same adapter is the dropped press's own, whenever it comes: an
+        // Escape between the two reaches the timer, being the user's, but does
+        // not end the key's hold, so the release is still owed.
         if input.kind == TimerInput::Press
             && input.modifiers == PressModifiers::Held
             && self.timer.view(input.at).phase != TimerPhase::Running
@@ -300,17 +316,15 @@ impl TimerController {
                 self.dropped_press = None;
                 return None;
             }
-            // A cancel ends the dropped press, and a press the adapter did
-            // forward means the dropped one's release never came: either way
-            // the mark is spent, and the input is the timer's. A stale mark
-            // must not swallow a later press's own release.
-            (TimerInput::Press | TimerInput::Cancel, Some(source)) if source == input.source => {
+            // A press the adapter did forward means the dropped one's release
+            // never came: the mark is spent, and the press is the timer's.
+            (TimerInput::Press, Some(source)) if source == input.source => {
                 self.dropped_press = None;
             }
             _ => {}
         }
         self.trigger = match input.kind {
-            TimerInput::Press => Trigger::Down,
+            TimerInput::Press => Trigger::Down(input.source),
             TimerInput::Release | TimerInput::Cancel => Trigger::Up,
         };
         match self.timer.handle(input.kind, input.at)? {
@@ -693,6 +707,7 @@ mod tests {
                 1_000_000 + i64::try_from(t).expect("test times fit i64"),
             ),
             modifiers: PressModifiers::None,
+            origin: EdgeOrigin::Observed,
         }
     }
 
@@ -701,6 +716,14 @@ mod tests {
         RawTimerInput {
             modifiers: PressModifiers::Held,
             ..press(TimingSource::Keyboard, t)
+        }
+    }
+
+    /// The shim giving up the trigger of `source`: the window lost focus.
+    fn abandon(source: TimingSource, t: u64) -> RawTimerInput {
+        RawTimerInput {
+            origin: EdgeOrigin::Abandoned,
+            ..input(TimerInput::Cancel, source, t)
         }
     }
 
@@ -846,12 +869,10 @@ mod tests {
     }
 
     #[test]
-    fn a_cancel_from_the_adapter_of_the_dropped_press_reaches_the_timer() {
+    fn an_escape_from_the_adapter_of_the_dropped_press_reaches_the_timer() {
         let mut controller = touch_held_to_ready();
         let _ = controller.handle(modified_press(1_500));
-        // The window blurred: the shim sends one cancel for the key it was
-        // holding, clears the finger it was tracking and forwards nothing
-        // more. The cancel is real and ends the hold.
+        // Escape, the user's cancel, reaches the timer and ends the hold.
         assert_eq!(controller.handle(cancel(1_550)), None);
         assert_eq!(controller.view(at(1_600)).phase, TimerPhase::Idle);
         // Nothing is held now, so a later touch release starts nothing.
@@ -872,6 +893,137 @@ mod tests {
             None
         );
         assert_eq!(controller.view(at(1_800)).phase, TimerPhase::Idle);
+    }
+
+    #[test]
+    fn escape_leaves_the_dropped_space_release_owed_so_it_cannot_start_a_later_touch_hold() {
+        let mut controller = controller();
+        assert_eq!(controller.handle(modified_press(1_000)), None);
+        // Escape while Space is still down: the timer gets it (and has
+        // nothing to cancel), but the key's release is still to come.
+        assert_eq!(controller.handle(cancel(1_100)), None);
+        // A finger holds the timer to ready.
+        assert_eq!(controller.handle(press(TimingSource::Touch, 2_000)), None);
+        assert_eq!(controller.view(at(2_400)).phase, TimerPhase::Ready);
+        // The Space release arrives: it is the dropped press's, not the hold's.
+        assert_eq!(
+            controller.handle(release(TimingSource::Keyboard, 2_500)),
+            None
+        );
+        assert_eq!(controller.view(at(2_550)).phase, TimerPhase::Ready);
+        // The finger's release starts the solve, and the source is the touch.
+        assert_eq!(
+            controller.handle(release(TimingSource::Touch, 2_600)),
+            Some(ControllerEvent::AttemptStarted)
+        );
+        let finished = controller
+            .handle(press(TimingSource::Touch, 3_000))
+            .and_then(ControllerEvent::finished)
+            .expect("the stop press finishes the solve");
+        assert_eq!(finished.source, TimingSource::Touch);
+    }
+
+    #[test]
+    fn an_abandoned_modified_space_does_not_cancel_a_solve_a_finger_started() {
+        let mut controller = controller();
+        // Shift+Space at rest: dropped, but the shim still tracks the key.
+        assert_eq!(controller.handle(modified_press(1_000)), None);
+        // A touch hold and release start a solve.
+        let _ = controller.handle(press(TimingSource::Touch, 2_000));
+        assert_eq!(
+            controller.handle(release(TimingSource::Touch, 2_500)),
+            Some(ControllerEvent::AttemptStarted)
+        );
+        assert_eq!(controller.view(at(2_600)).phase, TimerPhase::Running);
+
+        // The window loses focus: the shim abandons the key it was tracking.
+        assert_eq!(
+            controller.handle(abandon(TimingSource::Keyboard, 3_000)),
+            None
+        );
+        assert_eq!(
+            controller.view(at(3_100)).phase,
+            TimerPhase::Running,
+            "the solve is still going"
+        );
+        let finished = controller
+            .handle(press(TimingSource::Touch, 4_000))
+            .and_then(ControllerEvent::finished)
+            .expect("it can still be stopped");
+        assert_eq!(finished.raw_time, raw(1_500));
+    }
+
+    #[test]
+    fn an_abandoned_keyboard_hold_cancels_it() {
+        let mut controller = controller();
+        let _ = controller.handle(press(TimingSource::Keyboard, 1_000));
+        assert_eq!(controller.view(at(1_400)).phase, TimerPhase::Ready);
+        assert_eq!(
+            controller.handle(abandon(TimingSource::Keyboard, 1_500)),
+            None
+        );
+        assert_eq!(controller.view(at(1_600)).phase, TimerPhase::Idle);
+        // A release from elsewhere afterwards starts nothing.
+        assert_eq!(
+            controller.handle(release(TimingSource::Keyboard, 1_700)),
+            None
+        );
+        assert_eq!(controller.view(at(1_800)).phase, TimerPhase::Idle);
+    }
+
+    #[test]
+    fn an_abandoned_touch_hold_cancels_it() {
+        let mut controller = touch_held_to_ready();
+        assert_eq!(controller.handle(abandon(TimingSource::Touch, 1_500)), None);
+        assert_eq!(controller.view(at(1_600)).phase, TimerPhase::Idle);
+        assert_eq!(controller.handle(release(TimingSource::Touch, 1_700)), None);
+        assert_eq!(controller.view(at(1_800)).phase, TimerPhase::Idle);
+    }
+
+    #[test]
+    fn an_abandon_from_the_other_adapter_leaves_a_hold_alone() {
+        let mut controller = touch_held_to_ready();
+        assert_eq!(
+            controller.handle(abandon(TimingSource::Keyboard, 1_500)),
+            None
+        );
+        assert_eq!(controller.view(at(1_600)).phase, TimerPhase::Ready);
+        assert_eq!(
+            controller.handle(release(TimingSource::Touch, 1_700)),
+            Some(ControllerEvent::AttemptStarted)
+        );
+    }
+
+    #[test]
+    fn blur_abandons_both_triggers_and_only_the_one_the_timer_took_cancels() {
+        // A finger holds to ready while the dropped Shift+Space is still down.
+        let mut controller = touch_held_to_ready();
+        let _ = controller.handle(modified_press(1_500));
+        // The shim sends one abandon for each trigger it was tracking.
+        assert_eq!(
+            controller.handle(abandon(TimingSource::Keyboard, 1_600)),
+            None
+        );
+        assert_eq!(
+            controller.view(at(1_650)).phase,
+            TimerPhase::Ready,
+            "the key had nothing the timer was waiting on"
+        );
+        assert_eq!(controller.handle(abandon(TimingSource::Touch, 1_600)), None);
+        assert_eq!(controller.view(at(1_700)).phase, TimerPhase::Idle);
+    }
+
+    #[test]
+    fn an_abandon_ends_the_debt_of_a_dropped_press_the_shim_no_longer_tracks() {
+        let mut controller = touch_held_to_ready();
+        let _ = controller.handle(modified_press(1_500));
+        let _ = controller.handle(abandon(TimingSource::Keyboard, 1_600));
+        // The shim cleared its record of the key, so a release from the
+        // keyboard that does arrive is a real one, not the dropped press's.
+        assert_eq!(
+            controller.handle(release(TimingSource::Keyboard, 1_700)),
+            Some(ControllerEvent::AttemptStarted)
+        );
     }
 
     #[test]

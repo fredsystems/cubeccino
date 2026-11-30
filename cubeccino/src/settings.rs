@@ -1106,6 +1106,7 @@ mod tests {
             at: MonotonicMillis::new(t),
             wall_clock: UtcMillis::from_millis(0),
             modifiers: crate::timer::input::PressModifiers::None,
+            origin: crate::timer::input::EdgeOrigin::Observed,
         };
         dom.in_runtime(|| {
             let _ = timer.handle_input(input(TimerInput::Press, 1_000));
@@ -1126,6 +1127,7 @@ mod tests {
                 at: cubeccino_timer::MonotonicMillis::new(2_000),
                 wall_clock: cubeccino_core::UtcMillis::from_millis(0),
                 modifiers: crate::timer::input::PressModifiers::None,
+                origin: crate::timer::input::EdgeOrigin::Observed,
             });
         });
 
@@ -1260,6 +1262,37 @@ mod tests {
 
         memory.writes.set_mode(WriteMode::Succeed);
         settle(&mut dom);
+        assert_eq!(save_status(&dom, save), SaveStatus::Saved);
+        assert_eq!(stored_settings(&memory), wca_thousandths(300));
+    }
+
+    #[test]
+    fn a_settings_write_with_no_reply_ends_unsaved_and_a_later_change_is_attempted() {
+        let memory = Memory::new();
+        let short = std::time::Duration::from_millis(30);
+        let probe = Probe::default();
+        let mut dom = VirtualDom::new(SettingsHarness)
+            .with_root_context(LocalStore::new(memory.clone()).with_reply_timeout(short))
+            .with_root_context(probe.clone());
+        dom.rebuild_in_place();
+        let (settings, save) = probe.0.get().expect("the harness stores its signals");
+        settle(&mut dom);
+
+        memory.writes.set_mode(WriteMode::Hold);
+        dom.in_runtime(|| change_settings(settings, |s| s.precision = Precision::Thousandths));
+        settle(&mut dom);
+        assert_eq!(save_status(&dom, save), SaveStatus::Saving);
+        std::thread::sleep(short * 4);
+        settle(&mut dom);
+        assert_eq!(
+            save_status(&dom, save),
+            SaveStatus::Unsaved(SaveFailure::Storage)
+        );
+
+        memory.writes.set_mode(WriteMode::Succeed);
+        dom.in_runtime(|| change_settings(settings, |s| s.timer.inspection = InspectionMode::Wca));
+        settle(&mut dom);
+        assert_eq!(memory.writes.attempts(), 2);
         assert_eq!(save_status(&dom, save), SaveStatus::Saved);
         assert_eq!(stored_settings(&memory), wca_thousandths(300));
     }

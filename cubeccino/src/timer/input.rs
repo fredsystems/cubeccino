@@ -46,6 +46,23 @@ impl From<bool> for PressModifiers {
     }
 }
 
+/// Where an edge comes from: the user, or the shim giving up a trigger.
+///
+/// An abandoned trigger is one the shim can no longer watch (the window lost
+/// focus or the page was hidden), reported as a [`TimerInput::Cancel`] that
+/// the controller may disregard: it ends what that trigger started, if the
+/// timer took it, and means nothing otherwise. A [`TimerInput::Cancel`] that
+/// was observed (Escape, a touch the system cancelled) is the user's, and the
+/// timer always gets it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum EdgeOrigin {
+    /// The edge was seen.
+    #[default]
+    Observed,
+    /// The shim gave up the trigger. Only ever with [`TimerInput::Cancel`].
+    Abandoned,
+}
+
 /// One edge reported by the shim, before the timer state machine sees it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RawTimerInput {
@@ -62,6 +79,8 @@ pub struct RawTimerInput {
     /// Whether a modifier key was held with a press. [`PressModifiers::None`]
     /// for every other edge.
     pub modifiers: PressModifiers,
+    /// Whether the edge was seen or the trigger was abandoned.
+    pub origin: EdgeOrigin,
 }
 
 /// Why a message from the shim was rejected.
@@ -86,7 +105,7 @@ pub enum InputMessageError {
 /// The message exactly as the shim sends it.
 #[derive(Deserialize)]
 struct WireMessage {
-    /// `press`, `release` or `cancel`.
+    /// `press`, `release`, `cancel` or `abandon`.
     kind: String,
     /// `keyboard` or `touch`.
     source: String,
@@ -117,10 +136,11 @@ pub fn parse_message(value: serde_json::Value) -> Result<RawTimerInput, InputMes
     }
     let wire: WireMessage = serde_json::from_value(value)
         .map_err(|error| InputMessageError::Malformed(error.to_string()))?;
-    let kind = match wire.kind.as_str() {
-        "press" => TimerInput::Press,
-        "release" => TimerInput::Release,
-        "cancel" => TimerInput::Cancel,
+    let (kind, origin) = match wire.kind.as_str() {
+        "press" => (TimerInput::Press, EdgeOrigin::Observed),
+        "release" => (TimerInput::Release, EdgeOrigin::Observed),
+        "cancel" => (TimerInput::Cancel, EdgeOrigin::Observed),
+        "abandon" => (TimerInput::Cancel, EdgeOrigin::Abandoned),
         _ => return Err(InputMessageError::UnknownKind(wire.kind)),
     };
     let source = match wire.source.as_str() {
@@ -134,6 +154,7 @@ pub fn parse_message(value: serde_json::Value) -> Result<RawTimerInput, InputMes
         at: MonotonicMillis::new(wire.t),
         wall_clock: UtcMillis::from_millis(wire.wall),
         modifiers: wire.modified,
+        origin,
     })
 }
 
@@ -223,6 +244,7 @@ mod tests {
                 at: MonotonicMillis::new(1_250),
                 wall_clock: UtcMillis::from_millis(1_764_374_400_000),
                 modifiers: PressModifiers::None,
+                origin: EdgeOrigin::Observed,
             })
         );
     }
@@ -341,16 +363,47 @@ mod tests {
     }
 
     #[test]
-    fn the_shim_cancels_with_the_source_of_what_was_held_and_only_when_something_was() {
-        assert!(SHIM.contains(
-            "if (spaceDown) {\n    source = \"keyboard\";\n  } else if (activePointers.size > 0) {\n    source = \"touch\";\n  }"
+    fn blur_and_hiding_abandon_each_held_trigger_and_escape_still_cancels() {
+        let flat = SHIM.split_whitespace().collect::<Vec<_>>().join(" ");
+        let abandon = flat
+            .split("function abandonHeld(t, wall) {")
+            .nth(1)
+            .and_then(|rest| rest.split("function onBlur()").next())
+            .map(str::trim_start)
+            .expect("the shim has abandonHeld");
+        // Both triggers are noted before either is cleared, and one message
+        // goes out for each that was held, never a single message for one.
+        assert!(abandon.starts_with(
+            "const keyboardHeld = spaceDown; const touchHeld = activePointers.size > 0; spaceDown = false; activePointers.clear();"
         ));
-        assert!(SHIM.contains("if (source === null) {\n    return;\n  }"));
-        assert!(SHIM.contains("send(\"cancel\", source, t, wall)"));
+        assert!(
+            abandon.contains("if (keyboardHeld) { send(\"abandon\", \"keyboard\", t, wall); }")
+        );
+        assert!(abandon.contains("if (touchHeld) { send(\"abandon\", \"touch\", t, wall); }"));
+        assert!(
+            !abandon.contains("send(\"cancel\""),
+            "a lost edge is not a cancel"
+        );
+        // Blur and a hidden page both go through it.
+        let blur = flat
+            .split("function onBlur() {")
+            .nth(1)
+            .and_then(|rest| rest.split("function onVisibilityChange").next())
+            .unwrap();
+        assert!(blur.contains("abandonHeld(t, wall);"));
+        assert!(
+            flat.contains("if (document.visibilityState === \"hidden\") { abandonHeld(t, wall); }")
+        );
+        // Escape is the user's cancel, and so is the system's pointer cancel.
+        let keydown = keydown_source();
+        assert!(keydown.contains("send(\"cancel\", \"keyboard\", t, wall);"));
+        assert!(!keydown.contains("abandon"));
+        assert!(flat.contains("send(\"cancel\", \"touch\", t, wall);"));
     }
 
     /// The shim's behaviour is checked by a separate harness; here the source
     /// is checked, whitespace-insensitively since prettier reflows it.
+    ///
     /// The shim's `onKeyDown` handler, whitespace-flattened.
     fn keydown_source() -> String {
         let flat = SHIM.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -359,6 +412,25 @@ mod tests {
             .and_then(|rest| rest.split("function onKeyUp(event) {").next())
             .expect("the shim has a keydown handler")
             .to_owned()
+    }
+
+    #[test]
+    fn an_abandon_message_is_a_cancel_that_was_not_seen() {
+        for source in ["keyboard", "touch"] {
+            let parsed = parse_message(message("abandon", source)).unwrap();
+            assert_eq!(parsed.kind, TimerInput::Cancel);
+            assert_eq!(parsed.origin, EdgeOrigin::Abandoned);
+        }
+        // A cancel, a press and a release are seen.
+        for kind in ["press", "release", "cancel"] {
+            let parsed = parse_message(message(kind, "keyboard")).unwrap();
+            assert_eq!(parsed.origin, EdgeOrigin::Observed, "{kind}");
+        }
+        // An abandon names a source like any other message.
+        assert_eq!(
+            parse_message(message("abandon", "stackmat")),
+            Err(InputMessageError::UnknownSource("stackmat".to_owned()))
+        );
     }
 
     #[test]
@@ -399,6 +471,16 @@ mod tests {
         assert!(
             flagged < prevented,
             "the modified branch returns before any preventDefault: {branch}"
+        );
+        // And it ends right there: the flagged send is followed at once by
+        // `return;` and the branch's closing brace. Without the `return` the
+        // press would fall through, cancel the browser's action and be sent
+        // again, unflagged.
+        assert!(
+            branch[flagged..]
+                .starts_with("send(\"press\", \"keyboard\", t, wall, true); return; }"),
+            "the modified branch exits after sending: {}",
+            &branch[flagged..]
         );
         let modified_branch = &branch[..flagged];
         assert!(

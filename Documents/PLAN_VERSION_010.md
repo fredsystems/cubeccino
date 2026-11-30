@@ -2033,8 +2033,10 @@ format times itself.
     10 001 solves: a 2.98 MB log gives a 6.6 MB script, and about 9.8 ms to
     build it in release. A revision key beside the log would compare a short
     token instead;
-  - P8: a write whose eval never settles leaves the status at `Saving` with
-    no notice. A write timeout would cover it.
+  - P8: a write whose eval never settles left the status at `Saving`.
+    Fixed in Task 7 (7.C14) with a 10 s reply timeout. Left here: a
+    timed-out write that lands late followed by a further change makes the
+    tab read-only; the revision key would let it recover.
 
 ##### 7.C5 — Components with props trip `clippy::empty_enums`
 
@@ -2365,6 +2367,40 @@ format times itself.
   ci`.
 - Scheduling: Task 7, before merge.
 - **Done** in a115e1c, d722472 and the following commit.
+
+##### 7.C14 — Third PR review round
+
+- Surface point: CodeRabbit's third review of PR #8 (6 comments, each
+  verified against the code).
+- Dispositions:
+  - 4741297159: a blur after an ignored Shift+Space no longer discards a
+    touch solve. Blur and a hidden page now send `abandon` per held trigger
+    (`cancel` stays for Escape and `pointercancel`). The controller turns an
+    abandon into a cancel only if its adapter owns the accepted, still-down
+    press (`Trigger::Down(TimingSource)`).
+  - 4741297177: the Settings focus-return target is the Settings toggle,
+    not the "Off" radio, which would take Space.
+  - 4741297191 (Major): every `LocalStore` backend call races a Rust-side
+    `futures-timer` delay (`STORAGE_REPLY_TIMEOUT`, 10 s). A missing reply
+    becomes `StorageError::NoReply`, the usual "not saved" notice with Retry,
+    and an unchanged baseline. A later change is attempted, not stuck. The
+    compare-and-write treats "storage already holds the new value" as
+    written, so a retry after a write that landed late succeeds.
+  - 4741297211: the test backend compares before using an injected write
+    failure, as the script does.
+  - 4741297229: Escape reaches the timer but keeps the dropped Space press's
+    owed release, so that release cannot start a later touch hold.
+  - 4741297239: the source test requires the modified branch to return
+    right after its flagged send.
+- Scope of fix: `cubeccino/src/`, `cubeccino/assets/timer_input.js`, the app
+  and workspace manifests and `Cargo.lock` (`futures-timer` 3.0.4, with
+  `wasm-bindgen` on wasm32).
+- Verification: each fix has a test shown to fail without it; `cargo xtask
+  ci`, `cargo deny check`, both `dx build`s.
+- Scheduling: Task 7, before merge.
+- **Done** in the commit that records this entry. Known limit, added to 7.C4
+  (Task 16): if a timed-out write lands late and the user then changes the
+  log, the next write sees a stale baseline and the tab goes read-only.
 
 ##### 7.C12 — A deleted first solve leaves an empty session counted as unsaved
 

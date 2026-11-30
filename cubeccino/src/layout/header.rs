@@ -501,7 +501,9 @@ pub fn Header() -> Element {
 fn SettingsMenu() -> Element {
     let open = use_context::<Signal<OpenMenu>>();
     let toggle_button = use_signal(|| None::<Rc<MountedData>>);
-    use_context_provider(FirstSettingsControl::new);
+    // The toggle takes focus back when the save notice goes: see
+    // [`SettingsFocusTarget`].
+    use_context_provider(|| SettingsFocusTarget(toggle_button));
     menu_chrome(
         MenuKind::Settings,
         "Settings",
@@ -516,26 +518,16 @@ fn SettingsMenu() -> Element {
     )
 }
 
-/// The first control of the Settings panel, which focus moves to when the
-/// save notice goes away while its button held it. Provided by
-/// [`SettingsMenu`]; the first inspection choice registers itself.
+/// Where focus goes when the save notice goes away while its button held it:
+/// the Settings toggle button, provided by [`SettingsMenu`].
+///
+/// It is a stable element that is always there, shows a focus ring, and is a
+/// button, so the timer keeps Space while it is focused. A form control in the
+/// panel would not do: the timer leaves Space to an input, and a Space meant to
+/// start the timer could change a setting instead. The panel's controls stay in
+/// the tab order, one Tab away.
 #[derive(Clone, Copy)]
-struct FirstSettingsControl(Signal<Option<Rc<MountedData>>>);
-
-impl FirstSettingsControl {
-    /// A target with nothing registered yet.
-    fn new() -> Self {
-        Self(Signal::new(None))
-    }
-
-    /// Registers `element` if it is the choice at `index`, the first.
-    fn register(self, index: usize, element: Rc<MountedData>) {
-        if index == 0 {
-            let mut target = self.0;
-            target.set(Some(element));
-        }
-    }
-}
+struct SettingsFocusTarget(Signal<Option<Rc<MountedData>>>);
 
 /// The notice that recent settings changes are not saved, with the button that
 /// tries once more. Draws nothing while the settings are saved or being saved
@@ -547,19 +539,19 @@ impl FirstSettingsControl {
 ///
 /// The button stays mounted while a retry runs, inactive and `aria-disabled`,
 /// so a keyboard user who activated it keeps their place. If the retry takes
-/// while the button holds focus, focus moves to the panel's first control: see
+/// while the button holds focus, focus moves to the Settings toggle: see
 /// [`use_focus_return`]. The component is always mounted, so that it can see
 /// the notice go.
 #[component]
 fn SettingsSaveNotice() -> Element {
     let save = use_settings_save();
-    let first = use_context::<FirstSettingsControl>();
+    let target = use_context::<SettingsFocusTarget>();
     let mut held = use_signal(ButtonFocus::default);
     use_focus_return(
         move || save.status(),
         held,
-        first.0,
-        "first settings control",
+        target.0,
+        "settings toggle",
         focus_place,
     );
     let status = save.status();
@@ -606,14 +598,13 @@ fn ThemeMenu() -> Element {
 #[component]
 fn InspectionPicker() -> Element {
     let settings = use_settings();
-    let first_control = use_context::<FirstSettingsControl>();
     let current = settings().timer.inspection;
 
     rsx! {
         fieldset {
             legend { class: LEGEND_CLASS, "Inspection" }
             div { class: "flex flex-wrap gap-2",
-                for (index , (mode , label)) in INSPECTION_CHOICES.into_iter().enumerate() {
+                for (mode , label) in INSPECTION_CHOICES {
                     label {
                         key: "{label}",
                         class: "relative inline-flex cursor-pointer items-center gap-1 rounded border border-overlay0 bg-base px-2 py-1 text-sm text-text hover:bg-mantle has-checked:border-accent {FOCUS_RING_WITHIN}",
@@ -622,7 +613,6 @@ fn InspectionPicker() -> Element {
                             name: INSPECTION_RADIO_NAME,
                             checked: mode == current,
                             class: "peer sr-only",
-                            onmounted: move |event| first_control.register(index, event.data()),
                             onchange: move |_| {
                                 change_settings(settings, |s| s.timer.inspection = mode);
                             },
@@ -1048,6 +1038,7 @@ mod tests {
             at: cubeccino_timer::MonotonicMillis::new(t),
             wall_clock: cubeccino_core::UtcMillis::from_millis(0),
             modifiers: crate::timer::input::PressModifiers::None,
+            origin: crate::timer::input::EdgeOrigin::Observed,
         }
     }
 
@@ -1291,7 +1282,7 @@ mod tests {
     fn NoticeHarness() -> Element {
         let status = use_context::<SaveStatus>();
         use_context_provider(|| crate::settings::SettingsSaveHandle::with_status(status));
-        use_context_provider(FirstSettingsControl::new);
+        use_context_provider(|| SettingsFocusTarget(Signal::new(None)));
         rsx! { SettingsSaveNotice {} }
     }
 
@@ -1524,16 +1515,30 @@ mod tests {
     }
 
     #[test]
-    fn only_the_first_inspection_choice_is_the_focus_target_of_the_panel() {
+    fn the_settings_focus_target_is_the_toggle_button_and_not_an_input() {
         let production = include_str!("header.rs")
             .split("#[cfg(test)]\nmod tests")
             .next()
             .unwrap();
-        assert!(production.contains("first_control.register(index, event.data())"));
         let flat = production.split_whitespace().collect::<Vec<_>>().join(" ");
+        // The target is the very signal the toggle button registers into.
+        assert!(flat.contains("use_context_provider(|| SettingsFocusTarget(toggle_button));"));
         assert!(flat.contains(
-            "use_focus_return( move || save.status(), held, first.0, \"first settings control\", focus_place, );"
+            "class: \"{TOGGLE_STACKING} rounded border border-overlay0 bg-base px-3 py-1 text-text hover:bg-crust {FOCUS_RING}\", aria_expanded: state.aria_expanded(), aria_controls: kind.panel_id(), onmounted: move |event| toggle_button.set(Some(event.data())),"
         ));
+        assert!(flat.contains(
+            "use_focus_return( move || save.status(), held, target.0, \"settings toggle\", focus_place, );"
+        ));
+        // No form control registers itself as a focus target, and the
+        // radios have not left the tab order.
+        let picker = flat
+            .split("fn InspectionPicker() -> Element {")
+            .nth(1)
+            .and_then(|rest| rest.split("fn HoldThresholdSlider").next())
+            .expect("the inspection picker");
+        assert!(!picker.contains("onmounted"), "{picker}");
+        assert!(!picker.contains("tabindex"), "{picker}");
+        assert!(!flat.contains("FirstSettingsControl"));
         assert!(production.contains("onfocus: move |_| held.set(ButtonFocus::Held)"));
         assert!(!production.contains("onblur"));
     }

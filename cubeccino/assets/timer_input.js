@@ -8,12 +8,17 @@
 // `dioxus.send` reaches Rust and `dioxus.recv` waits for Rust. Any message
 // from Rust removes every listener and ends the script.
 //
-// Each message is `{ kind, source, t, wall }`: `kind` is "press", "release" or
-// "cancel", `source` is "keyboard" or "touch", `t` is `performance.now()`
+// Each message is `{ kind, source, t, wall }`: `kind` is "press", "release",
+// "cancel" or "abandon", `source` is "keyboard" or "touch", `t` is `performance.now()`
 // floored to whole milliseconds (the monotonic clock durations are measured
 // on), and `wall` is `Date.now()` (the wall clock, only for stamping a solve).
 // A Space press made with Shift, Ctrl, Alt or Meta held also carries
 // `modified: true`; the key is absent otherwise.
+//
+// "cancel" is something the user did (Escape, or a touch the system cancelled).
+// "abandon" is the shim giving up a trigger whose release it can no longer see
+// (the window lost focus or the page was hidden): it says only that the trigger
+// is no longer being watched, and the timer decides whether that ends anything.
 
 const FIELD_SELECTOR =
   'input, textarea, select, [contenteditable]:not([contenteditable="false"])';
@@ -185,23 +190,25 @@ function onPointerCancel(event) {
   }
 }
 
-// Gives up a press whose release can no longer be seen: the window lost focus
-// or the page was hidden, and the key or finger may come up elsewhere. One
-// "cancel" tells the timer to drop the hold, so a later unrelated release
-// cannot start a solve. Nothing is sent when nothing is held.
+// Gives up the triggers whose release can no longer be seen: the window lost
+// focus or the page was hidden, and the key or finger may come up elsewhere.
+// One "abandon" goes out for each trigger that was being held, the keyboard's
+// and the touch's, possibly both, so the timer can drop the hold that trigger
+// owned and not an unrelated one. It is not "cancel": a key that was never
+// accepted as a trigger, such as Space with a modifier at rest, must not cancel
+// a solve that something else started. Nothing is sent for a trigger that was
+// not held.
 function abandonHeld(t, wall) {
-  let source = null;
-  if (spaceDown) {
-    source = "keyboard";
-  } else if (activePointers.size > 0) {
-    source = "touch";
-  }
-  if (source === null) {
-    return;
-  }
+  const keyboardHeld = spaceDown;
+  const touchHeld = activePointers.size > 0;
   spaceDown = false;
   activePointers.clear();
-  send("cancel", source, t, wall);
+  if (keyboardHeld) {
+    send("abandon", "keyboard", t, wall);
+  }
+  if (touchHeld) {
+    send("abandon", "touch", t, wall);
+  }
 }
 
 function onBlur() {

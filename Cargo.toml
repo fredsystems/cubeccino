@@ -32,6 +32,10 @@ cubeccino-timer = { path = "cubeccino-timer", version = "0.1.0-alpha.0" }
 # line; the dev shell's `dioxus-cli` is the version `dx` reports.
 dioxus = { version = "0.7.10", features = ["router"] }
 duct = "1.1.2"
+# The reply bound of a storage eval. On wasm32 its `wasm-bindgen` feature (set
+# in the app crate) makes it use the browser timer; elsewhere it uses a helper
+# thread.
+futures-timer = "3.0.4"
 proptest = "1.12.0"
 rand = { version = "0.10.4", default-features = false }
 rand_chacha = "0.10.0"

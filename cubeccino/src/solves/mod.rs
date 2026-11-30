@@ -3066,4 +3066,81 @@ mod tests {
         assert_eq!(status_of(&dom, handle), SaveStatus::Saved);
         assert_eq!(stored_times(&memory), [1_000, 2_000]);
     }
+
+    /// How long the reply timer of these tests waits.
+    const SHORT_REPLY: std::time::Duration = std::time::Duration::from_millis(30);
+
+    /// The list over a backend whose replies are waited for only
+    /// [`SHORT_REPLY`].
+    fn list_over_with_short_replies(memory: &Memory) -> (VirtualDom, SolveLogHandle) {
+        let probe = Probe::default();
+        let mut dom = VirtualDom::new(ListHarness)
+            .with_root_context(LocalStore::new(memory.clone()).with_reply_timeout(SHORT_REPLY))
+            .with_root_context(probe.clone());
+        dom.rebuild_in_place();
+        settle(&mut dom);
+        let handle = probe.0.get().expect("the harness stores its handle");
+        (dom, handle)
+    }
+
+    /// Lets the reply timer fire, and the app notice.
+    fn wait_out_the_reply(dom: &mut VirtualDom) {
+        std::thread::sleep(SHORT_REPLY * 4);
+        settle(dom);
+    }
+
+    #[test]
+    fn a_write_with_no_reply_ends_unsaved_and_a_later_change_is_attempted() {
+        let memory = Memory::new();
+        let (mut dom, handle) = list_over_with_short_replies(&memory);
+        // The write is never answered, as if its script was never dispatched.
+        memory.writes.set_mode(WriteMode::Hold);
+        record(&dom, handle, 1_000);
+        settle(&mut dom);
+        assert_eq!(status_of(&dom, handle), SaveStatus::Saving);
+
+        wait_out_the_reply(&mut dom);
+        assert_eq!(
+            status_of(&dom, handle),
+            SaveStatus::Unsaved(SaveFailure::Storage),
+            "a terminal state, with the notice and Retry"
+        );
+        assert_eq!(memory.stored(), None);
+        assert_eq!(memory.writes.attempts(), 1);
+
+        // Not stuck: the next change is attempted, over the baseline that
+        // never advanced.
+        memory.writes.set_mode(WriteMode::Succeed);
+        record(&dom, handle, 2_000);
+        settle(&mut dom);
+        assert_eq!(memory.writes.attempts(), 2);
+        assert_eq!(status_of(&dom, handle), SaveStatus::Saved);
+        assert_eq!(stored_times(&memory), [1_000, 2_000]);
+    }
+
+    #[test]
+    fn a_retry_after_a_write_that_landed_but_was_never_answered_succeeds() {
+        let memory = Memory::new();
+        let (mut dom, handle) = list_over_with_short_replies(&memory);
+        // The write takes effect and its reply is lost.
+        memory.writes.set_mode(WriteMode::LoseReply);
+        record(&dom, handle, 1_000);
+        settle(&mut dom);
+        wait_out_the_reply(&mut dom);
+        assert_eq!(
+            status_of(&dom, handle),
+            SaveStatus::Unsaved(SaveFailure::Storage)
+        );
+        assert_eq!(stored_times(&memory), [1_000], "the write did land");
+
+        // The baseline is still the empty store, which no longer holds. The
+        // retry is the same value, which the store holds already: not a
+        // conflict with itself.
+        memory.writes.set_mode(WriteMode::Succeed);
+        dom.in_runtime(|| handle.retry_save());
+        settle(&mut dom);
+        assert_eq!(status_of(&dom, handle), SaveStatus::Saved);
+        assert_eq!(phase_of(&dom, handle), SolveLogPhase::Ready);
+        assert_eq!(memory.writes.applied().len(), 1, "nothing is written twice");
+    }
 }

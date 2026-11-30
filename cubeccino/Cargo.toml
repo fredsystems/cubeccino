@@ -21,6 +21,7 @@ cubeccino-scramble = { workspace = true }
 cubeccino-stats = { workspace = true }
 cubeccino-timer = { workspace = true }
 dioxus.workspace = true
+futures-timer.workspace = true
 rand = { workspace = true, features = ["thread_rng"] }
 serde.workspace = true
 serde_json.workspace = true
@@ -36,6 +37,8 @@ rand_chacha.workspace = true
 # workspace manifest governs the version Dioxus resolves; see the comment
 # there. Nothing in the app calls either directly, hence the machete ignore.
 [target.'cfg(target_arch = "wasm32")'.dependencies]
+# The same dependency again, to turn on the browser timer where there is one.
+futures-timer = { workspace = true, features = ["wasm-bindgen"] }
 getrandom = { version = "0.4.3", features = ["wasm_js"] }
 wasm-bindgen.workspace = true
 

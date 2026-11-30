@@ -12,9 +12,15 @@
 //! [`StorageBackend`] so the store's behaviour is tested against an in-memory
 //! backend.
 
+use std::future::Future;
+use std::pin::{Pin, pin};
+use std::task::Poll;
+use std::time::Duration;
+
 use dioxus::document;
 use dioxus::logger::tracing::warn;
 use dioxus::prelude::{ReadableExt, Signal, WritableExt, spawn};
+use futures_timer::Delay;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
@@ -25,6 +31,16 @@ use crate::eval_reply::{Reply, guarded, ok_reply};
 /// The version segment lets a later, incompatible value layout live under a
 /// new prefix instead of misreading old values.
 const KEY_PREFIX: &str = "cubeccino.v1.";
+
+/// How long a storage script's reply is waited for.
+///
+/// A webview that fails to dispatch a script (Dioxus Desktop logs the failure
+/// and keeps waiting) would otherwise leave a save in flight for ever, and
+/// every later change would queue behind it. Storage is local, so a reply takes
+/// milliseconds; ten seconds is far past any slow one and short enough that
+/// the user is told, and can retry, while it still matters. The timer is
+/// Rust's own, not an eval's, so it fires even when no eval was dispatched.
+const STORAGE_REPLY_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The `localStorage` key under which the value called `name` is stored.
 pub fn storage_key(name: &str) -> String {
@@ -51,6 +67,11 @@ pub enum StorageError {
         /// The exception's name.
         kind: String,
     },
+    /// No reply arrived within [`STORAGE_REPLY_TIMEOUT`]. The script may never
+    /// have been dispatched, or may have run and its reply been lost: the
+    /// operation may or may not have taken effect.
+    #[error("local storage gave no reply in time")]
+    NoReply,
 }
 
 /// What a conditional write found.
@@ -144,16 +165,22 @@ const CHANGED_REPLY: &str = "changed";
 const WRITTEN_REPLY: &str = "written";
 
 /// Builds the script that stores `value` under `key` only if `key` holds
-/// `expected` now.
+/// `expected` now, or already holds `value`.
 ///
 /// The read, the comparison and the write are one synchronous script, so
 /// nothing in this tab can fall between them. Another tab can: `localStorage`
 /// is not atomic across tabs, and the check narrows the window for losing
 /// that race to the time a write takes to reach the other tab's process (see
 /// [`StorageBackend::compare_and_set`]). No stored value is `null` in
-/// JavaScript, which is what `expected: None` is compared with. Its ok reply
-/// carries [`CHANGED_REPLY`] or [`WRITTEN_REPLY`] and nothing else; an
-/// exception from `setItem` comes back as a refusal, as for [`set_script`].
+/// JavaScript, which is what `expected: None` is compared with.
+///
+/// A key that already holds `value` is a write that has landed: the reply of an
+/// earlier attempt may have been lost, or timed out after the write took
+/// effect. Answering [`WRITTEN_REPLY`] there makes the call idempotent, so a
+/// retry of the same value succeeds instead of reporting a conflict with
+/// itself. Its ok reply carries [`CHANGED_REPLY`] or [`WRITTEN_REPLY`] and
+/// nothing else; an exception from `setItem` comes back as a refusal, as for
+/// [`set_script`].
 fn compare_and_set_script(key: &str, expected: Option<&str>, value: &str) -> String {
     let key = js_string(key);
     let expected = expected.map_or_else(|| "null".to_owned(), js_string);
@@ -161,7 +188,11 @@ fn compare_and_set_script(key: &str, expected: Option<&str>, value: &str) -> Str
     let changed = ok_reply(&js_string(CHANGED_REPLY));
     let written = ok_reply(&js_string(WRITTEN_REPLY));
     guarded(&format!(
-        "if (localStorage.getItem({key}) !== {expected}) {{\n  \
+        "const current = localStorage.getItem({key});\n\
+         if (current === {value}) {{\n  \
+           {written}\n\
+         }}\n\
+         if (current !== {expected}) {{\n  \
            {changed}\n\
          }}\n\
          localStorage.setItem({key}, {value});\n\
@@ -588,17 +619,63 @@ fn encode<T: Serialize>(key: &str, value: &T) -> Result<String, SaveError> {
     })
 }
 
+/// Waits for `reply`, but no longer than `limit`, whichever comes first.
+///
+/// The timer is [`futures_timer::Delay`], which runs on Rust's side, so it
+/// fires whether or not the script behind `reply` was ever dispatched. If it
+/// fires first the answer is [`StorageError::NoReply`] and `reply` is dropped.
+async fn within<T>(
+    limit: Duration,
+    reply: impl Future<Output = Result<T, StorageError>>,
+) -> Result<T, StorageError> {
+    let mut reply = pin!(reply);
+    let mut delay = Delay::new(limit);
+    std::future::poll_fn(move |context| {
+        if let Poll::Ready(result) = reply.as_mut().poll(context) {
+            return Poll::Ready(result);
+        }
+        match Pin::new(&mut delay).poll(context) {
+            Poll::Ready(()) => Poll::Ready(Err(StorageError::NoReply)),
+            Poll::Pending => Poll::Pending,
+        }
+    })
+    .await
+}
+
 /// Persists serde values under namespaced keys in a [`StorageBackend`].
-#[derive(Debug, Clone, Copy, Default)]
+///
+/// Every call to the backend is bounded by a reply timeout, so a backend that
+/// never answers ends the call in [`StorageError::NoReply`] and not never.
+#[derive(Debug, Clone, Copy)]
 pub struct LocalStore<B: StorageBackend = EvalStorage> {
     /// Where the JSON text is actually kept.
     backend: B,
+    /// How long a reply is waited for.
+    reply_timeout: Duration,
+}
+
+impl<B: StorageBackend + Default> Default for LocalStore<B> {
+    fn default() -> Self {
+        Self::new(B::default())
+    }
 }
 
 impl<B: StorageBackend> LocalStore<B> {
     /// Creates a store over `backend`.
     pub const fn new(backend: B) -> Self {
-        Self { backend }
+        Self {
+            backend,
+            reply_timeout: STORAGE_REPLY_TIMEOUT,
+        }
+    }
+
+    /// The same store waiting `reply_timeout` for a reply, so a test need not
+    /// wait out [`STORAGE_REPLY_TIMEOUT`].
+    #[cfg(test)]
+    #[must_use]
+    pub const fn with_reply_timeout(mut self, reply_timeout: Duration) -> Self {
+        self.reply_timeout = reply_timeout;
+        self
     }
 
     /// Loads the value saved under `name`.
@@ -645,7 +722,7 @@ impl<B: StorageBackend> LocalStore<B> {
     )]
     pub async fn load_with_text<T: DeserializeOwned>(&self, name: &str) -> LoadedText<T> {
         let key = storage_key(name);
-        match self.backend.get(&key).await {
+        match within(self.reply_timeout, self.backend.get(&key)).await {
             Ok(Some(raw)) => LoadedText {
                 outcome: decode(&key, &raw).map_or(LoadOutcome::Unreadable, LoadOutcome::Loaded),
                 text: Some(raw),
@@ -679,7 +756,7 @@ impl<B: StorageBackend> LocalStore<B> {
     pub async fn save<T: Serialize>(&self, name: &str, value: &T) -> Result<(), SaveError> {
         let key = storage_key(name);
         let json = encode(&key, value)?;
-        Ok(self.backend.set(&key, json).await?)
+        Ok(within(self.reply_timeout, self.backend.set(&key, json)).await?)
     }
 
     /// Saves `value` under `name` only if the text stored there is still
@@ -702,10 +779,11 @@ impl<B: StorageBackend> LocalStore<B> {
     ) -> Result<ConditionalSave, SaveError> {
         let key = storage_key(name);
         let json = encode(&key, value)?;
-        let outcome = self
-            .backend
-            .compare_and_set(&key, expected, json.clone())
-            .await?;
+        let outcome = within(
+            self.reply_timeout,
+            self.backend.compare_and_set(&key, expected, json.clone()),
+        )
+        .await?;
         Ok(match outcome {
             CompareAndSet::Written => ConditionalSave::Written(json),
             CompareAndSet::Changed => ConditionalSave::Changed,
@@ -737,6 +815,9 @@ pub mod testing {
         Hold,
         /// The next write to complete fails, and writes are held after it.
         FailThenHold,
+        /// It takes effect, but its reply never arrives: the write lands and
+        /// the caller waits.
+        LoseReply,
     }
 
     /// The refusal of a full store.
@@ -875,36 +956,78 @@ pub mod testing {
                 Condition::Always => None,
                 Condition::StoredIs(text) => Some(text.clone()),
             };
-            let mut value = Some(value);
+            // Set once a write has landed with its reply lost: such a future is
+            // never ready, however often it is polled again.
+            let mut landed = false;
             std::future::poll_fn(move |context| {
+                if landed {
+                    return Poll::Pending;
+                }
                 let mode = state.lock().unwrap().mode;
-                match mode {
-                    WriteMode::Hold => {
-                        state.lock().unwrap().waker = Some(context.waker().clone());
+                if mode == WriteMode::Hold {
+                    state.lock().unwrap().waker = Some(context.waker().clone());
+                    return Poll::Pending;
+                }
+                match attempt(&state, &entries, &key, expected.as_ref(), &value, mode) {
+                    Attempt::Replied(result) => Poll::Ready(result),
+                    Attempt::Landed => {
+                        landed = true;
                         Poll::Pending
-                    }
-                    WriteMode::Fail => Poll::Ready(Err(refused())),
-                    WriteMode::FailThenHold => {
-                        state.lock().unwrap().mode = WriteMode::Hold;
-                        Poll::Ready(Err(refused()))
-                    }
-                    WriteMode::Succeed if take_failure(&state) => Poll::Ready(Err(refused())),
-                    WriteMode::Succeed => {
-                        let mut entries = entries.lock().unwrap();
-                        let unchanged = expected
-                            .as_ref()
-                            .is_none_or(|expected| entries.get(&key) == expected.as_ref());
-                        Poll::Ready(Ok(if unchanged {
-                            let value = value.take().unwrap();
-                            state.lock().unwrap().applied.push(value.clone());
-                            entries.insert(key.clone(), value);
-                            CompareAndSet::Written
-                        } else {
-                            CompareAndSet::Changed
-                        }))
                     }
                 }
             })
+        }
+    }
+
+    /// What one attempt at a write came to.
+    enum Attempt {
+        /// The caller gets this reply.
+        Replied(Result<CompareAndSet, StorageError>),
+        /// The write took effect and the reply is lost.
+        Landed,
+    }
+
+    /// Makes the write of `value` under `key` happen, or not, in `mode`.
+    ///
+    /// As the script does: the comparison comes first, so a write that would
+    /// not be attempted is never refused, and a key that already holds the
+    /// value answers `written` with no write.
+    fn attempt(
+        state: &Mutex<State>,
+        entries: &Entries,
+        key: &str,
+        expected: Option<&Option<String>>,
+        value: &str,
+        mode: WriteMode,
+    ) -> Attempt {
+        let stored = entries.lock().unwrap().get(key).cloned();
+        if stored.as_deref() == Some(value) {
+            return Attempt::Replied(Ok(CompareAndSet::Written));
+        }
+        if expected.is_some_and(|expected| stored != *expected) {
+            return Attempt::Replied(Ok(CompareAndSet::Changed));
+        }
+        let refused_now = match mode {
+            WriteMode::Fail => true,
+            WriteMode::FailThenHold => {
+                state.lock().unwrap().mode = WriteMode::Hold;
+                true
+            }
+            WriteMode::Succeed | WriteMode::LoseReply => take_failure(state),
+            WriteMode::Hold => unreachable!("held writes never reach an attempt"),
+        };
+        if refused_now {
+            return Attempt::Replied(Err(refused()));
+        }
+        state.lock().unwrap().applied.push(value.to_owned());
+        entries
+            .lock()
+            .unwrap()
+            .insert(key.to_owned(), value.to_owned());
+        if mode == WriteMode::LoseReply {
+            Attempt::Landed
+        } else {
+            Attempt::Replied(Ok(CompareAndSet::Written))
         }
     }
 }
@@ -916,6 +1039,7 @@ mod tests {
     use std::task::{Context, Poll, Waker};
 
     use std::collections::HashMap;
+    use std::sync::Arc;
 
     use super::testing::{Entries, WriteMode, Writes};
     use super::*;
@@ -1293,7 +1417,11 @@ mod tests {
         assert_eq!(
             script,
             guarded(
-                "if (localStorage.getItem(\"cubeccino.v1.solves\") !== \"[1]\") {\n  \
+                "const current = localStorage.getItem(\"cubeccino.v1.solves\");\n\
+                 if (current === \"[1,2]\") {\n  \
+                   return { \"status\": \"ok\", \"value\": \"written\" };\n\
+                 }\n\
+                 if (current !== \"[1]\") {\n  \
                    return { \"status\": \"ok\", \"value\": \"changed\" };\n\
                  }\n\
                  localStorage.setItem(\"cubeccino.v1.solves\", \"[1,2]\");\n\
@@ -1305,24 +1433,40 @@ mod tests {
         assert!(!script.contains("then"));
         assert_eq!(script.matches("localStorage.getItem").count(), 1);
         assert_eq!(script.matches("localStorage.setItem").count(), 1);
-        // The only values it can return: two ok replies and the refusal.
+        // The only values it can return: the ok replies and the refusal.
         let returns: Vec<&str> = script
             .lines()
             .filter(|line| line.contains("return"))
             .collect();
-        assert_eq!(returns.len(), 3);
-        assert!(returns[0].contains("\"value\": \"changed\""));
-        assert!(returns[1].contains("\"value\": \"written\""));
-        assert!(returns[2].contains("\"status\": \"refused\""));
+        assert_eq!(returns.len(), 4);
+        assert!(returns[0].contains("\"value\": \"written\""));
+        assert!(returns[1].contains("\"value\": \"changed\""));
+        assert!(returns[2].contains("\"value\": \"written\""));
+        assert!(returns[3].contains("\"status\": \"refused\""));
+    }
+
+    #[test]
+    fn the_conditional_script_answers_written_for_a_key_that_already_holds_the_value() {
+        // A write whose reply was lost may have landed: the same value sent
+        // again is answered `written`, before the comparison with what was
+        // expected can call it a conflict.
+        let script = compare_and_set_script("k", Some("old"), "new");
+        let holds = script
+            .find("if (current === \"new\") {")
+            .expect("the script checks for the new value");
+        let compares = script
+            .find("if (current !== \"old\") {")
+            .expect("the script compares with the expected text");
+        assert!(holds < compares, "{script}");
+        let answer = &script[holds..compares];
+        assert!(answer.contains("\"value\": \"written\""), "{answer}");
+        assert!(!answer.contains("setItem"), "no second write: {answer}");
     }
 
     #[test]
     fn the_conditional_script_expects_null_for_no_stored_value() {
         let script = compare_and_set_script("k", None, "v");
-        assert!(
-            script.starts_with("try {\nif (localStorage.getItem(\"k\") !== null) {"),
-            "{script}"
-        );
+        assert!(script.contains("if (current !== null) {"), "{script}");
     }
 
     #[test]
@@ -1515,6 +1659,172 @@ mod tests {
             status_when_nothing_to_save(SaveStatus::Retrying(SaveFailure::Storage)),
             SaveStatus::Retrying(SaveFailure::Storage),
             "a write in flight settles its own status"
+        );
+    }
+
+    #[test]
+    fn a_conditional_save_of_the_text_already_stored_is_written_and_writes_nothing_more() {
+        let store = LocalStore::new(MemoryStorage::new(Failure::Never));
+        let first = ready(store.compare_and_save("theme", None, &sample_theme()));
+        let Ok(ConditionalSave::Written(text)) = first else {
+            panic!("the first save takes: {first:?}");
+        };
+        assert_eq!(store.backend.writes.applied().len(), 1);
+
+        // Sent again as a retry, with the baseline of before the first: the
+        // write has landed, so it is not a conflict.
+        let again = ready(store.compare_and_save("theme", None, &sample_theme()));
+        assert_eq!(again, Ok(ConditionalSave::Written(text)));
+        assert_eq!(
+            store.backend.writes.applied().len(),
+            1,
+            "nothing is written twice"
+        );
+        // A different value over that stale baseline is still a conflict.
+        let other = ready(store.compare_and_save("theme", None, &ThemeSettings::default()));
+        assert_eq!(other, Ok(ConditionalSave::Changed));
+    }
+
+    #[test]
+    fn an_injected_failure_is_kept_for_a_write_that_would_be_attempted() {
+        let stored = r#"{"flavor":"frappe","accent":"red"}"#;
+        let store = LocalStore::new(MemoryStorage::with_entry(THEME_KEY, stored));
+        store.backend.writes.fail_next(1);
+
+        // A stale expectation is a conflict, found before any write is tried,
+        // so the failure waits.
+        let stale = ready(store.compare_and_save("theme", Some("stale"), &sample_theme()));
+        assert_eq!(stale, Ok(ConditionalSave::Changed));
+        // A matching one is attempted, and gets the refusal; storage is as it
+        // was.
+        let matching = ready(store.compare_and_save("theme", Some(stored), &sample_theme()));
+        assert!(
+            matches!(
+                matching,
+                Err(SaveError::Storage(StorageError::Refused { .. }))
+            ),
+            "{matching:?}"
+        );
+        assert_eq!(store.backend.stored(THEME_KEY).as_deref(), Some(stored));
+        // The failure is used up: the next matching write takes.
+        let next = ready(store.compare_and_save("theme", Some(stored), &sample_theme()));
+        assert!(matches!(next, Ok(ConditionalSave::Written(_))), "{next:?}");
+    }
+
+    #[test]
+    fn an_injected_failure_is_used_by_the_matching_write_whichever_order_they_come_in() {
+        let stored = r#"{"flavor":"frappe","accent":"red"}"#;
+        let store = LocalStore::new(MemoryStorage::with_entry(THEME_KEY, stored));
+        store.backend.writes.fail_next(1);
+        // Matching first: refused, and the failure is spent.
+        let matching = ready(store.compare_and_save("theme", Some(stored), &sample_theme()));
+        assert!(
+            matches!(matching, Err(SaveError::Storage(_))),
+            "{matching:?}"
+        );
+        // Stale afterwards is a conflict as ever.
+        let stale = ready(store.compare_and_save("theme", Some("stale"), &sample_theme()));
+        assert_eq!(stale, Ok(ConditionalSave::Changed));
+        // And nothing is left to refuse.
+        let next = ready(store.compare_and_save("theme", Some(stored), &sample_theme()));
+        assert!(matches!(next, Ok(ConditionalSave::Written(_))), "{next:?}");
+    }
+
+    // ---- bounded replies ----
+
+    /// A backend whose scripts are never answered, as with a webview that
+    /// failed to dispatch them.
+    struct NeverReplies;
+
+    impl StorageBackend for NeverReplies {
+        fn get(&self, _key: &str) -> impl Future<Output = Result<Option<String>, StorageError>> {
+            std::future::pending()
+        }
+
+        fn set(
+            &self,
+            _key: &str,
+            _value: String,
+        ) -> impl Future<Output = Result<(), StorageError>> {
+            std::future::pending()
+        }
+
+        fn compare_and_set(
+            &self,
+            _key: &str,
+            _expected: Option<&str>,
+            _value: String,
+        ) -> impl Future<Output = Result<CompareAndSet, StorageError>> {
+            std::future::pending()
+        }
+    }
+
+    /// Runs `future` to completion on this thread, parking between polls: the
+    /// reply timer's thread wakes it.
+    fn block_on<F: Future>(future: F) -> F::Output {
+        struct Unpark(std::thread::Thread);
+        impl std::task::Wake for Unpark {
+            fn wake(self: Arc<Self>) {
+                self.0.unpark();
+            }
+        }
+        let waker = Waker::from(Arc::new(Unpark(std::thread::current())));
+        let mut context = Context::from_waker(&waker);
+        let mut future = pin!(future);
+        loop {
+            if let Poll::Ready(output) = future.as_mut().poll(&mut context) {
+                return output;
+            }
+            std::thread::park();
+        }
+    }
+
+    const SHORT: Duration = Duration::from_millis(30);
+
+    #[test]
+    fn a_reply_that_never_arrives_ends_every_call_in_no_reply() {
+        let store = LocalStore::new(NeverReplies).with_reply_timeout(SHORT);
+        let started = std::time::Instant::now();
+        assert_eq!(
+            block_on(store.save("theme", &sample_theme())),
+            Err(SaveError::Storage(StorageError::NoReply))
+        );
+        assert_eq!(
+            block_on(store.compare_and_save("theme", None, &sample_theme())),
+            Err(SaveError::Storage(StorageError::NoReply))
+        );
+        let loaded = block_on(store.load_with_text::<ThemeSettings>("theme"));
+        assert_eq!(loaded.outcome, LoadOutcome::Unreadable);
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "three calls of {SHORT:?} each, not ten seconds"
+        );
+    }
+
+    #[test]
+    fn a_held_write_times_out_and_a_prompt_reply_is_not_cut_short() {
+        let store = LocalStore::new(MemoryStorage::new(Failure::Never)).with_reply_timeout(SHORT);
+        store.backend.writes.set_mode(WriteMode::Hold);
+        assert_eq!(
+            block_on(store.save("theme", &sample_theme())),
+            Err(SaveError::Storage(StorageError::NoReply))
+        );
+        assert_eq!(store.backend.stored(THEME_KEY), None);
+
+        store.backend.writes.set_mode(WriteMode::Succeed);
+        assert_eq!(block_on(store.save("theme", &sample_theme())), Ok(()));
+        assert!(store.backend.stored(THEME_KEY).is_some());
+    }
+
+    #[test]
+    fn the_reply_timeout_is_ten_seconds_by_default_and_a_no_reply_reads_as_a_storage_failure() {
+        assert_eq!(STORAGE_REPLY_TIMEOUT, Duration::from_secs(10));
+        let store = LocalStore::new(MemoryStorage::new(Failure::Never));
+        assert_eq!(store.reply_timeout, STORAGE_REPLY_TIMEOUT);
+        assert_eq!(
+            SaveFailure::from(&SaveError::Storage(StorageError::NoReply)),
+            SaveFailure::Storage,
+            "the same notice and Retry as any refused write"
         );
     }
 }
