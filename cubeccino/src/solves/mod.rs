@@ -3326,4 +3326,53 @@ mod tests {
             unconfirmed.text.as_deref()
         );
     }
+
+    /// A write lands, then its answer is an error: the next, different
+    /// snapshot must not read the landed write as another tab's.
+    fn a_landed_write_answered_with_an_error_is_not_a_conflict(mode: WriteMode) {
+        let memory = Memory::new();
+        let (mut dom, handle) = list_over(&memory);
+        memory.writes.set_mode(mode);
+        record(&dom, handle, 1_000);
+        settle(&mut dom);
+        assert_eq!(
+            status_of(&dom, handle),
+            SaveStatus::Unsaved(SaveFailure::Storage)
+        );
+        assert_eq!(stored_times(&memory), [1_000], "the write did land");
+
+        memory.writes.set_mode(WriteMode::Succeed);
+        record(&dom, handle, 2_000);
+        settle(&mut dom);
+        assert_eq!(status_of(&dom, handle), SaveStatus::Saved);
+        assert_eq!(phase_of(&dom, handle), SolveLogPhase::Ready);
+        assert_eq!(stored_times(&memory), [1_000, 2_000]);
+    }
+
+    #[test]
+    fn a_script_error_after_a_landed_write_is_not_a_conflict_with_the_next_save() {
+        a_landed_write_answered_with_an_error_is_not_a_conflict(WriteMode::LandThenScriptError);
+    }
+
+    #[test]
+    fn an_unreadable_reply_after_a_landed_write_is_not_a_conflict_with_the_next_save() {
+        a_landed_write_answered_with_an_error_is_not_a_conflict(WriteMode::LandThenReplyError);
+    }
+
+    #[test]
+    fn another_tabs_text_is_still_a_conflict_after_a_script_error() {
+        let memory = Memory::new();
+        let (mut dom, handle) = list_over(&memory);
+        memory.writes.set_mode(WriteMode::LandThenScriptError);
+        record(&dom, handle, 1_000);
+        settle(&mut dom);
+        memory.seed(SOLVES_KEY, &log_text(&recorded_log(&[7_000])));
+        memory.writes.set_mode(WriteMode::Succeed);
+        record(&dom, handle, 2_000);
+        settle(&mut dom);
+        assert_eq!(
+            phase_of(&dom, handle),
+            SolveLogPhase::ReadOnly(ReadOnlyReason::ChangedElsewhere)
+        );
+    }
 }

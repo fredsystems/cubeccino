@@ -1500,4 +1500,40 @@ mod tests {
             SettingsRestore::Restoring
         );
     }
+
+    /// A write lands, then its answer is an error; the user reverts. Storage
+    /// must be written back, not left holding the landed value under a `Saved`.
+    fn a_landed_write_answered_with_an_error_is_written_back_on_revert(mode: WriteMode) {
+        let memory = Memory::new();
+        let (mut dom, settings, save) = start_with_save(&memory);
+        settle(&mut dom);
+        memory.writes.set_mode(mode);
+        dom.in_runtime(|| change_settings(settings, |s| s.precision = Precision::Thousandths));
+        settle(&mut dom);
+        assert_eq!(
+            save_status(&dom, save),
+            SaveStatus::Unsaved(SaveFailure::Storage)
+        );
+        assert_eq!(stored_precision(&memory), Some(Precision::Thousandths));
+
+        memory.writes.set_mode(WriteMode::Succeed);
+        dom.in_runtime(|| change_settings(settings, |s| s.precision = Precision::Hundredths));
+        settle(&mut dom);
+        assert_eq!(stored_precision(&memory), Some(Precision::Hundredths));
+        assert_eq!(save_status(&dom, save), SaveStatus::Saved);
+    }
+
+    #[test]
+    fn a_script_error_after_a_landed_write_is_written_back_when_the_user_reverts() {
+        a_landed_write_answered_with_an_error_is_written_back_on_revert(
+            WriteMode::LandThenScriptError,
+        );
+    }
+
+    #[test]
+    fn an_unreadable_reply_after_a_landed_write_is_written_back_when_the_user_reverts() {
+        a_landed_write_answered_with_an_error_is_written_back_on_revert(
+            WriteMode::LandThenReplyError,
+        );
+    }
 }

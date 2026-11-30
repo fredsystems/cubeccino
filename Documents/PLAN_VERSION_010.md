@@ -2453,6 +2453,17 @@ format times itself.
 - Scheduling: Task 7, before merge.
 - **Done** in the commit that records this entry. 7.C4 keeps the remaining
   two-timeouts-in-a-row case.
+- Review of the fix (V1–V4):
+  - V1: every evaluator error that can follow a write that ran (`Script`,
+    `Reply`) is now an unknown outcome, like `NoReply`. Only a refusal
+    counts as "nothing was written".
+  - V3: the error mapper is renamed so a closure parameter no longer
+    shadows it.
+  - V4: a test's `bool` loop is now two named tests.
+  - V2 (remember every unanswered attempt, not just the last) stays on
+    7.C4. Each remembered text is the whole log, so the script would grow
+    with every attempt; the revision key covers the case without that
+    cost.
 
 ##### 7.C15 — The controller copies the timer's rule for ignored presses
 

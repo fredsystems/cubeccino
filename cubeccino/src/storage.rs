@@ -374,13 +374,16 @@ pub enum SaveError {
         /// The encoder's error message.
         message: String,
     },
-    /// The backend refused the write, or could not be reached. Nothing was
-    /// written.
+    /// The store refused the write ([`StorageError::Refused`]): the script
+    /// caught an exception, and its only call that can write is the one that
+    /// threw, so nothing was written. This is the only error that proves it.
     #[error(transparent)]
-    Storage(#[from] StorageError),
-    /// No reply came in time, so whether the write took effect is unknown: it
-    /// may have landed. Holds the text that was sent.
-    #[error("local storage gave no reply in time to a write of {attempted:?}")]
+    Storage(StorageError),
+    /// Whether the write took effect is unknown: no reply came in time, or the
+    /// evaluator failed, or the reply could not be read, any of which can
+    /// happen after the script ran and wrote. The write may have landed. Holds
+    /// the text that was sent.
+    #[error("the outcome of a write of {attempted:?} to local storage is unknown")]
     NoReply {
         /// The text the write tried to store.
         attempted: String,
@@ -679,13 +682,28 @@ pub fn save_in_background<B, T>(
     }
 }
 
-/// The save error for a storage error of a write of `sent`: a missing reply
-/// leaves the outcome unknown, and says what was sent; any other error is a
-/// refusal or an unreachable store, and nothing was written.
-fn unconfirmed(error: StorageError, sent: String) -> SaveError {
+/// The save error for a storage error of a write of `sent`.
+///
+/// Only a refusal proves that nothing was written: the script catches the
+/// exception, and the one call in it that writes is the call that threw. Every
+/// other error can follow a write that ran, so each leaves the outcome unknown
+/// and says what was sent:
+///
+/// - `NoReply`: the reply never came.
+/// - `Script`: the evaluator failed to run the script or to bring its reply
+///   back, including a lost connection (`EvalError::Communication`) or a reply
+///   that could not be decoded (`EvalError::Serialization`), both after the
+///   script ran. The message does not say which, so even a failure to start
+///   the script, which wrote nothing, is treated as unknown: the cost is one
+///   write-back, never a lost write.
+/// - `Reply`: the script ran and answered something that is not one of its two
+///   replies.
+fn save_error_for(error: StorageError, sent: String) -> SaveError {
     match error {
-        StorageError::NoReply => SaveError::NoReply { attempted: sent },
-        other => SaveError::Storage(other),
+        StorageError::Refused { .. } => SaveError::Storage(error),
+        StorageError::NoReply | StorageError::Script(_) | StorageError::Reply(_) => {
+            SaveError::NoReply { attempted: sent }
+        }
     }
 }
 
@@ -860,13 +878,14 @@ impl<B: StorageBackend> LocalStore<B> {
     /// # Errors
     ///
     /// [`SaveError::Encode`] if the value cannot be encoded, and
-    /// [`SaveError::Storage`] if the backend refused the write or could not be
-    /// reached. Both guarantee that nothing was written: storage is as it was.
+    /// [`SaveError::Storage`] if the store refused the write. Both guarantee
+    /// that nothing was written: storage is as it was.
     ///
-    /// [`SaveError::NoReply`] guarantees nothing. No reply came in time, so the
-    /// write may have landed; the error carries the text that was sent, so the
-    /// caller can treat storage as holding either the old text or that one
-    /// until a write is confirmed.
+    /// [`SaveError::NoReply`] guarantees nothing. No reply came in time, or the
+    /// evaluator failed, or the reply could not be read, so the write may have
+    /// landed; the error carries the text that was sent, so the caller can
+    /// treat storage as holding either the old text or that one until a write
+    /// is confirmed.
     #[expect(
         clippy::future_not_send,
         reason = "Dioxus runs futures on a single-threaded executor and `document::eval`'s \
@@ -882,7 +901,7 @@ impl<B: StorageBackend> LocalStore<B> {
             self.backend.set(&key, json),
         )
         .await
-        .map_err(|error| unconfirmed(error, sent))
+        .map_err(|error| save_error_for(error, sent))
     }
 
     /// Saves `value` under `name` only if the text stored there is still one
@@ -919,7 +938,7 @@ impl<B: StorageBackend> LocalStore<B> {
                 .compare_and_set(&key, expected.into(), json.clone()),
         )
         .await
-        .map_err(|error| unconfirmed(error, json.clone()))?;
+        .map_err(|error| save_error_for(error, json.clone()))?;
         Ok(match outcome {
             CompareAndSet::Written => ConditionalSave::Written(json),
             CompareAndSet::Changed => ConditionalSave::Changed,
@@ -1022,6 +1041,11 @@ pub mod testing {
         /// It takes effect, but its reply never arrives: the write lands and
         /// the caller waits.
         LoseReply,
+        /// It takes effect, and the evaluator then fails to bring the reply
+        /// back: the caller gets a script error.
+        LandThenScriptError,
+        /// It takes effect, and the reply is not one the script gives.
+        LandThenReplyError,
     }
 
     /// The refusal of a full store.
@@ -1229,7 +1253,10 @@ pub mod testing {
                 state.lock().unwrap().mode = WriteMode::Hold;
                 true
             }
-            WriteMode::Succeed | WriteMode::LoseReply => take_failure(state),
+            WriteMode::Succeed
+            | WriteMode::LoseReply
+            | WriteMode::LandThenScriptError
+            | WriteMode::LandThenReplyError => take_failure(state),
             WriteMode::Hold => unreachable!("held writes never reach an attempt"),
         };
         if refused_now {
@@ -1240,10 +1267,17 @@ pub mod testing {
             .lock()
             .unwrap()
             .insert(key.to_owned(), value.to_owned());
-        if mode == WriteMode::LoseReply {
-            Attempt::Landed
-        } else {
-            Attempt::Replied(Ok(CompareAndSet::Written))
+        match mode {
+            WriteMode::LoseReply => Attempt::Landed,
+            WriteMode::LandThenScriptError => Attempt::Replied(Err(StorageError::Script(
+                "the connection to the page was lost".to_owned(),
+            ))),
+            WriteMode::LandThenReplyError => {
+                Attempt::Replied(Err(StorageError::Reply("surprise".to_owned())))
+            }
+            WriteMode::Succeed | WriteMode::Fail | WriteMode::FailThenHold | WriteMode::Hold => {
+                Attempt::Replied(Ok(CompareAndSet::Written))
+            }
         }
     }
 }
@@ -1990,6 +2024,9 @@ mod tests {
         }
     }
 
+    /// What the default theme is sent as.
+    const DEFAULT_THEME_JSON: &str = r#"{"flavor":"mocha","accent":"mauve"}"#;
+
     /// What `sample_theme` is sent as.
     const SAMPLE_JSON: &str = r#"{"flavor":"latte","accent":"teal"}"#;
 
@@ -2120,7 +2157,7 @@ mod tests {
     }
 
     #[test]
-    fn an_error_that_gave_no_reply_says_what_was_sent_and_a_refusal_says_nothing_was() {
+    fn only_a_refusal_proves_nothing_was_written_and_every_other_storage_error_is_unknown() {
         let timer = ManualTimer::leaked();
         let store = LocalStore::new(MemoryStorage::new(Failure::Never)).with_reply_timer(timer);
         store.backend.writes.set_mode(WriteMode::Fail);
@@ -2128,15 +2165,65 @@ mod tests {
             ready(store.save("theme", &sample_theme())),
             Err(SaveError::Storage(StorageError::Refused { .. }))
         ));
+        let sent = || "sent".to_owned();
         assert_eq!(
-            unconfirmed(StorageError::NoReply, "sent".to_owned()),
-            SaveError::NoReply {
-                attempted: "sent".to_owned()
-            }
+            save_error_for(
+                StorageError::Refused {
+                    kind: "QuotaExceededError".to_owned()
+                },
+                sent()
+            ),
+            SaveError::Storage(StorageError::Refused {
+                kind: "QuotaExceededError".to_owned()
+            })
         );
-        assert!(matches!(
-            unconfirmed(StorageError::Script("x".to_owned()), "sent".to_owned()),
-            SaveError::Storage(StorageError::Script(_))
-        ));
+        for error in [
+            StorageError::NoReply,
+            StorageError::Script("the connection was lost".to_owned()),
+            StorageError::Reply("surprise".to_owned()),
+        ] {
+            assert_eq!(
+                save_error_for(error.clone(), sent()),
+                SaveError::NoReply { attempted: sent() },
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_script_error_or_an_unreadable_reply_after_a_write_leaves_the_outcome_unknown() {
+        for (mode, name) in [
+            (WriteMode::LandThenScriptError, "script error"),
+            (WriteMode::LandThenReplyError, "reply error"),
+        ] {
+            let store = LocalStore::new(MemoryStorage::new(Failure::Never));
+            store.backend.writes.set_mode(mode);
+            let saved = ready(store.save("theme", &sample_theme()));
+            assert_eq!(
+                saved,
+                Err(SaveError::NoReply {
+                    attempted: SAMPLE_JSON.to_owned()
+                }),
+                "{name}"
+            );
+            // A conditional write over what is stored lands too, and says what
+            // it sent.
+            assert_eq!(
+                ready(store.compare_and_save(
+                    "theme",
+                    Some(SAMPLE_JSON),
+                    &ThemeSettings::default()
+                )),
+                Err(SaveError::NoReply {
+                    attempted: DEFAULT_THEME_JSON.to_owned()
+                }),
+                "{name}"
+            );
+            assert_eq!(
+                store.backend.stored(THEME_KEY).as_deref(),
+                Some(DEFAULT_THEME_JSON),
+                "both writes landed ({name})"
+            );
+        }
     }
 }

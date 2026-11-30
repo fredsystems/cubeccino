@@ -1160,35 +1160,54 @@ mod tests {
     const DEFAULT_JSON: &str = r#"{"flavor":"mocha","accent":"mauve"}"#;
     const FRAPPE_JSON: &str = r#"{"flavor":"frappe","accent":"red"}"#;
 
+    /// A theme write lands and its reply is lost, so the store holds the
+    /// theme while the baseline does not.
+    fn theme_landed_unanswered() -> (
+        SharedMemory,
+        &'static crate::storage::testing::ManualTimer,
+        VirtualDom,
+        Signal<ThemeSettings>,
+    ) {
+        let storage = SharedMemory::default();
+        let timer = crate::storage::testing::ManualTimer::leaked();
+        let (mut dom, theme) = start_with_timer(&storage, timer);
+        settle(&mut dom);
+        storage.writes.set_mode(WriteMode::LoseReply);
+        set_theme(&dom, theme, frappe());
+        settle(&mut dom);
+        (storage, timer, dom, theme)
+    }
+
     #[test]
-    fn a_theme_that_landed_unanswered_is_written_back_when_the_user_reverts() {
-        // Reverting after the timeout, then before it.
-        for revert_before_the_timeout in [false, true] {
-            let storage = SharedMemory::default();
-            let timer = crate::storage::testing::ManualTimer::leaked();
-            let (mut dom, theme) = start_with_timer(&storage, timer);
-            settle(&mut dom);
-            storage.writes.set_mode(WriteMode::LoseReply);
-            set_theme(&dom, theme, frappe());
-            settle(&mut dom);
-            if revert_before_the_timeout {
-                set_theme(&dom, theme, ThemeSettings::default());
-                settle(&mut dom);
-            }
-            storage.writes.set_mode(WriteMode::Succeed);
-            timer.fire();
-            settle(&mut dom);
-            if !revert_before_the_timeout {
-                assert_eq!(storage.stored("theme").as_deref(), Some(FRAPPE_JSON));
-                set_theme(&dom, theme, ThemeSettings::default());
-                settle(&mut dom);
-            }
-            assert_eq!(
-                storage.stored("theme").as_deref(),
-                Some(DEFAULT_JSON),
-                "the store no longer holds the landed write (reverted before the timeout: {revert_before_the_timeout})"
-            );
-        }
+    fn a_theme_that_landed_unanswered_is_written_back_when_the_user_reverts_after_the_timeout() {
+        let (storage, timer, mut dom, theme) = theme_landed_unanswered();
+        storage.writes.set_mode(WriteMode::Succeed);
+        timer.fire();
+        settle(&mut dom);
+        assert_eq!(storage.stored("theme").as_deref(), Some(FRAPPE_JSON));
+
+        set_theme(&dom, theme, ThemeSettings::default());
+        settle(&mut dom);
+        assert_eq!(
+            storage.stored("theme").as_deref(),
+            Some(DEFAULT_JSON),
+            "the store no longer holds the landed write"
+        );
+    }
+
+    #[test]
+    fn a_theme_that_landed_unanswered_is_written_back_when_the_user_reverts_before_the_timeout() {
+        let (storage, timer, mut dom, theme) = theme_landed_unanswered();
+        set_theme(&dom, theme, ThemeSettings::default());
+        settle(&mut dom);
+        storage.writes.set_mode(WriteMode::Succeed);
+        timer.fire();
+        settle(&mut dom);
+        assert_eq!(
+            storage.stored("theme").as_deref(),
+            Some(DEFAULT_JSON),
+            "the store no longer holds the landed write"
+        );
     }
 
     #[test]
