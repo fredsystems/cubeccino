@@ -18,6 +18,11 @@
   "prCreation": "immediate",
   "automerge": false,
   "platformAutomerge": true,
+  "osvVulnerabilityAlerts": true,
+  "vulnerabilityAlerts": {
+    "enabled": true,
+    "schedule": ["at any time"]
+  },
   "nix": {
     "enabled": true
   },
